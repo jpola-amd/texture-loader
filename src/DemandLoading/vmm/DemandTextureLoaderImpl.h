@@ -155,6 +155,7 @@ class DemandTextureLoaderImpl : public DemandTextureLoader, NonCopyble
     int  device() const { return pageSystem_.device(); }
 
     uint32_t physicalPageCount() const { return pageSystem_.physicalPageCount(); }
+    uint32_t pageAllocationCount() const { return pageSystem_.allocationCount(); }
     uint32_t whiteBlackTileCount() const;
 
   private:
@@ -172,6 +173,7 @@ class DemandTextureLoaderImpl : public DemandTextureLoader, NonCopyble
     void          clearEvictedPages( hipStream_t stream );
     void          releaseEvictedPages( uint32_t reusablePageCount );
     uint32_t      planEvictions( uint32_t requestCount, uint32_t evictableCount );
+    void          planPageRuns( uint32_t requestCount );
     bool          acquirePage();
     void          releasePage();
     void          notePagesInUse();

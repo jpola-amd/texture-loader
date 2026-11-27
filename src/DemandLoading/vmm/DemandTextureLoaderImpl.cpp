@@ -370,7 +370,29 @@ void DemandTextureLoaderImpl::processRequestsCallback( Ticket ticket )
         eviction_.clearCount        = planEvictions( requestCount, evictableCount );
     }
 
+    planPageRuns( requestCount );
     requestProcessor_.submit( requestedResources_.ptr, requestCount, std::move( ticket ) );
+}
+
+// Lets the page system give the pages of this pass that are next to each other one mapping. A mapping takes about
+// 0.2 ms whatever its size, one at a time for the whole process, which is most of the time of a pass.
+void DemandTextureLoaderImpl::planPageRuns( uint32_t requestCount )
+{
+    // The memory of a run is freed only when all of its pages are evicted, which would keep a budget from making
+    // room, so the pages get a mapping each when there is a budget. Without one, no page is evicted.
+    // A white or black tile may join a shared page, which a page of a run cannot.
+    if( options_.maxPhysicalPages != ~0u || options_.coalesceWhiteBlackTiles )
+        return;
+
+    std::vector<uint32_t> pageIds;
+    pageIds.reserve( requestCount );
+    for( uint32_t i = 0; i < requestCount; ++i )
+    {
+        const uint32_t resourceId = requestedResources_.ptr[i];
+        if( resourceTable_.textureTiles.contains( resourceId ) )
+            pageIds.push_back( resourceTable_.textureTiles.getLocalId( resourceId ) );
+    }
+    pageSystem_.planRuns( std::move( pageIds ) );
 }
 
 // Decides how many tiles the workers of this pass may map and returns the number of victims picked into
