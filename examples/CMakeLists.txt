@@ -270,6 +270,7 @@ if(USE_OIIO)
         ${PROJECT_SOURCE_DIR}/include/DemandLoading/VmmDeviceContext.h
         ${PROJECT_SOURCE_DIR}/include/DemandLoading/VmmDeviceUtils.h
         ${PROJECT_SOURCE_DIR}/include/DemandLoading/VmmTextureSampling.h
+        ${PROJECT_SOURCE_DIR}/include/DemandLoading/SrgbDecoding.h
     )
 
     hip_add_executable(

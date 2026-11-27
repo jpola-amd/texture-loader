@@ -198,6 +198,7 @@ TEST_F( VmmTextureTest, DescriptorIsEncodedInTheTextureInfo )
     descriptor.mipmapFilterMode = hipFilterModePoint;
     descriptor.normalizedCoords = false;
     descriptor.maxAnisotropy    = 8;
+    descriptor.sRGB             = true;
     const DeviceTextureInfo info = loadTextureInfo( loader_->createTexture( image1024(), descriptor ) );
     EXPECT_EQ( info.addressMode( 0 ), static_cast<uint32_t>( hipAddressModeClamp ) );
     EXPECT_EQ( info.addressMode( 1 ), static_cast<uint32_t>( hipAddressModeMirror ) );
@@ -205,6 +206,7 @@ TEST_F( VmmTextureTest, DescriptorIsEncodedInTheTextureInfo )
     EXPECT_EQ( info.mipmapFilterMode(), static_cast<uint32_t>( hipFilterModePoint ) );
     EXPECT_FALSE( info.normalizedCoords() );
     EXPECT_EQ( info.maxAnisotropy(), 8u );
+    EXPECT_TRUE( info.sRGB() );
     EXPECT_FALSE( info.wideOffsets() );
     EXPECT_FALSE( info.isEmpty() );
     EXPECT_EQ( info.width, 1024u );
@@ -217,6 +219,28 @@ TEST_F( VmmTextureTest, DescriptorIsEncodedInTheTextureInfo )
     EXPECT_EQ( defaults.mipmapFilterMode(), static_cast<uint32_t>( hipFilterModeLinear ) );
     EXPECT_TRUE( defaults.normalizedCoords() );
     EXPECT_EQ( defaults.maxAnisotropy(), 1u );
+    EXPECT_FALSE( defaults.sRGB() );
+}
+
+TEST_F( VmmTextureTest, SrgbFlagIsSetFor8BitUnsignedImagesOnly )
+{
+    createLoader( defaultOptions() );
+    TextureDescriptor descriptor{};
+    descriptor.sRGB = true;
+
+    // With any number of channels.
+    for( uint32_t channels = 1; channels <= 4; ++channels )
+        EXPECT_TRUE( loadTextureInfo( loader_->createTexture( image1024( channels ), descriptor ) ).sRGB() ) << channels << " channels";
+
+    // The sampler does not decode another format, so the record does not ask for it.
+    for( hipArray_Format format : { HIP_AD_FORMAT_SIGNED_INT8, HIP_AD_FORMAT_UNSIGNED_INT16, HIP_AD_FORMAT_HALF, HIP_AD_FORMAT_FLOAT } )
+    {
+        const auto image             = image1024( 4 );
+        image->mutableInfo().format  = format;
+        const DeviceTextureInfo info = loadTextureInfo( loader_->createTexture( image, descriptor ) );
+        EXPECT_EQ( info.format(), format );
+        EXPECT_FALSE( info.sRGB() ) << "format " << format;
+    }
 }
 
 TEST_F( VmmTextureTest, AnisotropyIsClampedTo1To16 )

@@ -76,6 +76,7 @@ hip_add_executable(
     INCLUDES ${PROJECT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}
     DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/VmmSamplerTestTypes.h
             ${PROJECT_SOURCE_DIR}/include/DemandLoading/VmmTextureSampling.h
+            ${PROJECT_SOURCE_DIR}/include/DemandLoading/SrgbDecoding.h
             ${PROJECT_SOURCE_DIR}/include/DemandLoading/DeviceContext.h
             ${PROJECT_SOURCE_DIR}/include/DemandLoading/VmmDeviceContext.h
             ${PROJECT_SOURCE_DIR}/include/DemandLoading/LinearMipFootprint.h

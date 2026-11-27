@@ -3,6 +3,8 @@
 #include <gtest/gtest.h>
 #include "ImageDataTestUtils.h"
 
+#include <DemandLoading/SrgbDecoding.h>
+
 #include <array>
 #include <tuple>
 
@@ -171,6 +173,17 @@ TEST(ImageDataTest, GeneratedByteSRGBMipFiltersInLinearSpace) {
     image.floats = {0, 0, 0, 1, 1, 1, 1, 1};
     next = internal::downsampleImage(image, true);
     EXPECT_FLOAT_EQ(next.floats[0], .5f);
+}
+
+// The VMM sampler decodes an 8-bit sRGB channel by this table.
+TEST(ImageDataTest, SrgbDecodingTableHoldsTheCurveForEveryCode) {
+    EXPECT_EQ(detail::SRGB8_TO_LINEAR[0], 0.f);
+    EXPECT_EQ(detail::SRGB8_TO_LINEAR[255], 1.f);
+    for (int code = 0; code < 256; ++code) {
+        EXPECT_NEAR(detail::SRGB8_TO_LINEAR[code], internal::srgbToLinear(code / 255.f), 1e-6f) << "code " << code;
+        if (code > 0)
+            EXPECT_GT(detail::SRGB8_TO_LINEAR[code], detail::SRGB8_TO_LINEAR[code - 1]) << "code " << code;
+    }
 }
 
 TEST(ImageDataTest, ByteMipQuarterAndHalfFootprintsAcrossRGBA) {
