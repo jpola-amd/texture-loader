@@ -141,32 +141,35 @@ HIP_DEMAND_INLINE int mirrorCoordinate( int coordinate, int extent )
     return coordinate < extent ? coordinate : period - coordinate - 1;
 }
 
-HIP_DEMAND_INLINE int applyAddressMode( int coordinate, int extent, uint32_t mode )
+// Applies an address mode to the texel coordinates that a footprint has on one axis: neighbouring columns or rows.
+// Returns a bit per coordinate that is outside the level in the border mode. Such a texel reads as zero. Its
+// coordinate is clamped, so that the tap still has the address of a texel of the level. When the footprint has a
+// texel inside the level, that is the address of one of its own texels, so the tap adds no page to the footprint.
+template <uint32_t Count>
+HIP_DEMAND_INLINE uint32_t applyAddressMode( int ( &coordinates )[Count], int extent, uint32_t mode )
 {
+    uint32_t outside = 0;
     switch( static_cast<hipTextureAddressMode>( mode ) )
     {
         case hipAddressModeWrap:
-            return wrapCoordinate( coordinate, extent );
+            for( uint32_t i = 0; i < Count; ++i )
+                coordinates[i] = wrapCoordinate( coordinates[i], extent );
+            break;
         case hipAddressModeMirror:
-            return mirrorCoordinate( coordinate, extent );
+            for( uint32_t i = 0; i < Count; ++i )
+                coordinates[i] = mirrorCoordinate( coordinates[i], extent );
+            break;
+        case hipAddressModeBorder:
+            for( uint32_t i = 0; i < Count; ++i )
+                outside |= ( static_cast<uint32_t>( coordinates[i] ) >= static_cast<uint32_t>( extent ) ? 1u : 0u ) << i;
+            [[fallthrough]];
         case hipAddressModeClamp:
         default:
-            return std::clamp( coordinate, 0, extent - 1 );
+            for( uint32_t i = 0; i < Count; ++i )
+                coordinates[i] = std::clamp( coordinates[i], 0, extent - 1 );
+            break;
     }
-}
-
-HIP_DEMAND_INLINE int2 applyAddressModePair( int coordinate0, int coordinate1, int extent, uint32_t mode )
-{
-    switch( static_cast<hipTextureAddressMode>( mode ) )
-    {
-        case hipAddressModeWrap:
-            return make_int2( wrapCoordinate( coordinate0, extent ), wrapCoordinate( coordinate1, extent ) );
-        case hipAddressModeMirror:
-            return make_int2( mirrorCoordinate( coordinate0, extent ), mirrorCoordinate( coordinate1, extent ) );
-        case hipAddressModeClamp:
-        default:
-            return make_int2( std::clamp( coordinate0, 0, extent - 1 ), std::clamp( coordinate1, 0, extent - 1 ) );
-    }
+    return outside;
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -187,6 +190,12 @@ struct Footprint
     bool  singlePage = true;  // All taps are in pageId[0].
     float fracX      = 0.0f;  // Bilinear weights of the right column and the bottom row.
     float fracY      = 0.0f;
+    // A bit per tap whose texel is outside the level in the border address mode. The tap reads as zero: it has no
+    // weight, see tapWeights(). Its page and offset are those of a texel of the level, see applyAddressMode().
+    uint32_t outside = 0;
+
+    // No texel of the footprint is inside the level.
+    HIP_DEMAND_INLINE bool allOutside() const { return outside == ( 1u << NumTaps ) - 1u; }
 };
 
 using PointFootprint    = Footprint<1>;
@@ -231,10 +240,12 @@ HIP_DEMAND_INLINE PointFootprint
 makePointFootprint( const DeviceTextureInfo& texture, const DeviceMipLevel& mip, uint32_t pageShift, float x, float y )
 {
     const float2   coords = texelCoordinates( texture, mip, x, y );
-    const uint32_t texelX = static_cast<uint32_t>(
-        applyAddressMode( static_cast<int>( floorf( coords.x ) ), static_cast<int>( mip.width ), texture.addressMode( 0 ) ) );
-    const uint32_t texelY = static_cast<uint32_t>(
-        applyAddressMode( static_cast<int>( floorf( coords.y ) ), static_cast<int>( mip.height ), texture.addressMode( 1 ) ) );
+    int            xs[1]  = { static_cast<int>( floorf( coords.x ) ) };
+    int            ys[1]  = { static_cast<int>( floorf( coords.y ) ) };
+    const uint32_t outside = applyAddressMode( xs, static_cast<int>( mip.width ), texture.addressMode( 0 ) )
+                             | applyAddressMode( ys, static_cast<int>( mip.height ), texture.addressMode( 1 ) );
+    const uint32_t texelX = static_cast<uint32_t>( xs[0] );
+    const uint32_t texelY = static_cast<uint32_t>( ys[0] );
 
     uint32_t pageId = texture.mipTailPage;
     // Within the page, so it fits 32 bits: a mip tail level is at most one page.
@@ -250,6 +261,7 @@ makePointFootprint( const DeviceTextureInfo& texture, const DeviceMipLevel& mip,
     PointFootprint footprint{};
     footprint.pageId[0]      = pageId;
     footprint.texelOffset[0] = texelOffsetInLevel( mip, pageShift, pageId, byteOffset );
+    footprint.outside        = outside;
     return footprint;
 }
 
@@ -298,12 +310,16 @@ makeBilinearFootprint( const DeviceTextureInfo& texture, const DeviceMipLevel& m
     int y1 = y0 + 1;
     if( !footprintInBounds )
     {
-        const int2 xs = applyAddressModePair( x0, x1, static_cast<int>( mip.width ), texture.addressMode( 0 ) );
-        const int2 ys = applyAddressModePair( y0, y1, static_cast<int>( mip.height ), texture.addressMode( 1 ) );
-        x0            = xs.x;
-        x1            = xs.y;
-        y0            = ys.x;
-        y1            = ys.y;
+        int            xs[2]    = { x0, x1 };
+        int            ys[2]    = { y0, y1 };
+        const uint32_t outsideX = applyAddressMode( xs, static_cast<int>( mip.width ), texture.addressMode( 0 ) );
+        const uint32_t outsideY = applyAddressMode( ys, static_cast<int>( mip.height ), texture.addressMode( 1 ) );
+        x0                      = xs[0];
+        x1                      = xs[1];
+        y0                      = ys[0];
+        y1                      = ys[1];
+        // A tap is outside when its column or its row is. The taps are (x0, y0), (x1, y0), (x0, y1), (x1, y1).
+        footprint.outside = ( outsideX * 0x5u ) | ( ( outsideY & 1u ) * 0x3u ) | ( ( outsideY >> 1 ) * 0xCu );
     }
 
     if( mip.mipTail )
@@ -528,22 +544,51 @@ HIP_DEMAND_INLINE Sample toSample( float4 value )
 // Filtering
 // ---------------------------------------------------------------------------------------------------------------------
 
-// levelMemory is the address of the mip level's first page.
+// The weight of each tap of a footprint, times the weight of its mip level in the sample. A tap outside the level in
+// the border mode has none, so its texel reads as zero. The weights are computed once, before the dispatch on the
+// texel format: the code of each format is then loads and a weighted sum only.
+template <uint32_t NumTaps>
+struct TapWeights
+{
+    float weight[NumTaps];
+};
+
+HIP_DEMAND_INLINE TapWeights<1> tapWeights( const PointFootprint& footprint, float levelWeight )
+{
+    return { { footprint.outside ? 0.0f : levelWeight } };
+}
+
+HIP_DEMAND_INLINE TapWeights<4> tapWeights( const BilinearFootprint& footprint, float levelWeight )
+{
+    const float   fracX = footprint.fracX;
+    const float   fracY = footprint.fracY;
+    TapWeights<4> weights;
+    weights.weight[0] = ( footprint.outside & 1u ) ? 0.0f : ( 1.0f - fracX ) * ( 1.0f - fracY ) * levelWeight;
+    weights.weight[1] = ( footprint.outside & 2u ) ? 0.0f : fracX * ( 1.0f - fracY ) * levelWeight;
+    weights.weight[2] = ( footprint.outside & 4u ) ? 0.0f : ( 1.0f - fracX ) * fracY * levelWeight;
+    weights.weight[3] = ( footprint.outside & 8u ) ? 0.0f : fracX * fracY * levelWeight;
+    return weights;
+}
+
+// The weighted sum of the texels of a footprint, in the filterable scale of the format: TexelFormat::normalize()
+// converts the sum over the levels. levelMemory is the address of the mip level's first page.
 template <class Format, bool Wide>
 HIP_DEMAND_INLINE float4 filterFootprint( const uint8_t*        levelMemory,
                                           const DeviceMipLevel& mip,
                                           uint32_t              pageShift,
-                                          const PointFootprint& footprint )
+                                          const PointFootprint& footprint,
+                                          const TapWeights<1>&  weights )
 {
-    return Format::normalize(
-        Format::load( texelAddress<Wide>( levelMemory, mip, pageShift, footprint.pageId[0], footprint.texelOffset[0] ) ) );
+    return weights.weight[0]
+           * Format::load( texelAddress<Wide>( levelMemory, mip, pageShift, footprint.pageId[0], footprint.texelOffset[0] ) );
 }
 
 template <class Format, bool Wide>
 HIP_DEMAND_INLINE float4 filterFootprint( const uint8_t*           levelMemory,
                                           const DeviceMipLevel&    mip,
                                           uint32_t                 pageShift,
-                                          const BilinearFootprint& footprint )
+                                          const BilinearFootprint& footprint,
+                                          const TapWeights<4>&     weights )
 {
     const uint8_t* texels[4];
     for( uint32_t tap = 0; tap < 4; ++tap )
@@ -553,14 +598,7 @@ HIP_DEMAND_INLINE float4 filterFootprint( const uint8_t*           levelMemory,
     const float4 value10 = Format::load( texels[1] );
     const float4 value01 = Format::load( texels[2] );
     const float4 value11 = Format::load( texels[3] );
-
-    const float fracX    = footprint.fracX;
-    const float fracY    = footprint.fracY;
-    const float weight00 = ( 1.0f - fracX ) * ( 1.0f - fracY );
-    const float weight10 = fracX * ( 1.0f - fracY );
-    const float weight01 = ( 1.0f - fracX ) * fracY;
-    const float weight11 = fracX * fracY;
-    return Format::normalize( weight00 * value00 + weight10 * value10 + weight01 * value01 + weight11 * value11 );
+    return weights.weight[0] * value00 + weights.weight[1] * value10 + weights.weight[2] * value01 + weights.weight[3] * value11;
 }
 
 template <class Footprint>
@@ -586,12 +624,22 @@ HIP_DEMAND_INLINE Sample filterLevels( const DeviceContext&     context,
     for( uint32_t level = 0; level < NumLevels; ++level )
         levelMemory[level] = context.pageMemory.ptr + ( static_cast<size_t>( mips[level].startPage ) << pageShift );
 
+    // One level has all the weight. Two levels are blended linearly.
+    TapWeights<Footprint::numTaps> weights[NumLevels];
+    if constexpr( NumLevels == 1 )
+        weights[0] = tapWeights( footprints[0], 1.0f );
+    else
+    {
+        weights[0] = tapWeights( footprints[0], 1.0f - t );
+        weights[1] = tapWeights( footprints[1], t );
+    }
+
     return dispatchTexelFormat<Sample>( texture.format(), texture.numChannels(), [&]( auto texelFormat ) {
         using Format = decltype( texelFormat );
-        float4 value = filterFootprint<Format, Wide>( levelMemory[0], mips[0], pageShift, footprints[0] );
+        float4 value = filterFootprint<Format, Wide>( levelMemory[0], mips[0], pageShift, footprints[0], weights[0] );
         if constexpr( NumLevels == 2 )
-            value = ( 1.0f - t ) * value + t * filterFootprint<Format, Wide>( levelMemory[1], mips[1], pageShift, footprints[1] );
-        return toSample<Sample>( value );
+            value += filterFootprint<Format, Wide>( levelMemory[1], mips[1], pageShift, footprints[1], weights[1] );
+        return toSample<Sample>( Format::normalize( value ) );
     } );
 }
 
@@ -616,6 +664,19 @@ HIP_DEMAND_INLINE Sample sampleMipLevels( const DeviceContext&   context,
     uint32_t  residenceWords[NumLevels];
     for( uint32_t level = 0; level < NumLevels; ++level )
         footprints[level] = makeFootprint<Footprint>( texture.info, mips[level], pageShift, x, y );
+
+    // A lookup with every tap outside the texture in the border mode is zero. It needs no page and no finer level.
+    // When one of two levels has a tap inside, the other level keeps the pages of its taps, which have no weight:
+    // they are tiles at the edge of the texture, which the lookups next to this one read.
+    bool allOutside = true;
+    for( uint32_t level = 0; level < NumLevels; ++level )
+        allOutside = allOutside && footprints[level].allOutside();
+    if( allOutside )
+    {
+        resident = true;
+        return Sample{};
+    }
+
     for( uint32_t level = 0; level < NumLevels; ++level )
         residenceWords[level] = loadPageResidenceWord( context, footprints[level].pageId[0] );
 
