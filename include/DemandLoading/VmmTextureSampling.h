@@ -1,5 +1,6 @@
 #pragma once
 
+#include "SrgbDecoding.h"
 #include "VmmDeviceContext.h"
 #include "VmmDeviceUtils.h"
 #if defined( __HIPCC__ )
@@ -526,7 +527,8 @@ HIP_DEMAND_INLINE bool referenceFootprint( const DeviceContext&  context,
 //
 // Texels are loaded as "filterable" floats and normalized once per sample. Unsigned normalized channels stay in integer
 // scale until then, which saves one multiply per channel and texel when filtering. Other formats are fully decoded on
-// load; signed channels must be clamped to -1 per texel, before blending.
+// load: signed channels must be clamped to -1 per texel, before blending, and the curve of an sRGB channel is not
+// linear, so a filter must weight its decoded values.
 // ---------------------------------------------------------------------------------------------------------------------
 
 template <class Storage_>
@@ -567,6 +569,37 @@ struct FloatChannel
     HIP_DEMAND_INLINE static float toFilterable( Storage value ) { return value; }
 };
 
+// An 8-bit channel of an sRGB texture (DeviceTextureInfo::sRGB). A color channel is decoded to its linear value by
+// a table, which is exact for the 256 codes and costs a load. The curve as arithmetic was measured too: a polynomial
+// takes 50 more VGPRs in a kernel, and powf() makes the sampler three times larger. The fourth channel of a texel is
+// alpha: it is linear, and only scaled.
+struct SrgbChannel
+{
+    using Storage                = uint8_t;
+    static constexpr float scale = 1.0f;
+
+    HIP_DEMAND_INLINE static float toFilterable( Storage value )
+    {
+        return ::hip_demand::detail::SRGB8_TO_LINEAR[value];
+    }
+
+    HIP_DEMAND_INLINE static float alphaToFilterable( Storage value )
+    {
+        return static_cast<float>( value ) * ( 1.0f / 255.0f );
+    }
+};
+
+// The filterable value of the fourth channel of a texel. Only an sRGB format has another rule for it than for its
+// color channels.
+template <class Channel>
+HIP_DEMAND_INLINE float alphaToFilterable( typename Channel::Storage value )
+{
+    if constexpr( std::is_same<Channel, SrgbChannel>::value )
+        return SrgbChannel::alphaToFilterable( value );
+    else
+        return Channel::toFilterable( value );
+}
+
 template <class Channel_, uint32_t NumChannels>
 struct TexelFormat
 {
@@ -601,7 +634,7 @@ struct TexelFormat
             if constexpr( NumChannels > 2 )
                 value.z = Channel::toFilterable( packed.z );
             if constexpr( NumChannels > 3 )
-                value.w = Channel::toFilterable( packed.w );
+                value.w = alphaToFilterable<Channel>( packed.w );
             return value;
         }
     }
@@ -615,12 +648,20 @@ struct TexelFormat
     }
 };
 
-// Calls fn( TexelFormat<...>{} ) for the runtime format, or returns Result{} for an unsupported one.
+// The key of the sRGB format in the switch of dispatchChannelFormat(): a value that no hipArray_Format has.
+constexpr uint32_t SRGB8_FORMAT_KEY = 0x04;
+
+// Calls fn( TexelFormat<...>{} ) for the runtime format, or returns Result{} for an unsupported one. An sRGB texture
+// has 8-bit unsigned channels (DeviceTextureInfo::sRGB) and a format of its own, which decodes them. That format is
+// one more case of the switch. As a branch, inside the 8-bit case or before the switch, it made lookups in textures
+// without the flag up to 5% slower in a kernel of lookups only.
 template <class Result, uint32_t NumChannels, class Fn>
-HIP_DEMAND_INLINE Result dispatchChannelFormat( hipArray_Format format, Fn&& fn )
+HIP_DEMAND_INLINE Result dispatchChannelFormat( hipArray_Format format, bool sRGB, Fn&& fn )
 {
-    switch( format )
+    switch( sRGB ? SRGB8_FORMAT_KEY : static_cast<uint32_t>( format ) )
     {
+        case SRGB8_FORMAT_KEY:
+            return fn( TexelFormat<SrgbChannel, NumChannels>{} );
         case HIP_AD_FORMAT_UNSIGNED_INT8:
             return fn( TexelFormat<UnsignedNormalizedChannel<uint8_t>, NumChannels>{} );
         case HIP_AD_FORMAT_SIGNED_INT8:
@@ -643,18 +684,20 @@ HIP_DEMAND_INLINE Result dispatchChannelFormat( hipArray_Format format, Fn&& fn 
 }
 
 template <class Result, class Fn>
-HIP_DEMAND_INLINE Result dispatchTexelFormat( hipArray_Format format, uint32_t numChannels, Fn&& fn )
+HIP_DEMAND_INLINE Result dispatchTexelFormat( const DeviceTextureInfo& texture, Fn&& fn )
 {
-    switch( numChannels )
+    const hipArray_Format format = texture.format();
+    const bool            sRGB   = texture.sRGB();
+    switch( texture.numChannels() )
     {
         case 1:
-            return dispatchChannelFormat<Result, 1>( format, fn );
+            return dispatchChannelFormat<Result, 1>( format, sRGB, fn );
         case 2:
-            return dispatchChannelFormat<Result, 2>( format, fn );
+            return dispatchChannelFormat<Result, 2>( format, sRGB, fn );
         case 3:
-            return dispatchChannelFormat<Result, 3>( format, fn );
+            return dispatchChannelFormat<Result, 3>( format, sRGB, fn );
         case 4:
-            return dispatchChannelFormat<Result, 4>( format, fn );
+            return dispatchChannelFormat<Result, 4>( format, sRGB, fn );
         default:
             return Result{};
     }
@@ -814,7 +857,7 @@ HIP_DEMAND_INLINE Sample filterLevels( const DeviceContext&     context,
         weights[1] = tapWeights( footprints[1], t );
     }
 
-    return dispatchTexelFormat<Sample>( texture.format(), texture.numChannels(), [&]( auto texelFormat ) {
+    return dispatchTexelFormat<Sample>( texture, [&]( auto texelFormat ) {
         using Format = decltype( texelFormat );
         float4 value = filterFootprint<Format, Wide>( levelMemory[0], mips[0], pageShift, footprints[0], weights[0] );
         if constexpr( NumLevels == 2 )
@@ -1005,7 +1048,7 @@ __device__ __attribute__( ( noinline ) ) Sample sampleCubicLevelNoInline( const 
         rowMemory[row] = levelMemory + ( static_cast<size_t>( footprint.rowPage[row] ) << pageShift ) + footprint.rowOffset[row];
     const CubicWeights weights = cubicWeights( footprint );
 
-    return dispatchTexelFormat<Sample>( texture.info.format(), texture.info.numChannels(), [&]( auto texelFormat ) {
+    return dispatchTexelFormat<Sample>( texture.info, [&]( auto texelFormat ) {
         using Format = decltype( texelFormat );
         return toSample<Sample>( Format::normalize( filterFootprint<Format>( rowMemory, footprint, weights ) ) );
     } );

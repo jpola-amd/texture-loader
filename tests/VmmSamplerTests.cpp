@@ -5,6 +5,7 @@
 #include "VmmLoaderTestUtils.h"
 #include "VmmSamplerTestTypes.h"
 #include <array>
+#include <bitset>
 #include <cmath>
 #include <filesystem>
 #include <string>
@@ -30,15 +31,16 @@ std::filesystem::path executableDirectory()
 }
 
 // A native mipmapped RGBA8 texture with the content of a 4-channel TestImage, sampled with normalized floats.
+// With sRGB the hardware decodes the color channels of a texel before it filters.
 class NativeTexture
 {
   public:
-    NativeTexture( TestImage& image, hipTextureAddressMode addressMode )
-        : NativeTexture( image, addressMode, addressMode )
+    NativeTexture( TestImage& image, hipTextureAddressMode addressMode, bool sRGB = false )
+        : NativeTexture( image, addressMode, addressMode, sRGB )
     {
     }
 
-    NativeTexture( TestImage& image, hipTextureAddressMode addressModeX, hipTextureAddressMode addressModeY )
+    NativeTexture( TestImage& image, hipTextureAddressMode addressModeX, hipTextureAddressMode addressModeY, bool sRGB = false )
     {
         const TextureInfo& info = image.getInfo();
         EXPECT_EQ( info.numChannels, 4u );
@@ -65,6 +67,7 @@ class NativeTexture
         textureDesc.mipmapFilterMode    = hipFilterModeLinear;
         textureDesc.readMode            = hipReadModeNormalizedFloat;
         textureDesc.normalizedCoords    = 1;
+        textureDesc.sRGB                = sRGB ? 1 : 0;
         textureDesc.minMipmapLevelClamp = 0.0f;
         textureDesc.maxMipmapLevelClamp = static_cast<float>( info.numMipLevels - 1 );
         EXPECT_EQ( hipCreateTextureObject( &texture_, &resourceDesc, &textureDesc, nullptr ), hipSuccess );
@@ -90,17 +93,27 @@ float maxChannelDifference( const float4& a, const float4& b )
     return std::max( std::max( std::fabs( a.x - b.x ), std::fabs( a.y - b.y ) ), std::max( std::fabs( a.z - b.z ), std::fabs( a.w - b.w ) ) );
 }
 
-// The values a sampler must return for a 4-channel Noise TestImage, computed on the host from its texels. Texel
-// coordinates are computed in float, as on the device, so that both take the same texels. The weights are exact.
+// The linear value of an sRGB encoded one, in double precision: the curve of internal::srgbToLinear().
+double srgbToLinear( double encoded )
+{
+    return encoded <= 0.04045 ? encoded / 12.92 : std::pow( ( encoded + 0.055 ) / 1.055, 2.4 );
+}
+
+// The values a sampler must return for a Noise TestImage, computed on the host from its texels. Texel coordinates
+// are computed in float, as on the device, so that both take the same texels. The weights are exact.
+// A channel that the image does not have is zero. With sRGB the first three channels of a texel are decoded to
+// linear before the texel is weighted. The fourth channel is alpha and is not decoded.
 class ReferenceSampler
 {
   public:
     using Value = std::array<double, 4>;
 
-    ReferenceSampler( const TestImage& image, hipTextureAddressMode addressModeX, hipTextureAddressMode addressModeY )
+    ReferenceSampler( const TestImage& image, hipTextureAddressMode addressModeX, hipTextureAddressMode addressModeY, bool sRGB = false )
         : width_( image.getInfo().width )
         , height_( image.getInfo().height )
         , numLevels_( image.getInfo().numMipLevels )
+        , numChannels_( image.getInfo().numChannels )
+        , sRGB_( sRGB )
         , addressModes_{ addressModeX, addressModeY }
     {
     }
@@ -128,9 +141,12 @@ class ReferenceSampler
         if( !applyAddressMode( x, static_cast<int>( levelWidth( level ) ), addressModes_[0] )
             || !applyAddressMode( y, static_cast<int>( levelHeight( level ) ), addressModes_[1] ) )
             return Value{};
-        Value value;
-        for( uint32_t c = 0; c < 4; ++c )
-            value[c] = TestImage::noiseTexel( level, static_cast<uint32_t>( x ), static_cast<uint32_t>( y ), c ) / 255.0;
+        Value value{};
+        for( uint32_t c = 0; c < numChannels_; ++c )
+        {
+            const double encoded = TestImage::noiseTexel( level, static_cast<uint32_t>( x ), static_cast<uint32_t>( y ), c ) / 255.0;
+            value[c] = sRGB_ && c < 3 ? srgbToLinear( encoded ) : encoded;
+        }
         return value;
     }
 
@@ -249,6 +265,8 @@ class ReferenceSampler
     uint32_t              width_;
     uint32_t              height_;
     uint32_t              numLevels_;
+    uint32_t              numChannels_;
+    bool                  sRGB_;
     hipTextureAddressMode addressModes_[2];
 };
 
@@ -547,6 +565,13 @@ const std::vector<float> cubicLods{ -2.0f, 0.0f, 0.585f, 0.926f, 1.0f, 1.585f, 2
 
 // The VMM sampler filters in float: against a host reference only rounding is left.
 constexpr float referenceTolerance = 1.0e-4f;
+
+// The sampler decodes an sRGB channel by a table that holds the curve rounded to float.
+constexpr float srgbTableTolerance = 1.0e-6f;
+
+// The hardware decodes an sRGB texel within 1/512 of the curve (MipRoundingUploadTest of TextureUploadTests.cpp),
+// and then filters with its weights of 8 bits.
+constexpr float srgbHardwareTolerance = filterTolerance + 1.0f / 512.0f;
 
 // Distances from an edge, in texels of the finest level, that put the taps of a filter inside, across and outside the
 // edge on several levels. None of them is on a texel boundary of a level.
@@ -1274,6 +1299,246 @@ TEST_F( VmmSamplerTest, UdimSamplerReadsAPlainTextureDirectly )
     EXPECT_EQ( udim[0].resident, 1u );
     EXPECT_NEAR( udim[0].value.x, 200.0f / 255.0f, 1.0f / 255.0f );
     EXPECT_EQ( maxChannelDifference( udim[0].value, grad[0].value ), 0.0f );
+}
+
+// --- sRGB textures ---
+
+TEST_F( VmmSamplerTest, SrgbTexelsAreDecodedToLinear )
+{
+    createLoader( defaultOptions() );
+    // 256x256 rgba8: levels 0 and 1 are tiles of 128x128, levels 2 to 8 are the mip tail.
+    const auto             image = std::make_shared<TestImage>( 256, 256, 9, TestImage::Pattern::Noise, 0, 4 );
+    const ReferenceSampler reference( *image, hipAddressModeClamp, hipAddressModeClamp, true );
+
+    TextureDescriptor descriptor{};
+    descriptor.addressMode[0]    = hipAddressModeClamp;
+    descriptor.addressMode[1]    = hipAddressModeClamp;
+    descriptor.filterMode        = hipFilterModePoint;
+    descriptor.sRGB              = true;
+    const DemandTexture& texture = loader_->createTexture( image, descriptor );
+
+    // The center of every texel of level 0, which is tiles, and of level 3, which is in the mip tail.
+    std::vector<SamplePoint> points;
+    for( uint32_t level : { 0u, 3u } )
+    {
+        const uint32_t size = 256u >> level;
+        for( uint32_t y = 0; y < size; ++y )
+        {
+            for( uint32_t x = 0; x < size; ++x )
+                points.push_back( lodPoint( ( static_cast<float>( x ) + 0.5f ) / static_cast<float>( size ),
+                                            ( static_cast<float>( y ) + 0.5f ) / static_cast<float>( size ),
+                                            static_cast<float>( level ), 256 ) );
+        }
+    }
+
+    // Level 0 has every 8-bit code in every channel, so the lookups read all of the curve, and all of alpha.
+    for( uint32_t c = 0; c < 4; ++c )
+    {
+        std::bitset<256> codes;
+        for( uint32_t y = 0; y < 256; ++y )
+        {
+            for( uint32_t x = 0; x < 256; ++x )
+                codes.set( TestImage::noiseTexel( 0, x, y, c ) );
+        }
+        ASSERT_TRUE( codes.all() ) << "channel " << c;
+    }
+
+    uint32_t                        passes = 0;
+    const std::vector<SampleResult> vmm    = sampleVmm( vmmLod_, texture.getId(), points, passes );
+    EXPECT_LE( passes, 3u );
+    const std::vector<SampleResult> expected = referenceResults( points, [&]( const SamplePoint& p ) {
+        return reference.lod( p.x, p.y, p.lod, hipFilterModePoint );
+    } );
+    expectMatch( points, vmm, expected, srgbTableTolerance );
+}
+
+TEST_F( VmmSamplerTest, SrgbTexelsAreDecodedBeforeTheyAreFiltered )
+{
+    createLoader( defaultOptions() );
+    // 512x512 rgba8: levels 0 to 2 are tiles of 128x128, levels 3 to 9 are the mip tail.
+    const auto             image = std::make_shared<TestImage>( 512, 512, 10, TestImage::Pattern::Noise, 0, 4 );
+    const ReferenceSampler reference( *image, hipAddressModeClamp, hipAddressModeClamp, true );
+    const ReferenceSampler encoded( *image, hipAddressModeClamp, hipAddressModeClamp );
+
+    TextureDescriptor descriptor{};
+    descriptor.addressMode[0]    = hipAddressModeClamp;
+    descriptor.addressMode[1]    = hipAddressModeClamp;
+    descriptor.sRGB              = true;
+    const DemandTexture& texture = loader_->createTexture( image, descriptor );
+
+    // Between texels, on a level and between two: in the tiles, across the tiles and the mip tail, and in the tail.
+    const std::vector<SamplePoint> points = gridPoints( 24, 0.0f, 1.0f, { 0.0f, 0.5f, 1.0f, 2.6f, 5.25f }, 512 );
+
+    uint32_t                        passes = 0;
+    const std::vector<SampleResult> vmm    = sampleVmm( vmmLod_, texture.getId(), points, passes );
+    EXPECT_LE( passes, 3u );
+    const std::vector<SampleResult> expected = referenceResults( points, [&]( const SamplePoint& p ) {
+        return reference.lod( p.x, p.y, p.lod, hipFilterModeLinear );
+    } );
+    expectMatch( points, vmm, expected, referenceTolerance );
+
+    // A sampler that filters the encoded values and decodes the result is far from the reference at some points:
+    // this test tells the two orders apart.
+    float wrongOrder = 0.0f;
+    for( size_t i = 0; i < points.size(); ++i )
+    {
+        ReferenceSampler::Value value = encoded.lod( points[i].x, points[i].y, points[i].lod, hipFilterModeLinear );
+        for( size_t c = 0; c < 3; ++c )
+            value[c] = srgbToLinear( value[c] );
+        wrongOrder = std::max( wrongOrder, maxChannelDifference( ReferenceSampler::toFloat4( value ), expected[i].value ) );
+    }
+    EXPECT_GT( wrongOrder, 0.1f );
+}
+
+TEST_F( VmmSamplerTest, SrgbLookupsMatchANativeSrgbTexture )
+{
+    createLoader( defaultOptions() );
+    const auto    image = std::make_shared<TestImage>( 1024, 1024, 11, TestImage::Pattern::Noise, 0, 4 );
+    NativeTexture native( *image, hipAddressModeClamp, true );
+
+    TextureDescriptor descriptor{};
+    descriptor.addressMode[0]    = hipAddressModeClamp;
+    descriptor.addressMode[1]    = hipAddressModeClamp;
+    descriptor.sRGB              = true;
+    const DemandTexture& texture = loader_->createTexture( image, descriptor );
+
+    {
+        SCOPED_TRACE( "tex2DLod" );
+        // On whole levels only: the hardware does not blend two levels linearly.
+        std::vector<SamplePoint>       points  = gridPoints( 24, 0.0f, 1.0f, { 0.0f, 1.0f, 3.0f, 6.0f, 10.0f }, 1024 );
+        const std::vector<SamplePoint> outside = gridPoints( 6, -0.4f, 1.4f, { 0.0f, 2.0f }, 1024 );
+        points.insert( points.end(), outside.begin(), outside.end() );
+
+        uint32_t                        passes = 0;
+        const std::vector<SampleResult> vmm    = sampleVmm( vmmLod_, texture.getId(), points, passes );
+        EXPECT_LE( passes, 3u );
+        expectMatch( points, vmm, sampleNative( nativeLod_, native.get(), points ), srgbHardwareTolerance );
+    }
+    {
+        SCOPED_TRACE( "tex2DGradLinearMip" );
+        // The hardware-texture loader blends two whole levels of the hardware in software, so fractional levels
+        // compare too. Every other footprint is stretched along x or y: 4 and 20 times, for 4 taps and for 16.
+        std::vector<SamplePoint> points = gridPoints( 24, 0.0f, 1.0f, { 0.0f, 0.5f, 1.3f, 1.75f, 2.0f, 4.6f, 7.0f, 10.0f }, 1024 );
+        for( size_t i = 0; i < points.size(); i += 2 )
+        {
+            const float stretch = ( i % 4 == 0 ) ? 4.0f : 20.0f;
+            float2&     axis    = ( i % 8 < 4 ) ? points[i].ddx : points[i].ddy;
+            axis.x *= stretch;
+            axis.y *= stretch;
+        }
+
+        uint32_t                        passes = 0;
+        const std::vector<SampleResult> vmm    = sampleVmm( vmmGradLinearMip_, texture.getId(), points, passes );
+        EXPECT_LE( passes, 3u );
+        expectMatch( points, vmm, sampleNative( nativeGradLinearMip_, native.get(), points ), srgbHardwareTolerance );
+    }
+}
+
+TEST_F( VmmSamplerTest, SrgbTex2DCubicMatchesTheReference )
+{
+    createLoader( defaultOptions() );
+    const auto             image = std::make_shared<TestImage>( 512, 512, 10, TestImage::Pattern::Noise, 0, 4 );
+    const ReferenceSampler reference( *image, hipAddressModeClamp, hipAddressModeClamp, true );
+
+    TextureDescriptor descriptor{};
+    descriptor.addressMode[0]    = hipAddressModeClamp;
+    descriptor.addressMode[1]    = hipAddressModeClamp;
+    descriptor.sRGB              = true;
+    const DemandTexture& texture = loader_->createTexture( image, descriptor );
+
+    const std::vector<SamplePoint> points = gridPoints( 12, -0.2f, 1.2f, cubicLods, 512 );
+    for( uint32_t filterMode : { bicubic, smartBicubic } )
+    {
+        SCOPED_TRACE( filterMode == bicubic ? "bicubic" : "smart bicubic" );
+        uint32_t                        passes = 0;
+        const std::vector<SampleResult> vmm    = sampleVmm( vmmCubic_, texture.getId(), points, passes, filterMode );
+        EXPECT_LE( passes, 3u );
+        const std::vector<SampleResult> expected = referenceResults( points, [&]( const SamplePoint& p ) {
+            return reference.cubic( p.x, p.y, p.ddx.x * 512.0f, filterMode );
+        } );
+        expectMatch( points, vmm, expected, referenceTolerance );
+    }
+}
+
+// The first three channels of a texel are decoded. A texture with one, two or three channels has no alpha.
+TEST_F( VmmSamplerTest, SrgbTextureWithFewerChannelsDecodesEveryChannel )
+{
+    createLoader( defaultOptions() );
+    for( uint32_t channels = 1; channels <= 3; ++channels )
+    {
+        SCOPED_TRACE( ::testing::Message() << channels << " channels" );
+        const auto image = std::make_shared<TestImage>( 256, 256, 9, TestImage::Pattern::Noise, 0, channels );
+        const ReferenceSampler reference( *image, hipAddressModeWrap, hipAddressModeWrap, true );
+
+        TextureDescriptor descriptor{};
+        descriptor.sRGB              = true;
+        const DemandTexture& texture = loader_->createTexture( image, descriptor );
+
+        // On a level and between two, in the tiles and in the mip tail.
+        const std::vector<SamplePoint>  points   = gridPoints( 16, 0.0f, 1.0f, { 0.0f, 0.5f, 3.4f }, 256 );
+        uint32_t                        passes   = 0;
+        const std::vector<SampleResult> vmm      = sampleVmm( vmmLod_, texture.getId(), points, passes );
+        const std::vector<SampleResult> expected = referenceResults( points, [&]( const SamplePoint& p ) {
+            return reference.lod( p.x, p.y, p.lod, hipFilterModeLinear );
+        } );
+        expectMatch( points, vmm, expected, referenceTolerance );
+    }
+}
+
+// The sampler decodes 8-bit unsigned channels only. The bytes of this image are signed channels.
+TEST_F( VmmSamplerTest, SrgbFlagHasNoEffectOnAnotherFormat )
+{
+    createLoader( defaultOptions() );
+    uint32_t textureIds[2];
+    for( bool sRGB : { false, true } )
+    {
+        const auto image            = std::make_shared<TestImage>( 256, 256, 9, TestImage::Pattern::Noise, 0, 4 );
+        image->mutableInfo().format = HIP_AD_FORMAT_SIGNED_INT8;
+        TextureDescriptor descriptor{};
+        descriptor.sRGB          = sRGB;
+        textureIds[sRGB ? 1 : 0] = loader_->createTexture( image, descriptor ).getId();
+    }
+
+    const std::vector<SamplePoint>  points  = gridPoints( 16, 0.0f, 1.0f, { 0.0f, 0.5f, 3.4f }, 256 );
+    uint32_t                        passes  = 0;
+    const std::vector<SampleResult> plain   = sampleVmm( vmmLod_, textureIds[0], points, passes );
+    const std::vector<SampleResult> flagged = sampleVmm( vmmLod_, textureIds[1], points, passes );
+
+    float difference = 0.0f;
+    float lowest     = 0.0f;
+    for( size_t i = 0; i < points.size(); ++i )
+    {
+        EXPECT_EQ( flagged[i].resident, 1u ) << "point " << i;
+        difference = std::max( difference, maxChannelDifference( plain[i].value, flagged[i].value ) );
+        lowest     = std::min( lowest, plain[i].value.x );
+    }
+    EXPECT_EQ( difference, 0.0f );
+    EXPECT_LT( lowest, -0.5f ) << "the channels are read as signed";
+}
+
+TEST_F( VmmSamplerTest, SrgbWhiteAndBlackTilesReadOneAndZero )
+{
+    createLoader( true );  // White and black tiles share one page for each value.
+    TextureDescriptor descriptor{};
+    descriptor.sRGB            = true;
+    const DemandTexture& white = loader_->createTexture( uniformImage( 255 ), descriptor );
+    const DemandTexture& black = loader_->createTexture( uniformImage( 0 ), descriptor );
+
+    const std::vector<SamplePoint>   points{ pointAt( 0.25f, 0.75f ), pointAt( 0.5f, 0.5f ), pointAt( 0.99f, 0.01f ) };
+    const std::pair<uint32_t, float> textures[] = { { white.getId(), 1.0f }, { black.getId(), 0.0f } };
+    for( const auto& [textureId, value] : textures )
+    {
+        SCOPED_TRACE( value == 1.0f ? "white" : "black" );
+        uint32_t                        passes = 0;
+        const std::vector<SampleResult> vmm    = sampleVmm( vmmGrad_, textureId, points, passes );
+        for( size_t i = 0; i < points.size(); ++i )
+        {
+            EXPECT_EQ( vmm[i].resident, 1u ) << "point " << i;
+            EXPECT_LE( maxChannelDifference( vmm[i].value, make_float4( value, value, value, value ) ), srgbTableTolerance )
+                << "point " << i;
+        }
+    }
+    EXPECT_EQ( impl_->whiteBlackTileCount(), 2u );
 }
 
 }  // namespace hip_demand::vmm::test
