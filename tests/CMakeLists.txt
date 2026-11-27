@@ -157,6 +157,12 @@ if(WIN32)
 endif()
 gtest_discover_tests(image_data_tests WORKING_DIRECTORY "${PROJECT_BINARY_DIR}")
 
+# Times the HIP virtual memory calls behind the VMM loader's page system. A measurement, not a registered test.
+add_executable(vmm_mapping_cost VmmMappingCostBenchmark.cpp)
+target_include_directories(vmm_mapping_cost PRIVATE ${PROJECT_SOURCE_DIR}/include ${PROJECT_SOURCE_DIR}/src)
+target_link_libraries(vmm_mapping_cost PRIVATE hip_demand_texture)
+target_compile_definitions(vmm_mapping_cost PRIVATE __HIP_PLATFORM_AMD__)
+
 install(TARGETS texture_loader_tests image_data_tests RUNTIME DESTINATION bin COMPONENT tests)
 install(FILES "${texture_sampling_kernel_CODE_OBJECT}" "${shared_contract_kernel_CODE_OBJECT}"
     DESTINATION bin COMPONENT tests)
