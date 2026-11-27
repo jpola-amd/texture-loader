@@ -24,6 +24,13 @@
 #include <thread>
 #include <vector>
 
+#ifdef _WIN32
+#define NOMINMAX
+#include <windows.h>
+#else
+#include <time.h>
+#endif
+
 namespace {
 
 using hip_demand::HostSpan;
@@ -43,7 +50,7 @@ struct Options
     uint32_t              scalePages   = 32768;               // 2 GiB, about what one gtc_robot frame maps.
     uint32_t              virtualPages = 4u * 1024u * 1024u;  // 256 GiB, what Arnold reserves.
     bool                  sync         = false;               // hipDeviceSynchronize() inside every timed call.
-    std::string           sections     = "env,cold,reserve,cycle,run,scale,threads,pagesystem";
+    std::string           sections     = "env,cold,reserve,cycle,run,scale,threads,cpu,pagesystem";
     std::string           csv;
 };
 
@@ -724,6 +731,76 @@ void runThreads( Report& report, const Options& options )
     }
 }
 
+// The processor time the calling thread has used, in user and in kernel mode, in microseconds.
+struct ThreadCpu
+{
+    double user   = 0;
+    double kernel = 0;
+};
+
+ThreadCpu threadCpu()
+{
+    ThreadCpu cpu;
+#ifdef _WIN32
+    FILETIME creation, exit, kernel, user;
+    if( !GetThreadTimes( GetCurrentThread(), &creation, &exit, &kernel, &user ) )
+        throw std::runtime_error( "GetThreadTimes failed" );
+    const auto microseconds = []( const FILETIME& time ) {
+        return static_cast<double>( ( static_cast<uint64_t>( time.dwHighDateTime ) << 32 ) | time.dwLowDateTime ) / 10;
+    };
+    cpu.user   = microseconds( user );
+    cpu.kernel = microseconds( kernel );
+#else
+    // Linux reports the two modes together.
+    timespec time{};
+    if( clock_gettime( CLOCK_THREAD_CPUTIME_ID, &time ) != 0 )
+        throw std::runtime_error( "clock_gettime failed" );
+    cpu.user = time.tv_sec * 1e6 + time.tv_nsec * 1e-3;
+#endif
+    return cpu;
+}
+
+// Whether a mapping call computes or waits: the processor time of the calling thread against the time of the calls.
+// The processor time has a coarse tick, so it is taken over many calls.
+void runCpu( Report& report )
+{
+    const uint32_t count = 4096;
+    Arena          arena( count, count );
+    for( uint32_t i = 0; i < count; ++i )
+        arena.create( i );
+
+    Series mapWall, mapUser, mapKernel, unmapWall, unmapUser, unmapKernel;
+    for( uint32_t repetition = 0; repetition < 5; ++repetition )
+    {
+        const bool first = repetition == 0;
+
+        ThreadCpu               before = threadCpu();
+        const Clock::time_point start  = Clock::now();
+        for( uint32_t i = 0; i < count; ++i )
+            arena.map( i, i );
+        mapWall.add( first, microsecondsSince( start ) / count );
+        ThreadCpu after = threadCpu();
+        mapUser.add( first, ( after.user - before.user ) / count );
+        mapKernel.add( first, ( after.kernel - before.kernel ) / count );
+
+        before                             = threadCpu();
+        const Clock::time_point unmapStart = Clock::now();
+        for( uint32_t i = 0; i < count; ++i )
+            arena.unmap( i );
+        unmapWall.add( first, microsecondsSince( unmapStart ) / count );
+        after = threadCpu();
+        unmapUser.add( first, ( after.user - before.user ) / count );
+        unmapKernel.add( first, ( after.kernel - before.kernel ) / count );
+    }
+    const std::string name = "the calling thread, per call";
+    mapWall.report( report, "cpu", name, count, "hipMemMap, elapsed" );
+    mapUser.report( report, "cpu", name, count, "hipMemMap, user" );
+    mapKernel.report( report, "cpu", name, count, "hipMemMap, kernel" );
+    unmapWall.report( report, "cpu", name, count, "hipMemUnmap, elapsed" );
+    unmapUser.report( report, "cpu", name, count, "hipMemUnmap, user" );
+    unmapKernel.report( report, "cpu", name, count, "hipMemUnmap, kernel" );
+}
+
 void evict( PageSystem& pages, uint32_t firstPage, uint32_t count, uint32_t reusablePageCount )
 {
     std::vector<EvictionCandidate> candidates;
@@ -802,7 +879,7 @@ void usage()
     std::printf(
         "vmm_mapping_cost [--counts 1,16,64,256,1024] [--samples N] [--min-reps N] [--max-reps N]\n"
         "                 [--scale-pages N] [--virtual-pages N] [--threads 1,2,4] [--sync] [--csv file]\n"
-        "                 [--sections env,cold,reserve,cycle,run,scale,threads,pagesystem]\n"
+        "                 [--sections env,cold,reserve,cycle,run,scale,threads,cpu,pagesystem]\n"
         "Times the HIP virtual memory calls behind the VMM loader's PageSystem. --sync adds a\n"
         "hipDeviceSynchronize() to every timed call. Times are in microseconds unless the unit says ms.\n" );
 }
@@ -917,6 +994,8 @@ int main( int argc, char** argv )
             runScale( report, options );
         if( hasSection( options, "threads" ) )
             runThreads( report, options );
+        if( hasSection( options, "cpu" ) )
+            runCpu( report );
         check( hipDeviceSynchronize(), "hipDeviceSynchronize" );
         if( !options.csv.empty() )
             report.writeCsv( options.csv );
