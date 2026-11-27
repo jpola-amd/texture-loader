@@ -743,6 +743,42 @@ sampleTextureNoInline( const DeviceContext& context, TextureMetadata metadata, f
     return sampleTexture<Sample>( context, metadata, x, y, lod, resident );
 }
 
+#if defined( __HIPCC__ )
+// The lookup of tex2DGradLinearMip() in a texture whose metadata is loaded.
+template <class Sample>
+HIP_DEMAND_INLINE Sample sampleGradLinearMip( const DeviceContext&   context,
+                                              const TextureMetadata& metadata,
+                                              float                  x,
+                                              float                  y,
+                                              float2                 ddx,
+                                              float2                 ddy,
+                                              float                  maxAnisotropy,
+                                              bool&                  resident )
+{
+    const bool pointMips = metadata.info.mipmapFilterMode() == hipFilterModePoint;
+    const ::hip_demand::detail::LinearMipFootprint footprint = ::hip_demand::detail::selectLinearMipFootprint(
+        static_cast<int>( metadata.info.width ), static_cast<int>( metadata.info.height ),
+        static_cast<int>( metadata.info.mipCount() ), pointMips, ddx, ddy, maxAnisotropy );
+
+    if( footprint.taps == 1 )
+        return sampleTexture<Sample>( context, metadata, x, y, footprint.mipLevel, resident );
+
+    // Every tap is taken, also after one missed its pages: each records what it needs.
+    resident = true;
+    Sample      sample{};
+    const float tapScale = 1.0f / static_cast<float>( footprint.taps );
+    for( int i = 0; i < footprint.taps; ++i )
+    {
+        const float offset      = ( static_cast<float>( i ) + 0.5f ) * tapScale - 0.5f;
+        bool        tapResident = false;
+        sample += sampleTextureNoInline<Sample>( context, metadata, x + footprint.axis.x * offset,
+                                                 y + footprint.axis.y * offset, footprint.mipLevel, tapResident );
+        resident = resident && tapResident;
+    }
+    return sample * tapScale;
+}
+#endif
+
 template <class Sample>
 HIP_DEMAND_INLINE Sample
 sampleTextureGrad( const DeviceContext& context, const TextureMetadata& metadata, float x, float y, float2 ddx, float2 ddy, bool& resident )
@@ -879,28 +915,7 @@ HIP_DEMAND_INLINE Sample tex2DGradLinearMip( const DeviceContext& context,
     if( !resident )
         return Sample{};
 
-    const bool pointMips = metadata.info.mipmapFilterMode() == hipFilterModePoint;
-    const ::hip_demand::detail::LinearMipFootprint footprint = ::hip_demand::detail::selectLinearMipFootprint(
-        static_cast<int>( metadata.info.width ), static_cast<int>( metadata.info.height ),
-        static_cast<int>( metadata.info.mipCount() ), pointMips, ddx, ddy, maxAnisotropy );
-
-    Sample sample{};
-    if( footprint.taps == 1 )
-        sample = sampleTexture<Sample>( context, metadata, x, y, footprint.mipLevel, resident );
-    else
-    {
-        // Every tap is taken, also after one missed its pages: each records what it needs.
-        const float tapScale = 1.0f / static_cast<float>( footprint.taps );
-        for( int i = 0; i < footprint.taps; ++i )
-        {
-            const float offset      = ( static_cast<float>( i ) + 0.5f ) * tapScale - 0.5f;
-            bool        tapResident = false;
-            sample += sampleTextureNoInline<Sample>( context, metadata, x + footprint.axis.x * offset,
-                                                     y + footprint.axis.y * offset, footprint.mipLevel, tapResident );
-            resident = resident && tapResident;
-        }
-        sample = sample * tapScale;
-    }
+    const Sample sample = sampleGradLinearMip<Sample>( context, metadata, x, y, ddx, ddy, maxAnisotropy, resident );
     referenceTextureInfo( context, textureId );
     return sample;
 }
