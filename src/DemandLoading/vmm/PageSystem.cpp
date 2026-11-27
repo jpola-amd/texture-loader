@@ -1,5 +1,7 @@
 #include "PageSystem.h"
 #include "../Internal/HipCheck.h"
+#include <algorithm>
+#include <iterator>
 #include <stdexcept>
 #include <string>
 
@@ -34,14 +36,24 @@ PageSystem::PageSystem( uint32_t maxVirtualPages, uint32_t maxPhysicalPages )
 
 PageSystem::~PageSystem()
 {
+    bool unmappedPages = false;
     for( const auto& [virtualPageId, physicalPageId] : virtualIdToPhysicalId_ )
     {
+        // The pages of a run have one mapping, which is unmapped below.
+        if( physical_.pages[physicalPageId].pageCount > 1 )
+            continue;
         DeviceSpan<uint8_t> virtualPage = page( virtualPageId );
         HIP_WARN( hipMemUnmap( virtualPage.ptr, virtualPage.len ) );
+        unmappedPages = true;
+    }
+    for( const auto& [firstPageId, physicalPageId] : mappedRuns_ )
+    {
+        HIP_WARN( hipMemUnmap( page( firstPageId ).ptr, physical_.pages[physicalPageId].pageCount * pageBytes_ ) );
+        unmappedPages = true;
     }
     // The address space may be reserved again, by another page system, while the device still holds translations of
     // these mappings.
-    if( !virtualIdToPhysicalId_.empty() )
+    if( unmappedPages )
         invalidateDeviceTlb();
 
     for( PhysicalPage& physicalPage : physical_.pages )
@@ -67,45 +79,166 @@ uint32_t PageSystem::map( uint32_t pageId )
     if( mapping != virtualIdToPhysicalId_.end() )
         return mapping->second;
 
-    uint32_t physicalPageId = INVALID_PAGE;
-    if( !physical_.reusablePages.empty() )
+    // The page may have its place in a run that is mapped already, or in one that was announced.
+    uint32_t physicalPageId = findMappedRun( pageId );
+    if( physicalPageId == INVALID_PAGE )
     {
-        physicalPageId = physical_.reusablePages.back();
-        physical_.reusablePages.pop_back();
-    }
-    else
-    {
-        if( !physical_.unallocatedPages.empty() )
+        const auto next = plannedRuns_.upper_bound( pageId );
+        if( next != plannedRuns_.begin() && pageId - std::prev( next )->first < std::prev( next )->second )
         {
-            physicalPageId = physical_.unallocatedPages.back();
-            physical_.unallocatedPages.pop_back();
+            const uint32_t firstPageId = std::prev( next )->first;
+            const uint32_t pageCount   = std::prev( next )->second;
+            plannedRuns_.erase( std::prev( next ) );
+            physicalPageId = mapRun( firstPageId, pageCount );
+        }
+    }
+
+    if( physicalPageId == INVALID_PAGE )
+    {
+        if( !physical_.reusablePages.empty() )
+        {
+            physicalPageId = physical_.reusablePages.back();
+            physical_.reusablePages.pop_back();
         }
         else
         {
-            if( physical_.pages.size() >= physical_.maxPages )
-                throw std::runtime_error( "Maximum demand physical page count exceeded" );
-
-            physicalPageId = static_cast<uint32_t>( physical_.pages.size() );
-            physical_.pages.push_back( {} );
+            physicalPageId = createAllocation( 1 );
         }
-
-        HIP_CHECK( hipMemCreate( &physical_.pages.at( physicalPageId ).handle, pageBytes_, &allocationProp_, 0 ) );
-        physical_.allocatedCount++;
+        mapAllocation( pageId, physicalPageId );
     }
 
-    PhysicalPage&       physicalPage = physical_.pages.at( physicalPageId );
-    DeviceSpan<uint8_t> virtualPage  = page( pageId );
-    HIP_CHECK( hipMemMap( virtualPage.ptr, virtualPage.len, 0, physicalPage.handle, 0 ) );
+    virtualIdToPhysicalId_[pageId] = physicalPageId;
+    physical_.pages.at( physicalPageId ).useCount++;
+    return physicalPageId;
+}
+
+void PageSystem::planRuns( std::vector<uint32_t> pageIds )
+{
+    std::sort( pageIds.begin(), pageIds.end() );
+    pageIds.erase( std::unique( pageIds.begin(), pageIds.end() ), pageIds.end() );
+
+    std::lock_guard<std::mutex> lock( mutex_ );
+
+    processPendingEvictedPages();
+
+    plannedRuns_.clear();
+    uint32_t firstPageId = INVALID_PAGE;
+    uint32_t pageCount   = 0;
+    for( const uint32_t pageId : pageIds )
+    {
+        // A page outside the address space is left to map(), which rejects it.
+        const bool isFree = pageId < virtual_.maxPages
+                            && virtualIdToPhysicalId_.find( pageId ) == virtualIdToPhysicalId_.end()
+                            && findMappedRun( pageId ) == INVALID_PAGE;
+        if( pageCount > 0 && ( !isFree || pageId != firstPageId + pageCount || pageCount == MAX_RUN_PAGES ) )
+        {
+            if( pageCount > 1 )
+                plannedRuns_[firstPageId] = pageCount;
+            pageCount = 0;
+        }
+        if( !isFree )
+            continue;
+        if( pageCount == 0 )
+            firstPageId = pageId;
+        pageCount++;
+    }
+    if( pageCount > 1 )
+        plannedRuns_[firstPageId] = pageCount;
+}
+
+// Returns the physical page of a new allocation of pageCount pages.
+uint32_t PageSystem::createAllocation( uint32_t pageCount )
+{
+    if( static_cast<uint64_t>( physical_.allocatedCount ) + pageCount > physical_.maxPages )
+        throw std::runtime_error( "Maximum demand physical page count exceeded" );
+
+    uint32_t physicalPageId = INVALID_PAGE;
+    if( !physical_.unallocatedPages.empty() )
+    {
+        physicalPageId = physical_.unallocatedPages.back();
+        physical_.unallocatedPages.pop_back();
+    }
+    else
+    {
+        physicalPageId = static_cast<uint32_t>( physical_.pages.size() );
+        physical_.pages.push_back( {} );
+    }
+
+    PhysicalPage&    physicalPage = physical_.pages.at( physicalPageId );
+    const hipError_t status       = hipMemCreate( &physicalPage.handle, pageCount * pageBytes_, &allocationProp_, 0 );
+    if( status != hipSuccess )
+    {
+        physicalPage.handle = nullptr;
+        physical_.unallocatedPages.push_back( physicalPageId );
+        HIP_CHECK( status );
+    }
+    physicalPage.pageCount = pageCount;
+    physical_.allocatedCount += pageCount;
+    physical_.allocationCount++;
+    return physicalPageId;
+}
+
+void PageSystem::releaseAllocation( uint32_t physicalPageId )
+{
+    PhysicalPage& physicalPage = physical_.pages.at( physicalPageId );
+    HIP_CHECK( hipMemRelease( physicalPage.handle ) );
+    physical_.allocatedCount -= physicalPage.pageCount;
+    physical_.allocationCount--;
+    physicalPage = {};
+    physical_.unallocatedPages.push_back( physicalPageId );
+}
+
+// Maps the whole allocation at the virtual page.
+void PageSystem::mapAllocation( uint32_t firstPageId, uint32_t physicalPageId )
+{
+    const PhysicalPage& physicalPage = physical_.pages.at( physicalPageId );
+    uint8_t* const      address      = page( firstPageId ).ptr;
+    const size_t        bytes        = physicalPage.pageCount * pageBytes_;
+    HIP_CHECK( hipMemMap( address, bytes, 0, physicalPage.handle, 0 ) );
 
     hipMemAccessDesc access{};
     access.location.type = hipMemLocationTypeDevice;
     access.location.id   = device_;
     access.flags         = hipMemAccessFlagsProtReadWrite;
-    HIP_CHECK( hipMemSetAccess( virtualPage.ptr, virtualPage.len, &access, 1 ) );
+    HIP_CHECK( hipMemSetAccess( address, bytes, &access, 1 ) );
+}
 
-    virtualIdToPhysicalId_[pageId] = physicalPageId;
-    physicalPage.useCount++;
+// Maps pageCount pages from firstPageId with one allocation and returns its physical page, or INVALID_PAGE when the
+// pages have to be mapped one by one: one of them got a mapping since the run was announced, or the run does not fit
+// in the physical pages left.
+uint32_t PageSystem::mapRun( uint32_t firstPageId, uint32_t pageCount )
+{
+    for( uint32_t pageId = firstPageId; pageId < firstPageId + pageCount; ++pageId )
+    {
+        if( virtualIdToPhysicalId_.find( pageId ) != virtualIdToPhysicalId_.end() )
+            return INVALID_PAGE;
+    }
+    if( static_cast<uint64_t>( physical_.allocatedCount ) + pageCount > physical_.maxPages )
+        return INVALID_PAGE;
+
+    const uint32_t physicalPageId = createAllocation( pageCount );
+    try
+    {
+        mapAllocation( firstPageId, physicalPageId );
+    }
+    catch( ... )
+    {
+        releaseAllocation( physicalPageId );
+        throw;
+    }
+    physical_.pages.at( physicalPageId ).firstVirtualPage = firstPageId;
+    mappedRuns_[firstPageId]                              = physicalPageId;
     return physicalPageId;
+}
+
+// Returns the physical page of the mapped run that has the page, or INVALID_PAGE.
+uint32_t PageSystem::findMappedRun( uint32_t pageId ) const
+{
+    const auto next = mappedRuns_.upper_bound( pageId );
+    if( next == mappedRuns_.begin() )
+        return INVALID_PAGE;
+    const auto run = std::prev( next );
+    return pageId - run->first < physical_.pages.at( run->second ).pageCount ? run->second : INVALID_PAGE;
 }
 
 void PageSystem::mapAlias( uint32_t pageId, uint32_t physicalPageId )
@@ -123,15 +256,16 @@ void PageSystem::mapAlias( uint32_t pageId, uint32_t physicalPageId )
     PhysicalPage& physicalPage = physical_.pages.at( physicalPageId );
     if( !physicalPage.handle || physicalPage.useCount == 0 )
         throw std::logic_error( "Physical page " + std::to_string( physicalPageId ) + " is not in use and cannot be aliased" );
+    // hipMemMap() maps an allocation from its start, so a page inside a run cannot be mapped a second time, and a
+    // virtual page inside a mapped run cannot get another mapping.
+    if( physicalPage.pageCount > 1 )
+        throw std::logic_error( "Physical page " + std::to_string( physicalPageId )
+                                + " is a run of pages and cannot be aliased" );
+    if( findMappedRun( pageId ) != INVALID_PAGE )
+        throw std::logic_error( "Virtual page " + std::to_string( pageId )
+                                + " is in a mapped run and cannot be an alias" );
 
-    DeviceSpan<uint8_t> virtualPage = page( pageId );
-    HIP_CHECK( hipMemMap( virtualPage.ptr, virtualPage.len, 0, physicalPage.handle, 0 ) );
-
-    hipMemAccessDesc access{};
-    access.location.type = hipMemLocationTypeDevice;
-    access.location.id   = device_;
-    access.flags         = hipMemAccessFlagsProtReadWrite;
-    HIP_CHECK( hipMemSetAccess( virtualPage.ptr, virtualPage.len, &access, 1 ) );
+    mapAllocation( pageId, physicalPageId );
 
     virtualIdToPhysicalId_[pageId] = physicalPageId;
     physicalPage.useCount++;
@@ -166,6 +300,12 @@ uint32_t PageSystem::physicalPageCount() const
     return physical_.allocatedCount;
 }
 
+uint32_t PageSystem::allocationCount() const
+{
+    std::lock_guard<std::mutex> lock( mutex_ );
+    return physical_.allocationCount;
+}
+
 uint32_t PageSystem::mappedPageCount() const
 {
     std::lock_guard<std::mutex> lock( mutex_ );
@@ -188,7 +328,7 @@ uint32_t PageSystem::pagesInUseAfterEvictions() const
 {
     std::lock_guard<std::mutex> lock( mutex_ );
 
-    // A physical page is freed when every virtual page mapped to it is evicted and it is not retained.
+    // A physical page, or a run, is freed when every virtual page mapped to it is evicted and it is not retained.
     std::unordered_map<uint32_t, uint32_t> evictedUses;
     std::unordered_map<uint32_t, bool>     seenPages;
     uint32_t                               freedPages = 0;
@@ -197,8 +337,9 @@ uint32_t PageSystem::pagesInUseAfterEvictions() const
         const auto mapping = virtualIdToPhysicalId_.find( virtualPageId );
         if( mapping == virtualIdToPhysicalId_.end() || !seenPages.emplace( virtualPageId, true ).second )
             continue;
-        if( ++evictedUses[mapping->second] == physical_.pages.at( mapping->second ).useCount )
-            freedPages++;
+        const PhysicalPage& physicalPage = physical_.pages.at( mapping->second );
+        if( ++evictedUses[mapping->second] == physicalPage.useCount )
+            freedPages += physicalPage.pageCount;
     }
     return physical_.allocatedCount - static_cast<uint32_t>( physical_.reusablePages.size() ) - freedPages;
 }
@@ -230,30 +371,38 @@ void PageSystem::processPendingEvictedPages()
         if( mapping == virtualIdToPhysicalId_.end() )
             continue;
         const uint32_t physicalPageId = mapping->second;
+        PhysicalPage&  physicalPage   = physical_.pages.at( physicalPageId );
+        const bool     isRun          = physicalPage.pageCount > 1;
 
-        const DeviceSpan<uint8_t> virtualPage = page( virtualPageId );
-        HIP_CHECK( hipMemUnmap( virtualPage.ptr, virtualPage.len ) );
+        // The mapping of a run stays for its other pages.
+        if( !isRun )
+        {
+            const DeviceSpan<uint8_t> virtualPage = page( virtualPageId );
+            HIP_CHECK( hipMemUnmap( virtualPage.ptr, virtualPage.len ) );
+            unmappedPages = true;
+        }
         virtualIdToPhysicalId_.erase( mapping );
         virtual_.unmappedCount++;
-        unmappedPages = true;
 
-        PhysicalPage& physicalPage = physical_.pages.at( physicalPageId );
         physicalPage.useCount--;
-        // Shared and retained pages stay allocated for their other users.
+        // Shared and retained pages, and runs with other mapped pages, stay allocated for their other users.
         if( physicalPage.useCount > 0 )
             continue;
 
+        if( isRun )
+        {
+            // A run is not kept for reuse: the pages mapped next are not a run of its size.
+            HIP_CHECK( hipMemUnmap( page( physicalPage.firstVirtualPage ).ptr, physicalPage.pageCount * pageBytes_ ) );
+            unmappedPages = true;
+            mappedRuns_.erase( physicalPage.firstVirtualPage );
+            releaseAllocation( physicalPageId );
+            continue;
+        }
+
         if( freedPages < pagesToReuse )
-        {
             physical_.reusablePages.push_back( physicalPageId );
-        }
         else
-        {
-            HIP_CHECK( hipMemRelease( physicalPage.handle ) );
-            physicalPage.handle = nullptr;
-            physical_.allocatedCount--;
-            physical_.unallocatedPages.push_back( physicalPageId );
-        }
+            releaseAllocation( physicalPageId );
         freedPages++;
     }
 
