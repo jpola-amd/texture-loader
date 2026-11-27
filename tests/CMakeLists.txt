@@ -110,6 +110,7 @@ add_custom_command(OUTPUT "${shared_contract_kernel_CODE_OBJECT}" APPEND
             "${PROJECT_SOURCE_DIR}/include/DemandLoading/DeviceContext.h"
             "${PROJECT_SOURCE_DIR}/include/DemandLoading/TextureSampler.h"
             "${PROJECT_SOURCE_DIR}/include/DemandLoading/TextureSampling.h"
+            "${PROJECT_SOURCE_DIR}/include/DemandLoading/CubicFilter.h"
             "${PROJECT_SOURCE_DIR}/include/ShaderUtil/TextureUtil.h")
 add_dependencies(texture_loader_tests shared_contract_kernel)
 target_compile_definitions(texture_loader_tests PRIVATE
@@ -127,6 +128,7 @@ add_custom_command(OUTPUT "${texture_sampling_kernel_CODE_OBJECT}" APPEND
             "${PROJECT_SOURCE_DIR}/include/DemandLoading/DeviceContext.h"
             "${PROJECT_SOURCE_DIR}/include/DemandLoading/TextureSampler.h"
             "${PROJECT_SOURCE_DIR}/include/DemandLoading/TextureSampling.h"
+            "${PROJECT_SOURCE_DIR}/include/DemandLoading/CubicFilter.h"
             "${PROJECT_SOURCE_DIR}/include/ShaderUtil/TextureUtil.h")
 target_compile_definitions(texture_loader_tests PRIVATE
     SAMPLING_KERNEL_PATH="${texture_sampling_kernel_CODE_OBJECT}")
