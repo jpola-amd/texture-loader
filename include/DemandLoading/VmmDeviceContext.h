@@ -87,6 +87,8 @@ struct DeviceTextureInfo
     // A mip level's pages span more than 4 GiB; see texelOffsetInLevel().
     HIP_DEMAND_INLINE bool     wideOffsets() const { return bits( sampling, 7, 1 ) != 0; }
     HIP_DEMAND_INLINE uint32_t maxAnisotropy() const { return bits( sampling, 8, 5 ); }  // 1..16; see tex2DGrad().
+    // The texels are sRGB encoded and the sampler decodes them. Set for 8-bit unsigned channels only.
+    HIP_DEMAND_INLINE bool sRGB() const { return bits( sampling, 13, 1 ) != 0; }
     HIP_DEMAND_INLINE bool isEmpty() const { return bits( sampling, 14, 1 ) != 0; }
     HIP_DEMAND_INLINE bool isLoaded() const { return bits( sampling, 15, 1 ) != 0; }
 
@@ -96,6 +98,7 @@ struct DeviceTextureInfo
     HIP_DEMAND_INLINE void setNormalizedCoords( bool normalized ) { setBits( sampling, 6, 1, normalized ? 1u : 0u ); }
     HIP_DEMAND_INLINE void setWideOffsets( bool wide ) { setBits( sampling, 7, 1, wide ? 1u : 0u ); }
     HIP_DEMAND_INLINE void setMaxAnisotropy( uint32_t samples ) { setBits( sampling, 8, 5, samples ); }
+    HIP_DEMAND_INLINE void setSRGB( bool srgb ) { setBits( sampling, 13, 1, srgb ? 1u : 0u ); }
     HIP_DEMAND_INLINE void setEmpty( bool empty ) { setBits( sampling, 14, 1, empty ? 1u : 0u ); }
     HIP_DEMAND_INLINE void setLoaded( bool loaded ) { setBits( sampling, 15, 1, loaded ? 1u : 0u ); }
 

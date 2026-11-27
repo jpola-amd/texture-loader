@@ -19,6 +19,11 @@ struct TextureDescriptor
     /// Maximum number of samples tex2DGrad takes along the major axis of a pixel's footprint, 1 to 16, like
     /// hipTextureDesc::maxAnisotropy. 1 selects isotropic filtering.
     unsigned int maxAnisotropy = 1;
+    /// The image is sRGB encoded. The sampler decodes the first three channels of a texel to linear before it
+    /// filters, like hipTextureDesc::sRGB. A fourth channel is alpha and is not decoded.
+    /// Only for images of HIP_AD_FORMAT_UNSIGNED_INT8. The flag has no effect on another format: the image source
+    /// must give linear values for it.
+    bool sRGB = false;
 };
 
 // Declared here, so that the names in Ticket mean this class also where hip_demand::TicketImpl of Ticket.h is visible.

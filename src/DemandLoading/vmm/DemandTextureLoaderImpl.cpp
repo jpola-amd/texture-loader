@@ -711,6 +711,8 @@ void DemandTextureLoaderImpl::processTextureInfo( hipStream_t stream, DemandText
     info.setMipmapFilterMode( texture.descriptor.mipmapFilterMode );
     info.setNormalizedCoords( texture.descriptor.normalizedCoords );
     info.setMaxAnisotropy( std::clamp( texture.descriptor.maxAnisotropy, 1u, 16u ) );
+    // The sampler decodes 8-bit unsigned channels only.
+    info.setSRGB( texture.descriptor.sRGB && image.format == HIP_AD_FORMAT_UNSIGNED_INT8 );
     info.setTexel( image.format, image.numChannels, bytesPerTexel );
     info.setLayout( powerOfTwoExponent( tileShape.x ), powerOfTwoExponent( tileShape.y ), image.numMipLevels, mipTailFirstLevel );
     info.width  = image.width;
