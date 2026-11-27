@@ -50,7 +50,7 @@ struct Options
     uint32_t              scalePages   = 32768;               // 2 GiB, about what one gtc_robot frame maps.
     uint32_t              virtualPages = 4u * 1024u * 1024u;  // 256 GiB, what Arnold reserves.
     bool                  sync         = false;               // hipDeviceSynchronize() inside every timed call.
-    std::string           sections     = "env,cold,reserve,cycle,run,scale,threads,cpu,pagesystem";
+    std::string           sections     = "env,cold,reserve,cycle,run,scale,threads,cpu,memory,pagesystem";
     std::string           csv;
 };
 
@@ -801,6 +801,36 @@ void runCpu( Report& report )
     unmapKernel.report( report, "cpu", name, count, "hipMemUnmap, kernel" );
 }
 
+// The device memory that 1 GiB of pages takes when the pages are allocated and mapped in runs of a given length, from
+// what hipMemGetInfo() reports as free. On gfx1201 with HIP 7.18 the report moves in steps of 64 MiB.
+void runMemory( Report& report )
+{
+    const uint32_t count = 16384;
+    for( const uint32_t length : { 1u, 2u, 3u, 4u, 5u, 6u, 7u, 8u, 12u, 16u, 64u } )
+    {
+        Series bytesPerPage;
+        for( uint32_t repetition = 0; repetition < 3; ++repetition )
+        {
+            Arena  arena( count, count );
+            size_t freeBefore = 0, freeAfter = 0, total = 0;
+            check( hipMemGetInfo( &freeBefore, &total ), "hipMemGetInfo" );
+            uint32_t mapped = 0;
+            for( uint32_t first = 0; first + length <= count; first += length )
+            {
+                arena.create( first, length );
+                arena.map( first, first, length );
+                arena.setAccess( first, length );
+                mapped += length;
+            }
+            check( hipDeviceSynchronize(), "hipDeviceSynchronize" );
+            check( hipMemGetInfo( &freeAfter, &total ), "hipMemGetInfo" );
+            bytesPerPage.add( repetition == 0, ( static_cast<double>( freeBefore ) - static_cast<double>( freeAfter ) ) / mapped );
+        }
+        bytesPerPage.report( report, "memory", "runs of " + std::to_string( length ) + " pages", count,
+                             "device memory per page", "bytes" );
+    }
+}
+
 void evict( PageSystem& pages, uint32_t firstPage, uint32_t count, uint32_t reusablePageCount )
 {
     std::vector<EvictionCandidate> candidates;
@@ -859,8 +889,8 @@ void runPageSystem( Report& report, const Options& options, uint32_t count, bool
     mapRun.report( report, "pagesystem", name, count, "map(), the run with the eviction", "ms" );
 }
 
-// PageSystem::map() for pages that planRuns() announced as neighbours: they share one allocation and one mapping, up to
-// PageSystem::MAX_RUN_PAGES of them.
+// PageSystem::map() for pages that planRuns() announced as neighbours: they share one allocation and one mapping, a
+// power of two of them and up to PageSystem::MAX_RUN_PAGES.
 void runPageSystemRuns( Report& report, const Options& options, uint32_t count )
 {
     const uint32_t reps = repetitions( options, count );
@@ -893,7 +923,10 @@ void runPageSystemRuns( Report& report, const Options& options, uint32_t count )
         mapRun.add( first, us / 1000 );
         mapPage.add( first, us / count );
 
-        const uint32_t allocations = ( count + PageSystem::MAX_RUN_PAGES - 1 ) / PageSystem::MAX_RUN_PAGES;
+        // Runs of the most pages, then one for every bit of the pages left: a run has a power of two pages.
+        uint32_t allocations = count / PageSystem::MAX_RUN_PAGES;
+        for( uint32_t rest = count % PageSystem::MAX_RUN_PAGES; rest != 0; rest &= rest - 1 )
+            allocations++;
         if( pages.mappedPageCount() != count || pages.allocationCount() != allocations )
             throw std::runtime_error( "PageSystem has " + std::to_string( pages.mappedPageCount() ) + " pages in "
                                       + std::to_string( pages.allocationCount() ) + " allocations and not "
@@ -929,7 +962,7 @@ void usage()
     std::printf(
         "vmm_mapping_cost [--counts 1,16,64,256,1024] [--samples N] [--min-reps N] [--max-reps N]\n"
         "                 [--scale-pages N] [--virtual-pages N] [--threads 1,2,4] [--sync] [--csv file]\n"
-        "                 [--sections env,cold,reserve,cycle,run,scale,threads,cpu,pagesystem]\n"
+        "                 [--sections env,cold,reserve,cycle,run,scale,threads,cpu,memory,pagesystem]\n"
         "Times the HIP virtual memory calls behind the VMM loader's PageSystem. --sync adds a\n"
         "hipDeviceSynchronize() to every timed call. Times are in microseconds unless the unit says ms.\n" );
 }
@@ -1047,6 +1080,8 @@ int main( int argc, char** argv )
             runThreads( report, options );
         if( hasSection( options, "cpu" ) )
             runCpu( report );
+        if( hasSection( options, "memory" ) )
+            runMemory( report );
         check( hipDeviceSynchronize(), "hipDeviceSynchronize" );
         if( !options.csv.empty() )
             report.writeCsv( options.csv );
