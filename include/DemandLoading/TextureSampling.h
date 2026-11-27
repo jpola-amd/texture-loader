@@ -5,6 +5,7 @@
 /// @note This header requires HIP types. Include <hip/hip_runtime.h> before this header.  
 ///       Must be compiled with HIP compiler (hipcc) for device code.
 
+#include "DemandLoading/CubicFilter.h"
 #include "DemandLoading/DeviceContext.h"
 #include "DemandLoading/LinearMipFootprint.h"
 #include "ShaderUtil/TextureUtil.h"
@@ -237,58 +238,10 @@ __device__ inline Sample tex2D(const DeviceContext& ctx, unsigned int textureId,
 }
 
 namespace detail {
-__device__ __forceinline__ float4 cubicWeights(float x) {
-    float4 w;
-    w.x = -x * x * x + 3.0f * x * x - 3.0f * x + 1.0f;
-    w.y = 3.0f * x * x * x - 6.0f * x * x + 4.0f;
-    w.z = -3.0f * x * x * x + 3.0f * x * x + 3.0f * x + 1.0f;
-    w.w = x * x * x;
-    return w * (1.0f / 6.0f);
-}
-
 __device__ __forceinline__ float getPixelSpanForCubic(float2 ddx, float2 ddy, float width, float height) {
     const float spanX = fmaxf(fabsf(ddx.x), fabsf(ddy.x)) * width;
     const float spanY = fmaxf(fabsf(ddx.y), fabsf(ddy.y)) * height;
     return fmaxf(spanX, spanY) + 1.0e-8f;
-}
-
-// Keep the gradients usable: not zero, not shorter than a texel and not more anisotropic than 16:1.
-__device__ __forceinline__ void fixGradients(float2& ddx, float2& ddy, int width, int height) {
-    const float invAniso2 = 1.0f / (16.0f * 16.0f);
-    const float minVal = 0.99f / fmaxf((float)width, (float)height);
-
-    float ddx2 = ddx.x * ddx.x + ddx.y * ddx.y;
-    float ddy2 = ddy.x * ddy.x + ddy.y * ddy.y;
-    if (ddx2 > minVal * minVal && ddy2 > minVal * minVal && ddx2 >= invAniso2 * ddy2 &&
-        ddy2 >= invAniso2 * ddx2)
-        return;
-
-    if (ddx2 == 0.0f)
-        ddx = make_float2(minVal, 0.0f);
-    if (ddy2 == 0.0f)
-        ddy = make_float2(0.0f, minVal);
-
-    ddx2 = ddx.x * ddx.x + ddx.y * ddx.y;
-    if (ddx2 < minVal * minVal) {
-        const float scale = minVal / sqrtf(ddx2);
-        ddx = make_float2(ddx.x * scale, ddx.y * scale);
-    }
-    ddy2 = ddy.x * ddy.x + ddy.y * ddy.y;
-    if (ddy2 < minVal * minVal) {
-        const float scale = minVal / sqrtf(ddy2);
-        ddy = make_float2(ddy.x * scale, ddy.y * scale);
-    }
-
-    ddx2 = ddx.x * ddx.x + ddx.y * ddx.y;
-    ddy2 = ddy.x * ddy.x + ddy.y * ddy.y;
-    if (ddx2 * invAniso2 > ddy2) {
-        const float scale = sqrtf(ddy2 / (ddx2 * invAniso2));
-        ddx = make_float2(ddx.x * scale, ddx.y * scale);
-    }
-    if (ddy2 * invAniso2 > ddx2) {
-        const float scale = sqrtf(ddx2 / (ddy2 * invAniso2));
-        ddy = make_float2(ddy.x * scale, ddy.y * scale);
-    }
 }
 
 // Cubic B-spline filter of one mip level from four bilinear fetches.
@@ -342,6 +295,35 @@ __device__ __forceinline__ float4 sampleLinearMip(hipTextureObject_t texture, in
     }
     return result * (1.0f / taps);
 }
+
+// The filter of tex2DCubic() on a texture object: the mix of the linear and the cubic filter that
+// selectCubicFilter() (CubicFilter.h) selects.
+__device__ __forceinline__ float4 sampleCubic(hipTextureObject_t texture, int texWidth, int texHeight,
+                                              int numMipLevels, bool pointMips, float s, float t,
+                                              float2 ddx, float2 ddy, unsigned int filterMode) {
+    const CubicFilter filter =
+        selectCubicFilter(texWidth, texHeight, numMipLevels, pointMips, filterMode, ddx, ddy);
+
+    // The footprint is computed for 16:1 anisotropy, the OptiX Toolkit default. The hardware mip
+    // blend is not linear, so blend and take the anisotropic taps in software (sampleLinearMip).
+    float4 result = sampleLinearMip(texture, texWidth, texHeight, numMipLevels, pointMips, s, t, ddx, ddy,
+                                    CUBIC_MAX_ANISOTROPY);
+    if (filter.cubicBlend <= 0.0f)
+        return result;
+
+    int mipLevel = filter.level;
+    float4 cubic = cubicFetch(texture, s, t, mipLevel, max(texWidth >> mipLevel, 1),
+                              max(texHeight >> mipLevel, 1));
+    result = lerp4(result, cubic, filter.cubicBlend);
+
+    // Blend with the next level for bicubic
+    if (!filter.blendNextLevel)
+        return result;
+    ++mipLevel;
+    cubic = cubicFetch(texture, s, t, mipLevel, max(texWidth >> mipLevel, 1),
+                       max(texHeight >> mipLevel, 1));
+    return lerp4(cubic, result, (float)mipLevel - filter.mipLevel);
+}
 }  // namespace detail
 
 /// Cubic filtered sample with explicit gradients, as in the OptiX Toolkit's tex2DCubic.
@@ -360,52 +342,9 @@ __device__ inline bool tex2DCubic(const DeviceContext& ctx, unsigned int texture
     }
 
     const hipTextureObject_t texture = (hipTextureObject_t)sampler->texture;
-    const int texWidth = (int)sampler->width;
-    const int texHeight = (int)sampler->height;
-    const int numMipLevels = max((int)sampler->desc.numMipLevels, 1);
-    const bool pointMips = sampler->desc.mipmapFilterMode == 0;
-    // The footprint is computed for 16:1 anisotropy, the OptiX Toolkit default. The hardware mip
-    // blend is not linear, so blend and take the anisotropic taps in software (sampleLinearMip).
-    const float invAnisotropy = 1.0f / 16.0f;
-
-    const float p1 = (ddx.x * texWidth) * (ddx.x * texWidth) + (ddx.y * texHeight) * (ddx.y * texHeight);
-    const float p2 = (ddy.x * texWidth) * (ddy.x * texWidth) + (ddy.y * texHeight) * (ddy.y * texHeight);
-    const float maxGradientLengthInPixels = sqrtf(fmaxf(p1, p2));
-
-    detail::fixGradients(ddx, ddy, texWidth, texHeight);
-
-    const bool bicubic = filterMode == 2;
-    float cubicBlend = bicubic ? 1.0f : 0.0f;
-    if (filterMode == 3 && maxGradientLengthInPixels < 2.0f)
-        cubicBlend = fminf(2.0f - maxGradientLengthInPixels, 1.0f);
-
-    // Only bicubic picks a mip level here; smart bicubic cubic-filters the base level.
-    float ml = 0.0f;
-    int mipLevel = 0;
-    if (bicubic) {
-        ml = getMipLevel(ddx, ddy, texWidth, texHeight, invAnisotropy);
-        if (pointMips)
-            ml = fmaxf(0.0f, ceilf(ml - 0.5f));
-        ml = fminf(ml, (float)(numMipLevels - 1));
-        mipLevel = max((int)floorf(ml), 0);
-    }
-
-    result = detail::sampleLinearMip(texture, texWidth, texHeight, numMipLevels, pointMips, s, t, ddx, ddy,
-                                     1.0f / invAnisotropy);
-    if (cubicBlend <= 0.0f)
-        return true;
-
-    float4 cubic = detail::cubicFetch(texture, s, t, mipLevel, max(texWidth >> mipLevel, 1),
-                                      max(texHeight >> mipLevel, 1));
-    result = detail::lerp4(result, cubic, cubicBlend);
-
-    // Blend with the next level for bicubic
-    if (!bicubic || pointMips || ml == (float)mipLevel || ml <= 0.0f)
-        return true;
-    ++mipLevel;
-    cubic = detail::cubicFetch(texture, s, t, mipLevel, max(texWidth >> mipLevel, 1),
-                               max(texHeight >> mipLevel, 1));
-    result = detail::lerp4(cubic, result, (float)mipLevel - ml);
+    result = detail::sampleCubic(texture, (int)sampler->width, (int)sampler->height,
+                                 max((int)sampler->desc.numMipLevels, 1),
+                                 sampler->desc.mipmapFilterMode == 0, s, t, ddx, ddy, filterMode);
     return true;
 }
 

@@ -4,6 +4,7 @@
 
 #include "VmmLoaderTestUtils.h"
 #include "VmmSamplerTestTypes.h"
+#include <array>
 #include <cmath>
 #include <filesystem>
 #include <string>
@@ -33,6 +34,11 @@ class NativeTexture
 {
   public:
     NativeTexture( TestImage& image, hipTextureAddressMode addressMode )
+        : NativeTexture( image, addressMode, addressMode )
+    {
+    }
+
+    NativeTexture( TestImage& image, hipTextureAddressMode addressModeX, hipTextureAddressMode addressModeY )
     {
         const TextureInfo& info = image.getInfo();
         EXPECT_EQ( info.numChannels, 4u );
@@ -53,8 +59,8 @@ class NativeTexture
         resourceDesc.resType           = hipResourceTypeMipmappedArray;
         resourceDesc.res.mipmap.mipmap = array_;
         hipTextureDesc textureDesc{};
-        textureDesc.addressMode[0]      = addressMode;
-        textureDesc.addressMode[1]      = addressMode;
+        textureDesc.addressMode[0]      = addressModeX;
+        textureDesc.addressMode[1]      = addressModeY;
         textureDesc.filterMode          = hipFilterModeLinear;
         textureDesc.mipmapFilterMode    = hipFilterModeLinear;
         textureDesc.readMode            = hipReadModeNormalizedFloat;
@@ -82,6 +88,213 @@ class NativeTexture
 float maxChannelDifference( const float4& a, const float4& b )
 {
     return std::max( std::max( std::fabs( a.x - b.x ), std::fabs( a.y - b.y ) ), std::max( std::fabs( a.z - b.z ), std::fabs( a.w - b.w ) ) );
+}
+
+// The values a sampler must return for a 4-channel Noise TestImage, computed on the host from its texels. Texel
+// coordinates are computed in float, as on the device, so that both take the same texels. The weights are exact.
+class ReferenceSampler
+{
+  public:
+    using Value = std::array<double, 4>;
+
+    ReferenceSampler( const TestImage& image, hipTextureAddressMode addressModeX, hipTextureAddressMode addressModeY )
+        : width_( image.getInfo().width )
+        , height_( image.getInfo().height )
+        , numLevels_( image.getInfo().numMipLevels )
+        , addressModes_{ addressModeX, addressModeY }
+    {
+    }
+
+    uint32_t levelWidth( uint32_t level ) const { return std::max( width_ >> level, 1u ); }
+    uint32_t levelHeight( uint32_t level ) const { return std::max( height_ >> level, 1u ); }
+
+    static Value mix( const Value& a, const Value& b, double t )
+    {
+        Value value;
+        for( size_t c = 0; c < 4; ++c )
+            value[c] = a[c] + ( b[c] - a[c] ) * t;
+        return value;
+    }
+
+    static float4 toFloat4( const Value& value )
+    {
+        return make_float4( static_cast<float>( value[0] ), static_cast<float>( value[1] ), static_cast<float>( value[2] ),
+                            static_cast<float>( value[3] ) );
+    }
+
+    // A texel after the address modes. A texel outside the level reads as zero in the border mode.
+    Value texel( uint32_t level, int x, int y ) const
+    {
+        if( !applyAddressMode( x, static_cast<int>( levelWidth( level ) ), addressModes_[0] )
+            || !applyAddressMode( y, static_cast<int>( levelHeight( level ) ), addressModes_[1] ) )
+            return Value{};
+        Value value;
+        for( uint32_t c = 0; c < 4; ++c )
+            value[c] = TestImage::noiseTexel( level, static_cast<uint32_t>( x ), static_cast<uint32_t>( y ), c ) / 255.0;
+        return value;
+    }
+
+    Value point( uint32_t level, float u, float v ) const
+    {
+        return texel( level, static_cast<int>( std::floor( u * static_cast<float>( levelWidth( level ) ) ) ),
+                      static_cast<int>( std::floor( v * static_cast<float>( levelHeight( level ) ) ) ) );
+    }
+
+    Value bilinear( uint32_t level, float u, float v ) const
+    {
+        const float fx = u * static_cast<float>( levelWidth( level ) ) - 0.5f;
+        const float fy = v * static_cast<float>( levelHeight( level ) ) - 0.5f;
+        const int   x0 = static_cast<int>( std::floor( fx ) );
+        const int   y0 = static_cast<int>( std::floor( fy ) );
+        const double wx = static_cast<double>( fx ) - x0;
+        const double wy = static_cast<double>( fy ) - y0;
+        return mix( mix( texel( level, x0, y0 ), texel( level, x0 + 1, y0 ), wx ),
+                    mix( texel( level, x0, y0 + 1 ), texel( level, x0 + 1, y0 + 1 ), wx ), wy );
+    }
+
+    // tex2DLod(): the texel filter on one level, or on two levels blended linearly in the fraction of the lod.
+    Value lod( float u, float v, float lod, hipTextureFilterMode filter, hipTextureFilterMode mipFilter = hipFilterModeLinear ) const
+    {
+        lod                    = std::clamp( lod, 0.0f, static_cast<float>( numLevels_ - 1 ) );
+        const bool     pointMips = mipFilter == hipFilterModePoint;
+        const uint32_t level     = static_cast<uint32_t>( std::floor( pointMips ? lod + 0.5f : lod ) );
+        const float    t         = pointMips ? 0.0f : lod - static_cast<float>( level );
+        const auto filterLevel = [&]( uint32_t l ) { return filter == hipFilterModePoint ? point( l, u, v ) : bilinear( l, u, v ); };
+        if( t == 0.0f || level + 1 >= numLevels_ )
+            return filterLevel( level );
+        return mix( filterLevel( level ), filterLevel( level + 1 ), t );
+    }
+
+    // The cubic B-spline over the 4x4 texels of a level.
+    Value cubicLevel( uint32_t level, float u, float v ) const
+    {
+        const float fx = u * static_cast<float>( levelWidth( level ) ) - 0.5f;
+        const float fy = v * static_cast<float>( levelHeight( level ) ) - 0.5f;
+        const int   i  = static_cast<int>( std::floor( fx ) );
+        const int   j  = static_cast<int>( std::floor( fy ) );
+        const std::array<double, 4> wx = splineWeights( static_cast<double>( fx ) - i );
+        const std::array<double, 4> wy = splineWeights( static_cast<double>( fy ) - j );
+        Value value{};
+        for( int row = 0; row < 4; ++row )
+        {
+            for( int col = 0; col < 4; ++col )
+            {
+                const Value t = texel( level, i - 1 + col, j - 1 + row );
+                for( size_t c = 0; c < 4; ++c )
+                    value[c] += wx[col] * wy[row] * t[c];
+            }
+        }
+        return value;
+    }
+
+    // tex2DCubic() of a texture with the linear texel filter, for a footprint that is `texels` texels of the finest
+    // level long on both axes. The gradients of such a footprint are made 0.99 texels long when they are shorter,
+    // and its mip level is the logarithm of its length.
+    Value cubic( float u, float v, float texels, uint32_t filterMode, hipTextureFilterMode mipFilter = hipFilterModeLinear ) const
+    {
+        const bool  pointMips      = mipFilter == hipFilterModePoint;
+        const float lastLevel      = static_cast<float>( numLevels_ - 1 );
+        const float footprintLevel = std::log2( std::max( texels, 0.99f ) );
+        if( filterMode == 2 )
+        {
+            // Bicubic: the cubic filter on the level of the footprint, or on two levels blended.
+            float ml = pointMips ? std::max( 0.0f, std::ceil( footprintLevel - 0.5f ) ) : footprintLevel;
+            ml       = std::min( ml, lastLevel );
+            const uint32_t level = static_cast<uint32_t>( std::max( std::floor( ml ), 0.0f ) );
+            Value          value = cubicLevel( level, u, v );
+            if( !pointMips && ml > 0.0f && ml != static_cast<float>( level ) )
+                value = mix( cubicLevel( level + 1, u, v ), value, static_cast<double>( level + 1 ) - ml );
+            return value;
+        }
+
+        // Smart bicubic: the cubic filter on level 0 up to a footprint of one texel, the linear lookup from two
+        // texels, and a blend between. Another filter mode: the linear lookup.
+        const float linearLevel = std::clamp( pointMips ? std::ceil( footprintLevel - 0.5f ) : footprintLevel, 0.0f, lastLevel );
+        const Value linear      = lod( u, v, linearLevel, hipFilterModeLinear, mipFilter );
+        const float blend       = filterMode == 3 && texels < 2.0f ? std::min( 2.0f - texels, 1.0f ) : 0.0f;
+        return blend > 0.0f ? mix( linear, cubicLevel( 0, u, v ), blend ) : linear;
+    }
+
+  private:
+    static std::array<double, 4> splineWeights( double x )
+    {
+        return { ( 1 - x ) * ( 1 - x ) * ( 1 - x ) / 6, ( 3 * x * x * x - 6 * x * x + 4 ) / 6,
+                 ( -3 * x * x * x + 3 * x * x + 3 * x + 1 ) / 6, x * x * x / 6 };
+    }
+
+    // Returns false for a coordinate outside the level in the border mode.
+    static bool applyAddressMode( int& coordinate, int extent, hipTextureAddressMode mode )
+    {
+        switch( mode )
+        {
+            case hipAddressModeWrap:
+                coordinate = ( ( coordinate % extent ) + extent ) % extent;
+                return true;
+            case hipAddressModeMirror:
+            {
+                const int period = 2 * extent;
+                coordinate       = ( ( coordinate % period ) + period ) % period;
+                coordinate       = coordinate < extent ? coordinate : period - 1 - coordinate;
+                return true;
+            }
+            case hipAddressModeBorder:
+                return coordinate >= 0 && coordinate < extent;
+            case hipAddressModeClamp:
+            default:
+                coordinate = std::clamp( coordinate, 0, extent - 1 );
+                return true;
+        }
+    }
+
+    uint32_t              width_;
+    uint32_t              height_;
+    uint32_t              numLevels_;
+    hipTextureAddressMode addressModes_[2];
+};
+
+SamplePoint lodPoint( float x, float y, float lod, uint32_t textureSize )
+{
+    const float texels = std::exp2( lod ) / static_cast<float>( textureSize );
+    SamplePoint point;
+    point.x   = x;
+    point.y   = y;
+    point.lod = lod;
+    point.ddx = { texels, 0.0f };
+    point.ddy = { 0.0f, texels };
+    return point;
+}
+
+// A point with a footprint that is `texels` texels of the finest level long on both axes, in a texture of any shape.
+SamplePoint texelPoint( float x, float y, float texels, uint32_t width, uint32_t height )
+{
+    SamplePoint point;
+    point.x   = x;
+    point.y   = y;
+    point.lod = std::log2( texels );
+    point.ddx = { texels / static_cast<float>( width ), 0.0f };
+    point.ddy = { 0.0f, texels / static_cast<float>( height ) };
+    return point;
+}
+
+// Points at the given distances from each edge of the texture and from two of its corners, in texels of the finest
+// level. A negative distance is outside the texture.
+std::vector<SamplePoint> edgePoints( const std::vector<float>& distances, const std::vector<float>& lods, uint32_t textureSize )
+{
+    std::vector<SamplePoint> points;
+    for( float lod : lods )
+    {
+        for( float distance : distances )
+        {
+            const float d = distance / static_cast<float>( textureSize );
+            points.push_back( lodPoint( d, 0.37f, lod, textureSize ) );
+            points.push_back( lodPoint( 1.0f - d, 0.61f, lod, textureSize ) );
+            points.push_back( lodPoint( 0.29f, d, lod, textureSize ) );
+            points.push_back( lodPoint( 0.83f, 1.0f - d, lod, textureSize ) );
+            points.push_back( lodPoint( d, d, lod, textureSize ) );
+            points.push_back( lodPoint( 1.0f - d, d * 0.5f, lod, textureSize ) );
+        }
+    }
+    return points;
 }
 
 // A grid of points over [low, high)^2 and the given lods, with isotropic gradients of 2^lod texels.
@@ -127,6 +340,8 @@ class VmmSamplerTest : public VmmLoaderTest
         ASSERT_EQ( hipModuleGetFunction( &nativeGrad_, module_, "sampleNativeGrad" ), hipSuccess );
         ASSERT_EQ( hipModuleGetFunction( &vmmGradLinearMip_, module_, "sampleVmmGradLinearMip" ), hipSuccess );
         ASSERT_EQ( hipModuleGetFunction( &nativeGradLinearMip_, module_, "sampleNativeGradLinearMip" ), hipSuccess );
+        ASSERT_EQ( hipModuleGetFunction( &vmmCubic_, module_, "sampleVmmCubic" ), hipSuccess );
+        ASSERT_EQ( hipModuleGetFunction( &nativeCubic_, module_, "sampleNativeCubic" ), hipSuccess );
     }
 
     void TearDown() override
@@ -172,31 +387,34 @@ class VmmSamplerTest : public VmmLoaderTest
         ASSERT_EQ( hipModuleLaunchKernel( kernel, ( count + blockSize - 1 ) / blockSize, 1, 1, blockSize, 1, 1, 0, stream_, args, nullptr ), hipSuccess );
     }
 
+    // The UDIM kernel and the cubic kernel take one more argument than the others: the channel, or the filter mode.
+    bool takesArgument( hipFunction_t kernel ) const { return kernel == vmmUdim_ || kernel == vmmCubic_; }
+
     // One launch of a VMM sampling kernel on the current context, without a request pass.
-    std::vector<SampleResult> sampleVmmOnce( hipFunction_t kernel, uint32_t textureId, const std::vector<SamplePoint>& points, uint32_t channel = 0 )
+    std::vector<SampleResult> sampleVmmOnce( hipFunction_t kernel, uint32_t textureId, const std::vector<SamplePoint>& points, uint32_t argument = 0 )
     {
         Launch launch;
         upload( launch, points );
-        void* lodArgs[]  = { &context_, &textureId, &launch.points, &launch.count, &launch.results };
-        void* udimArgs[] = { &context_, &textureId, &channel, &launch.points, &launch.count, &launch.results };
-        launchKernel( kernel, kernel == vmmUdim_ ? udimArgs : lodArgs, launch.count );
+        void* plainArgs[]    = { &context_, &textureId, &launch.points, &launch.count, &launch.results };
+        void* argumentArgs[] = { &context_, &textureId, &argument, &launch.points, &launch.count, &launch.results };
+        launchKernel( kernel, takesArgument( kernel ) ? argumentArgs : plainArgs, launch.count );
         EXPECT_EQ( hipStreamSynchronize( stream_ ), hipSuccess );
         return download( launch );
     }
 
     // Samples and processes the requests the sampler records, pass after pass, until every point is resident or
     // maxPasses. Returns the results of the last pass and the number of passes in passes.
-    std::vector<SampleResult> sampleVmm( hipFunction_t kernel, uint32_t textureId, const std::vector<SamplePoint>& points, uint32_t& passes, uint32_t channel = 0, uint32_t maxPasses = 16 )
+    std::vector<SampleResult> sampleVmm( hipFunction_t kernel, uint32_t textureId, const std::vector<SamplePoint>& points, uint32_t& passes, uint32_t argument = 0, uint32_t maxPasses = 16 )
     {
         Launch launch;
         upload( launch, points );
-        void* lodArgs[]  = { &context_, &textureId, &launch.points, &launch.count, &launch.results };
-        void* udimArgs[] = { &context_, &textureId, &channel, &launch.points, &launch.count, &launch.results };
+        void* plainArgs[]    = { &context_, &textureId, &launch.points, &launch.count, &launch.results };
+        void* argumentArgs[] = { &context_, &textureId, &argument, &launch.points, &launch.count, &launch.results };
         std::vector<SampleResult> results;
         for( passes = 1; passes <= maxPasses; ++passes )
         {
             loader_->launchPrepare( stream_, context_ );
-            launchKernel( kernel, kernel == vmmUdim_ ? udimArgs : lodArgs, launch.count );
+            launchKernel( kernel, takesArgument( kernel ) ? argumentArgs : plainArgs, launch.count );
             loader_->processRequests( stream_, context_ ).wait();
             EXPECT_EQ( hipStreamSynchronize( stream_ ), hipSuccess );
             results = download( launch );
@@ -212,6 +430,22 @@ class VmmSamplerTest : public VmmLoaderTest
         upload( launch, points );
         void* args[] = { &texture, &launch.points, &launch.count, &launch.results };
         launchKernel( kernel, args, launch.count );
+        EXPECT_EQ( hipStreamSynchronize( stream_ ), hipSuccess );
+        return download( launch );
+    }
+
+    // The cubic filter of the hardware-texture loader on a native texture with the content of the image.
+    std::vector<SampleResult> sampleNativeCubic( hipTextureObject_t texture, const TestImage& image, uint32_t filterMode, const std::vector<SamplePoint>& points )
+    {
+        Launch launch;
+        upload( launch, points );
+        NativeCubicLookup lookup;
+        lookup.width        = image.getInfo().width;
+        lookup.height       = image.getInfo().height;
+        lookup.numMipLevels = image.getInfo().numMipLevels;
+        lookup.filterMode   = filterMode;
+        void* args[]        = { &texture, &lookup, &launch.points, &launch.count, &launch.results };
+        launchKernel( nativeCubic_, args, launch.count );
         EXPECT_EQ( hipStreamSynchronize( stream_ ), hipSuccess );
         return download( launch );
     }
@@ -244,6 +478,34 @@ class VmmSamplerTest : public VmmLoaderTest
         return ( word >> ( resourceId % 32 ) ) & 1u;
     }
 
+    // The number of pages of a texture, tiles and mip tail, that the last launch referenced.
+    uint32_t numReferencedPages( const DeviceTextureInfo& info )
+    {
+        uint32_t count = 0;
+        for( uint32_t level = info.cascadeLevel; level < info.mipTailFirstLevel(); ++level )
+        {
+            const DeviceMipLevel mip = info.getMipLevel( level );
+            for( uint32_t page = 0; page < mip.pageCount(); ++page )
+                count += isReferenced( pageResourceId( mip.startPage + page ) ) ? 1u : 0u;
+        }
+        if( info.mipTailFirstLevel() < info.mipCount() )
+            count += isReferenced( pageResourceId( info.mipTailPage ) ) ? 1u : 0u;
+        return count;
+    }
+
+    // Results that are resident with the value that valueAt( point ) returns as a ReferenceSampler::Value.
+    template <class ValueAt>
+    static std::vector<SampleResult> referenceResults( const std::vector<SamplePoint>& points, ValueAt&& valueAt )
+    {
+        std::vector<SampleResult> results( points.size() );
+        for( size_t i = 0; i < points.size(); ++i )
+        {
+            results[i].value    = ReferenceSampler::toFloat4( valueAt( points[i] ) );
+            results[i].resident = 1u;
+        }
+        return results;
+    }
+
     std::shared_ptr<TestImage> uniformImage( uint8_t value ) { return std::make_shared<TestImage>( 256, 256, 1, true, value, 4 ); }
 
     static SamplePoint pointAt( float x, float y, float texels = 1.0f / 256.0f )
@@ -264,10 +526,31 @@ class VmmSamplerTest : public VmmLoaderTest
     hipFunction_t nativeGrad_ = nullptr;
     hipFunction_t vmmGradLinearMip_    = nullptr;
     hipFunction_t nativeGradLinearMip_ = nullptr;
+    hipFunction_t vmmCubic_            = nullptr;
+    hipFunction_t nativeCubic_         = nullptr;
 };
 
 // Hardware filtering weights have 8 fractional bits; a level blend compounds two of them.
 constexpr float filterTolerance = 2.5f / 255.0f;
+
+// The hardware-texture loader takes its cubic filter as four bilinear fetches, whose weights have 8 bits. The
+// largest difference measured on gfx1201 is 0.002.
+constexpr float cubicHardwareTolerance = 1.0f / 128.0f;
+
+constexpr uint32_t bicubic      = 2;
+constexpr uint32_t smartBicubic = 3;
+
+// Footprints of a cubic lookup as the logarithm of their length in texels: magnified, one texel, between one texel
+// and two, where smart bicubic fades to the linear filter, two texels, and levels and blends of levels up to the end
+// of the chain and past it.
+const std::vector<float> cubicLods{ -2.0f, 0.0f, 0.585f, 0.926f, 1.0f, 1.585f, 2.0f, 2.29f, 2.7f, 5.25f, 9.0f, 12.0f };
+
+// The VMM sampler filters in float: against a host reference only rounding is left.
+constexpr float referenceTolerance = 1.0e-4f;
+
+// Distances from an edge, in texels of the finest level, that put the taps of a filter inside, across and outside the
+// edge on several levels. None of them is on a texel boundary of a level.
+const std::vector<float> edgeDistances{ -21.3f, -5.7f, -2.2f, -1.3f, -0.8f, -0.3f, 0.3f, 0.8f, 1.3f, 5.7f };
 
 }  // namespace
 
@@ -356,6 +639,489 @@ TEST_F( VmmSamplerTest, WrapAddressModeMatchesTheNativeTexture )
     const std::vector<SampleResult> vmm    = sampleVmm( vmmLod_, texture.getId(), points, passes );
     const std::vector<SampleResult> expected = sampleNative( nativeLod_, native.get(), points );
     expectMatch( points, vmm, expected, filterTolerance );
+}
+
+TEST_F( VmmSamplerTest, BorderAddressModeReadsZeroOutsideTheTexture )
+{
+    createLoader( defaultOptions() );
+    // 512x512 rgba8: levels 0 to 2 are tiles of 128x128, levels 3 to 9 are the mip tail.
+    for( hipTextureFilterMode filter : { hipFilterModePoint, hipFilterModeLinear } )
+    {
+        SCOPED_TRACE( filter == hipFilterModePoint ? "point filter" : "linear filter" );
+        const auto image = std::make_shared<TestImage>( 512, 512, 10, TestImage::Pattern::Noise, 0, 4 );
+        const ReferenceSampler reference( *image, hipAddressModeBorder, hipAddressModeBorder );
+
+        TextureDescriptor descriptor{};
+        descriptor.addressMode[0] = hipAddressModeBorder;
+        descriptor.addressMode[1] = hipAddressModeBorder;
+        descriptor.filterMode     = filter;
+        const DemandTexture& texture = loader_->createTexture( image, descriptor );
+
+        // On a level and between two, in the tiles, in the mip tail and across the two.
+        const std::vector<float>       lods{ 0.0f, 0.5f, 1.0f, 1.6f, 2.3f, 5.25f };
+        std::vector<SamplePoint>       points = gridPoints( 16, -0.3f, 1.3f, lods, 512 );
+        const std::vector<SamplePoint> edges  = edgePoints( edgeDistances, lods, 512 );
+        points.insert( points.end(), edges.begin(), edges.end() );
+
+        uint32_t                        passes = 0;
+        const std::vector<SampleResult> vmm    = sampleVmm( vmmLod_, texture.getId(), points, passes );
+        EXPECT_LE( passes, 3u );
+        const std::vector<SampleResult> expected =
+            referenceResults( points, [&]( const SamplePoint& p ) { return reference.lod( p.x, p.y, p.lod, filter ); } );
+        expectMatch( points, vmm, expected, referenceTolerance );
+    }
+}
+
+TEST_F( VmmSamplerTest, BorderAddressModeIsPerAxis )
+{
+    createLoader( defaultOptions() );
+    const std::pair<hipTextureAddressMode, hipTextureAddressMode> modes[] = {
+        { hipAddressModeBorder, hipAddressModeWrap }, { hipAddressModeMirror, hipAddressModeBorder }, { hipAddressModeClamp, hipAddressModeBorder } };
+    for( const auto& mode : modes )
+    {
+        SCOPED_TRACE( ::testing::Message() << "address modes " << mode.first << ", " << mode.second );
+        const auto image = std::make_shared<TestImage>( 512, 512, 10, TestImage::Pattern::Noise, 0, 4 );
+        const ReferenceSampler reference( *image, mode.first, mode.second );
+
+        TextureDescriptor descriptor{};
+        descriptor.addressMode[0] = mode.first;
+        descriptor.addressMode[1] = mode.second;
+        const DemandTexture& texture = loader_->createTexture( image, descriptor );
+
+        const std::vector<float>       lods{ 0.0f, 1.6f, 4.0f };
+        std::vector<SamplePoint>       points = gridPoints( 16, -1.3f, 2.3f, lods, 512 );
+        const std::vector<SamplePoint> edges  = edgePoints( edgeDistances, lods, 512 );
+        points.insert( points.end(), edges.begin(), edges.end() );
+
+        uint32_t                        passes = 0;
+        const std::vector<SampleResult> vmm    = sampleVmm( vmmLod_, texture.getId(), points, passes );
+        const std::vector<SampleResult> expected =
+            referenceResults( points, [&]( const SamplePoint& p ) { return reference.lod( p.x, p.y, p.lod, hipFilterModeLinear ); } );
+        expectMatch( points, vmm, expected, referenceTolerance );
+    }
+}
+
+// The native texture is the reference of the tests that compare with the hardware sampler at a border, so its border
+// mode is checked first. On whole levels only: the hardware does not blend two levels linearly.
+TEST_F( VmmSamplerTest, NativeBorderTextureReadsZeroOutsideTheTexture )
+{
+    const auto image = std::make_shared<TestImage>( 512, 512, 10, TestImage::Pattern::Noise, 0, 4 );
+    NativeTexture          native( *image, hipAddressModeBorder );
+    const ReferenceSampler reference( *image, hipAddressModeBorder, hipAddressModeBorder );
+
+    const std::vector<float>       lods{ 0.0f, 2.0f, 5.0f };
+    std::vector<SamplePoint>       points = gridPoints( 16, -0.3f, 1.3f, lods, 512 );
+    const std::vector<SamplePoint> edges  = edgePoints( edgeDistances, lods, 512 );
+    points.insert( points.end(), edges.begin(), edges.end() );
+
+    const std::vector<SampleResult> hardware = sampleNative( nativeLod_, native.get(), points );
+    const std::vector<SampleResult> expected =
+        referenceResults( points, [&]( const SamplePoint& p ) { return reference.lod( p.x, p.y, p.lod, hipFilterModeLinear ); } );
+    expectMatch( points, hardware, expected, filterTolerance );
+}
+
+TEST_F( VmmSamplerTest, Tex2DGradLinearMipAtABorderMatchesTheHardwareTextureLoader )
+{
+    createLoader( defaultOptions() );
+    const auto image = std::make_shared<TestImage>( 1024, 1024, 11, TestImage::Pattern::Noise, 0, 4 );
+    NativeTexture native( *image, hipAddressModeBorder );
+
+    TextureDescriptor descriptor{};
+    descriptor.addressMode[0] = hipAddressModeBorder;
+    descriptor.addressMode[1] = hipAddressModeBorder;
+    const DemandTexture& texture = loader_->createTexture( image, descriptor );
+
+    // Every other footprint is stretched, so that its taps lie along a line that crosses the edge.
+    std::vector<SamplePoint> points = edgePoints( edgeDistances, { 0.0f, 0.5f, 1.3f, 2.0f, 4.6f }, 1024 );
+    for( size_t i = 0; i < points.size(); i += 2 )
+    {
+        const float stretch = ( i % 4 == 0 ) ? 4.0f : 20.0f;
+        float2&     axis    = ( i % 8 < 4 ) ? points[i].ddx : points[i].ddy;
+        axis.x *= stretch;
+        axis.y *= stretch;
+    }
+
+    uint32_t                        passes = 0;
+    const std::vector<SampleResult> vmm    = sampleVmm( vmmGradLinearMip_, texture.getId(), points, passes );
+    EXPECT_LE( passes, 3u );
+    const std::vector<SampleResult> expected = sampleNative( nativeGradLinearMip_, native.get(), points );
+    expectMatch( points, vmm, expected, filterTolerance );
+}
+
+TEST_F( VmmSamplerTest, LookupOutsideABorderTextureNeedsNoTile )
+{
+    createLoader( defaultOptions() );
+    const auto image = std::make_shared<TestImage>( 1024, 1024, 11, TestImage::Pattern::Noise, 0, 4 );
+    TextureDescriptor descriptor{};
+    descriptor.addressMode[0] = hipAddressModeBorder;
+    descriptor.addressMode[1] = hipAddressModeBorder;
+    const DemandTexture&    texture = loader_->createTexture( image, descriptor );
+    const DeviceTextureInfo info    = loadTextureInfo( texture );
+
+    // Every tap is outside the texture on each level that these lookups read: in the tiles, in the tail and across.
+    std::vector<SamplePoint> outside;
+    for( float lod : { 0.0f, 0.5f, 3.4f, 6.0f } )
+    {
+        outside.push_back( lodPoint( -0.25f, 0.5f, lod, 1024 ) );
+        outside.push_back( lodPoint( 1.25f, 0.5f, lod, 1024 ) );
+        outside.push_back( lodPoint( 0.5f, -0.25f, lod, 1024 ) );
+        outside.push_back( lodPoint( 0.5f, 1.25f, lod, 1024 ) );
+        outside.push_back( lodPoint( -0.5f, 1.5f, lod, 1024 ) );
+    }
+    for( hipFunction_t kernel : { vmmLod_, vmmGrad_, vmmGradLinearMip_ } )
+    {
+        loader_->launchPrepare( stream_, context_ );
+        const std::vector<SampleResult> results = sampleVmmOnce( kernel, texture.getId(), outside );
+        for( size_t i = 0; i < results.size(); ++i )
+        {
+            EXPECT_EQ( results[i].resident, 1u ) << "point " << i;
+            EXPECT_EQ( maxChannelDifference( results[i].value, make_float4( 0.0f, 0.0f, 0.0f, 0.0f ) ), 0.0f ) << "point " << i;
+        }
+        EXPECT_EQ( numReferencedPages( info ), 0u );
+    }
+
+    // Through the request passes they are resident at once, and the loader reads nothing for them.
+    uint32_t passes = 0;
+    sampleVmm( vmmLod_, texture.getId(), outside, passes );
+    EXPECT_EQ( passes, 1u );
+    EXPECT_EQ( image->getNumTilesRead(), 0u );
+    EXPECT_TRUE( image->mipTailReads().empty() );
+    EXPECT_EQ( loader_->getStatistics().numTilesRead, 0u );
+
+    // One column of taps inside: the lookup waits for the tile of that column, and for no other.
+    const std::vector<SamplePoint> across{ lodPoint( -0.25f / 1024.0f, 0.3f, 0.0f, 1024 ) };
+    loader_->launchPrepare( stream_, context_ );
+    const std::vector<SampleResult> results = sampleVmmOnce( vmmLod_, texture.getId(), across );
+    EXPECT_EQ( results[0].resident, 0u );
+    EXPECT_TRUE( isReferenced( pageResourceId( tilePageId( info, 0, 0, 2 ) ) ) );
+    EXPECT_EQ( numReferencedPages( info ), 1u );
+}
+
+TEST_F( VmmSamplerTest, LookupOutsideABorderTextureNeedsNoCascade )
+{
+    Options options        = defaultOptions();
+    options.enableCascades = true;
+    createLoader( options );
+    const auto image = std::make_shared<TestImage>( 1024, 1024, 11, TestImage::Pattern::Noise, 0, 4 );
+    TextureDescriptor descriptor{};
+    descriptor.addressMode[0] = hipAddressModeBorder;
+    descriptor.addressMode[1] = hipAddressModeBorder;
+    const DemandTexture&    texture = loader_->createTexture( image, descriptor );
+    const DeviceTextureInfo info    = loadTextureInfo( texture );
+    ASSERT_EQ( info.cascadeLevel, 4u ) << "the texture starts with its mip tail only";
+
+    // Level 0 has no pages yet. A lookup outside the texture is zero on every level, so it does not ask for them.
+    const std::vector<SamplePoint> outside{ lodPoint( -0.25f, 0.5f, 0.0f, 1024 ), lodPoint( 0.5f, 1.25f, 1.5f, 1024 ) };
+    loader_->launchPrepare( stream_, context_ );
+    std::vector<SampleResult> results = sampleVmmOnce( vmmLod_, texture.getId(), outside );
+    for( size_t i = 0; i < results.size(); ++i )
+    {
+        EXPECT_EQ( results[i].resident, 1u ) << "point " << i;
+        EXPECT_EQ( maxChannelDifference( results[i].value, make_float4( 0.0f, 0.0f, 0.0f, 0.0f ) ), 0.0f ) << "point " << i;
+    }
+    for( uint32_t level = 0; level < MAX_TILED_MIP_LEVELS; ++level )
+        EXPECT_FALSE( isReferenced( cascadeResourceId( texture.getId(), level ) ) ) << "level " << level;
+
+    // A lookup inside does.
+    loader_->launchPrepare( stream_, context_ );
+    results = sampleVmmOnce( vmmLod_, texture.getId(), { lodPoint( 0.5f, 0.5f, 0.0f, 1024 ) } );
+    EXPECT_EQ( results[0].resident, 0u );
+    EXPECT_TRUE( isReferenced( cascadeResourceId( texture.getId(), 0 ) ) );
+}
+
+TEST_F( VmmSamplerTest, Tex2DCubicMatchesTheBSplineReference )
+{
+    createLoader( defaultOptions() );
+    // 512x512 rgba8: levels 0 to 2 are tiles of 128x128, levels 3 to 9 are the mip tail.
+    const auto image = std::make_shared<TestImage>( 512, 512, 10, TestImage::Pattern::Noise, 0, 4 );
+    const ReferenceSampler reference( *image, hipAddressModeClamp, hipAddressModeClamp );
+
+    TextureDescriptor descriptor{};
+    descriptor.addressMode[0] = hipAddressModeClamp;
+    descriptor.addressMode[1] = hipAddressModeClamp;
+    const DemandTexture& texture = loader_->createTexture( image, descriptor );
+
+    const std::vector<SamplePoint> points = gridPoints( 12, -0.2f, 1.2f, cubicLods, 512 );
+    for( uint32_t filterMode : { bicubic, smartBicubic } )
+    {
+        SCOPED_TRACE( filterMode == bicubic ? "bicubic" : "smart bicubic" );
+        uint32_t                        passes = 0;
+        const std::vector<SampleResult> vmm    = sampleVmm( vmmCubic_, texture.getId(), points, passes, filterMode );
+        EXPECT_LE( passes, 3u ) << "metadata, then the pages of the linear and of the cubic part on every level";
+        const std::vector<SampleResult> expected = referenceResults(
+            points, [&]( const SamplePoint& p ) { return reference.cubic( p.x, p.y, p.ddx.x * 512.0f, filterMode ); } );
+        expectMatch( points, vmm, expected, referenceTolerance );
+    }
+
+    // A texture id past the loader's textures is reported resident, as zero, so that nothing waits for it.
+    const std::vector<SampleResult> invalid = sampleVmmOnce( vmmCubic_, texture.getId() + 1, { points[0] }, bicubic );
+    EXPECT_EQ( invalid[0].resident, 1u );
+    EXPECT_EQ( maxChannelDifference( invalid[0].value, make_float4( 0.0f, 0.0f, 0.0f, 0.0f ) ), 0.0f );
+}
+
+TEST_F( VmmSamplerTest, Tex2DCubicWithPointMipFilterMatchesTheReference )
+{
+    createLoader( defaultOptions() );
+    const auto image = std::make_shared<TestImage>( 512, 512, 10, TestImage::Pattern::Noise, 0, 4 );
+    const ReferenceSampler reference( *image, hipAddressModeClamp, hipAddressModeClamp );
+
+    TextureDescriptor descriptor{};
+    descriptor.addressMode[0]   = hipAddressModeClamp;
+    descriptor.addressMode[1]   = hipAddressModeClamp;
+    descriptor.mipmapFilterMode = hipFilterModePoint;
+    const DemandTexture& texture = loader_->createTexture( image, descriptor );
+
+    // Footprints of 0.25, 1.3, 1.6, 1.9, 3, 5 and 40 texels. A point mip filter takes the nearest level, so none of
+    // them is at the middle between two levels.
+    const std::vector<SamplePoint> points = gridPoints( 12, -0.2f, 1.2f, { -2.0f, 0.378f, 0.678f, 0.926f, 1.585f, 2.32f, 5.32f }, 512 );
+    for( uint32_t filterMode : { bicubic, smartBicubic } )
+    {
+        SCOPED_TRACE( filterMode == bicubic ? "bicubic" : "smart bicubic" );
+        uint32_t                        passes = 0;
+        const std::vector<SampleResult> vmm    = sampleVmm( vmmCubic_, texture.getId(), points, passes, filterMode );
+        EXPECT_LE( passes, 3u );
+        const std::vector<SampleResult> expected = referenceResults( points, [&]( const SamplePoint& p ) {
+            return reference.cubic( p.x, p.y, p.ddx.x * 512.0f, filterMode, hipFilterModePoint );
+        } );
+        expectMatch( points, vmm, expected, referenceTolerance );
+    }
+}
+
+TEST_F( VmmSamplerTest, Tex2DCubicHonoursTheAddressModes )
+{
+    createLoader( defaultOptions() );
+    const std::pair<hipTextureAddressMode, hipTextureAddressMode> modes[] = { { hipAddressModeWrap, hipAddressModeWrap },
+                                                                              { hipAddressModeMirror, hipAddressModeMirror },
+                                                                              { hipAddressModeBorder, hipAddressModeBorder },
+                                                                              { hipAddressModeBorder, hipAddressModeWrap },
+                                                                              { hipAddressModeClamp, hipAddressModeMirror } };
+    for( const auto& mode : modes )
+    {
+        const auto image = std::make_shared<TestImage>( 512, 512, 10, TestImage::Pattern::Noise, 0, 4 );
+        const ReferenceSampler reference( *image, mode.first, mode.second );
+
+        TextureDescriptor descriptor{};
+        descriptor.addressMode[0] = mode.first;
+        descriptor.addressMode[1] = mode.second;
+        const DemandTexture& texture = loader_->createTexture( image, descriptor );
+
+        // Across every edge and far outside: in the tiles, across a tile edge, and in the mip tail.
+        const std::vector<float>       lods{ -1.0f, 0.585f, 1.585f, 4.3f };
+        std::vector<SamplePoint>       points = gridPoints( 10, -1.3f, 2.3f, lods, 512 );
+        const std::vector<SamplePoint> edges  = edgePoints( edgeDistances, lods, 512 );
+        points.insert( points.end(), edges.begin(), edges.end() );
+
+        for( uint32_t filterMode : { bicubic, smartBicubic } )
+        {
+            SCOPED_TRACE( ::testing::Message() << "address modes " << mode.first << ", " << mode.second << ", filter mode " << filterMode );
+            uint32_t                        passes = 0;
+            const std::vector<SampleResult> vmm    = sampleVmm( vmmCubic_, texture.getId(), points, passes, filterMode );
+            const std::vector<SampleResult> expected = referenceResults(
+                points, [&]( const SamplePoint& p ) { return reference.cubic( p.x, p.y, p.ddx.x * 512.0f, filterMode ); } );
+            expectMatch( points, vmm, expected, referenceTolerance );
+        }
+    }
+}
+
+// A level whose last tile is one or two texels wide: 513 texels are four tiles of 128 and one texel, 258 are two tiles
+// and two texels. Across that edge a cubic footprint that wraps or mirrors has texels in three tiles on an axis.
+TEST_F( VmmSamplerTest, Tex2DCubicReadsEveryTileAcrossANarrowLastTile )
+{
+    createLoader( defaultOptions() );
+    constexpr uint32_t width = 513, height = 258;
+    for( hipTextureAddressMode mode : { hipAddressModeWrap, hipAddressModeMirror } )
+    {
+        SCOPED_TRACE( mode == hipAddressModeWrap ? "wrap" : "mirror" );
+        const auto image = std::make_shared<TestImage>( width, height, 10, TestImage::Pattern::Noise, 0, 4 );
+        const ReferenceSampler reference( *image, mode, mode );
+        TextureDescriptor descriptor{};
+        descriptor.addressMode[0] = mode;
+        descriptor.addressMode[1] = mode;
+        const DemandTexture&    texture = loader_->createTexture( image, descriptor );
+        const DeviceTextureInfo info    = loadTextureInfo( texture );
+        ASSERT_EQ( info.getMipLevel( 0 ).tilesX, 5u );
+        ASSERT_EQ( info.getMipLevel( 0 ).tilesY, 3u );
+
+        // The columns 511, 512, 0 and 1 of level 0 in the wrap mode: the tiles 3, 4 and 0. The rows are in one tile.
+        if( mode == hipAddressModeWrap )
+        {
+            const std::vector<SamplePoint> across{ texelPoint( 512.7f / width, 76.3f / height, 0.5f, width, height ) };
+            loader_->launchPrepare( stream_, context_ );
+            const std::vector<SampleResult> results = sampleVmmOnce( vmmCubic_, texture.getId(), across, bicubic );
+            EXPECT_EQ( results[0].resident, 0u );
+            // Stop here when a tile is not asked for: the lookups below would read it.
+            ASSERT_EQ( numReferencedPages( info ), 3u );
+            for( uint32_t tileX : { 3u, 4u, 0u } )
+                EXPECT_TRUE( isReferenced( pageResourceId( tilePageId( info, 0, tileX, 0 ) ) ) ) << "tile " << tileX;
+        }
+
+        // Footprints of 1, 2 and 3 texels: on level 0, on level 1 (256x129, a last tile of one row), and between
+        // levels 1 and 2.
+        std::vector<SamplePoint> points;
+        for( float texels : { 1.0f, 2.0f, 3.0f } )
+        {
+            for( float distance : edgeDistances )
+            {
+                const float dx = distance / width, dy = distance / height;
+                points.push_back( texelPoint( dx, 0.37f, texels, width, height ) );
+                points.push_back( texelPoint( 1.0f - dx, 0.61f, texels, width, height ) );
+                points.push_back( texelPoint( 0.29f, dy, texels, width, height ) );
+                points.push_back( texelPoint( 0.83f, 1.0f - dy, texels, width, height ) );
+                points.push_back( texelPoint( 1.0f - dx, 1.0f - dy, texels, width, height ) );
+                points.push_back( texelPoint( 2.0f + dx, -1.0f - dy, texels, width, height ) );
+            }
+        }
+        uint32_t                        passes = 0;
+        const std::vector<SampleResult> vmm    = sampleVmm( vmmCubic_, texture.getId(), points, passes, bicubic );
+        EXPECT_LE( passes, 2u ) << "every tile of a footprint is requested in one pass";
+        const std::vector<SampleResult> expected = referenceResults(
+            points, [&]( const SamplePoint& p ) { return reference.cubic( p.x, p.y, p.ddx.x * width, bicubic ); } );
+        expectMatch( points, vmm, expected, referenceTolerance );
+    }
+}
+
+TEST_F( VmmSamplerTest, Tex2DCubicMatchesTheHardwareTextureLoader )
+{
+    createLoader( defaultOptions() );
+    for( hipTextureAddressMode mode : { hipAddressModeClamp, hipAddressModeBorder, hipAddressModeWrap } )
+    {
+        const auto image = std::make_shared<TestImage>( 1024, 1024, 11, TestImage::Pattern::Noise, 0, 4 );
+        NativeTexture native( *image, mode );
+
+        TextureDescriptor descriptor{};
+        descriptor.addressMode[0] = mode;
+        descriptor.addressMode[1] = mode;
+        const DemandTexture& texture = loader_->createTexture( image, descriptor );
+
+        std::vector<SamplePoint>       points = gridPoints( 16, -0.2f, 1.2f, { -2.0f, 0.0f, 0.585f, 0.926f, 1.3f, 2.0f, 4.6f, 7.0f }, 1024 );
+        const std::vector<SamplePoint> edges  = edgePoints( edgeDistances, { 0.0f, 0.585f, 1.3f }, 1024 );
+        points.insert( points.end(), edges.begin(), edges.end() );
+        // Stretch every other footprint along x or y: 4 times, and 20 times, which is past the limit of 16:1 that the
+        // cubic lookup gives its gradients.
+        for( size_t i = 0; i < points.size(); i += 2 )
+        {
+            const float stretch = ( i % 4 == 0 ) ? 4.0f : 20.0f;
+            float2&     axis    = ( i % 8 < 4 ) ? points[i].ddx : points[i].ddy;
+            axis.x *= stretch;
+            axis.y *= stretch;
+        }
+
+        for( uint32_t filterMode : { bicubic, smartBicubic } )
+        {
+            SCOPED_TRACE( ::testing::Message() << "address mode " << mode << ", filter mode " << filterMode );
+            uint32_t                        passes = 0;
+            const std::vector<SampleResult> vmm    = sampleVmm( vmmCubic_, texture.getId(), points, passes, filterMode );
+            EXPECT_LE( passes, 3u );
+            const std::vector<SampleResult> expected = sampleNativeCubic( native.get(), *image, filterMode, points );
+            expectMatch( points, vmm, expected, cubicHardwareTolerance );
+        }
+    }
+}
+
+TEST_F( VmmSamplerTest, Tex2DCubicWithAnotherFilterModeIsTheLinearLookup )
+{
+    createLoader( defaultOptions() );
+    const auto           image   = std::make_shared<TestImage>( 1024, 1024, 11, TestImage::Pattern::Noise, 0, 4 );
+    const DemandTexture& texture = loader_->createTexture( image, TextureDescriptor{} );
+
+    // Gradients that the cubic lookup leaves as they are: a texel or longer, and 4:1 at most.
+    std::vector<SamplePoint> points = gridPoints( 16, -0.5f, 1.5f, { 0.0f, 0.5f, 1.3f, 2.0f, 4.6f, 7.0f }, 1024 );
+    for( size_t i = 0; i < points.size(); i += 2 )
+    {
+        float2& axis = ( i % 4 == 0 ) ? points[i].ddx : points[i].ddy;
+        axis.x *= 4.0f;
+        axis.y *= 4.0f;
+    }
+
+    uint32_t                        passes = 0;
+    const std::vector<SampleResult> linear = sampleVmm( vmmGradLinearMip_, texture.getId(), points, passes );
+    for( uint32_t filterMode : { 0u, 1u } )
+    {
+        const std::vector<SampleResult> cubic = sampleVmm( vmmCubic_, texture.getId(), points, passes, filterMode );
+        EXPECT_EQ( passes, 1u ) << "the same texels";
+        expectMatch( points, cubic, linear, referenceTolerance );
+    }
+}
+
+TEST_F( VmmSamplerTest, Tex2DCubicRequestsEveryTileInOnePass )
+{
+    createLoader( defaultOptions() );
+    const auto image = std::make_shared<TestImage>( 1024, 1024, 11, TestImage::Pattern::Noise, 0, 4 );
+    TextureDescriptor descriptor{};
+    descriptor.addressMode[0] = hipAddressModeClamp;
+    descriptor.addressMode[1] = hipAddressModeClamp;
+    const DemandTexture&    texture = loader_->createTexture( image, descriptor );
+    const DeviceTextureInfo info    = loadTextureInfo( texture );
+
+    // The 4x4 texels around the corner between four tiles of level 0, which are 128x128 texels.
+    const float corner = 128.0f / 1024.0f;
+
+    // Bicubic where the texture is magnified: level 0 only.
+    loader_->launchPrepare( stream_, context_ );
+    std::vector<SampleResult> results = sampleVmmOnce( vmmCubic_, texture.getId(), { lodPoint( corner, corner, -1.0f, 1024 ) }, bicubic );
+    EXPECT_EQ( results[0].resident, 0u );
+    EXPECT_EQ( numReferencedPages( info ), 4u );
+    for( uint32_t tile = 0; tile < 4; ++tile )
+        EXPECT_TRUE( isReferenced( pageResourceId( tilePageId( info, 0, tile % 2, tile / 2 ) ) ) ) << "tile " << tile;
+
+    // Bicubic with a footprint of 1.5 texels: the four tiles of level 0 and the one tile under the point on level 1.
+    loader_->launchPrepare( stream_, context_ );
+    results = sampleVmmOnce( vmmCubic_, texture.getId(), { lodPoint( corner, corner, 0.585f, 1024 ) }, bicubic );
+    EXPECT_EQ( results[0].resident, 0u );
+    EXPECT_EQ( numReferencedPages( info ), 5u );
+    EXPECT_TRUE( isReferenced( pageResourceId( tilePageId( info, 1, 0, 0 ) ) ) );
+
+    // Smart bicubic with that footprint: the linear part reads levels 0 and 1, the cubic part level 0.
+    loader_->launchPrepare( stream_, context_ );
+    results = sampleVmmOnce( vmmCubic_, texture.getId(), { lodPoint( corner, corner, 0.585f, 1024 ) }, smartBicubic );
+    EXPECT_EQ( results[0].resident, 0u );
+    EXPECT_EQ( numReferencedPages( info ), 5u );
+
+    // Smart bicubic where the texture is magnified: the cubic part alone. The linear part has no weight, and the
+    // tile of level 1 that it would read is not asked for.
+    loader_->launchPrepare( stream_, context_ );
+    results = sampleVmmOnce( vmmCubic_, texture.getId(), { lodPoint( corner, corner, -1.0f, 1024 ) }, smartBicubic );
+    EXPECT_EQ( results[0].resident, 0u );
+    EXPECT_EQ( numReferencedPages( info ), 4u );
+    EXPECT_FALSE( isReferenced( pageResourceId( tilePageId( info, 1, 0, 0 ) ) ) );
+
+    // One pass brings every tile in.
+    uint32_t passes = 0;
+    results         = sampleVmm( vmmCubic_, texture.getId(), { lodPoint( corner, corner, 0.585f, 1024 ) }, passes, smartBicubic );
+    EXPECT_EQ( passes, 2u );
+    EXPECT_EQ( results[0].resident, 1u );
+    EXPECT_EQ( image->getNumTilesRead(), 5u );
+}
+
+TEST_F( VmmSamplerTest, Tex2DCubicExtendsACascadeTexture )
+{
+    Options options        = defaultOptions();
+    options.enableCascades = true;
+    createLoader( options );
+    const auto image = std::make_shared<TestImage>( 1024, 1024, 11, TestImage::Pattern::Noise, 0, 4 );
+    const ReferenceSampler reference( *image, hipAddressModeClamp, hipAddressModeClamp );
+    TextureDescriptor descriptor{};
+    descriptor.addressMode[0] = hipAddressModeClamp;
+    descriptor.addressMode[1] = hipAddressModeClamp;
+    const DemandTexture& texture = loader_->createTexture( image, descriptor );
+
+    // Seen from afar first: the tail serves, and the finer levels have no pages.
+    const std::vector<SamplePoint> farPoints = gridPoints( 8, 0.0f, 1.0f, { 7.0f, 7.4f }, 1024 );
+    uint32_t                       passes    = 0;
+    std::vector<SampleResult>      vmm       = sampleVmm( vmmCubic_, texture.getId(), farPoints, passes, bicubic );
+    expectMatch( farPoints, vmm, referenceResults( farPoints, [&]( const SamplePoint& p ) {
+        return reference.cubic( p.x, p.y, p.ddx.x * 1024.0f, bicubic );
+    } ), referenceTolerance );
+    EXPECT_EQ( readTextureInfo( texture.getId() ).cascadeLevel, 4u );
+
+    // Then close up, where the cubic part reads level 0: one more pass for the cascade, then the tiles.
+    const std::vector<SamplePoint> nearPoints = gridPoints( 8, 0.0f, 1.0f, { -1.0f, 0.585f }, 1024 );
+    vmm                                       = sampleVmm( vmmCubic_, texture.getId(), nearPoints, passes, smartBicubic );
+    EXPECT_LE( passes, 3u );
+    expectMatch( nearPoints, vmm, referenceResults( nearPoints, [&]( const SamplePoint& p ) {
+        return reference.cubic( p.x, p.y, p.ddx.x * 1024.0f, smartBicubic );
+    } ), referenceTolerance );
+    EXPECT_EQ( readTextureInfo( texture.getId() ).cascadeLevel, 0u );
 }
 
 TEST_F( VmmSamplerTest, MissingResourcesAreRequestedUntilResident )
