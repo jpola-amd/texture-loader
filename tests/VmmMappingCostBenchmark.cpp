@@ -859,6 +859,56 @@ void runPageSystem( Report& report, const Options& options, uint32_t count, bool
     mapRun.report( report, "pagesystem", name, count, "map(), the run with the eviction", "ms" );
 }
 
+// PageSystem::map() for pages that planRuns() announced as neighbours: they share one allocation and one mapping, up to
+// PageSystem::MAX_RUN_PAGES of them.
+void runPageSystemRuns( Report& report, const Options& options, uint32_t count )
+{
+    const uint32_t reps = repetitions( options, count );
+    PageSystem     pages( options.virtualPages, ~0u );
+
+    Series plan, map, mapRun, mapPage, evictPage;
+    for( uint32_t repetition = 0; repetition < reps; ++repetition )
+    {
+        const bool            first = repetition == 0;
+        std::vector<uint32_t> pageIds( count );
+        for( uint32_t i = 0; i < count; ++i )
+            pageIds[i] = repetition * count + i;
+
+        // An announcement applies the eviction of the pages of the last repetition.
+        const Clock::time_point evictStart = Clock::now();
+        pages.planRuns( {} );
+        if( repetition > 0 )
+            evictPage.add( repetition == 1, microsecondsSince( evictStart ) / count );
+
+        const Clock::time_point start = Clock::now();
+        pages.planRuns( pageIds );
+        plan.add( first, microsecondsSince( start ) );
+        for( const uint32_t pageId : pageIds )
+        {
+            const Clock::time_point callStart = Clock::now();
+            pages.map( pageId );
+            map.add( first, microsecondsSince( callStart ) );
+        }
+        const double us = microsecondsSince( start );
+        mapRun.add( first, us / 1000 );
+        mapPage.add( first, us / count );
+
+        const uint32_t allocations = ( count + PageSystem::MAX_RUN_PAGES - 1 ) / PageSystem::MAX_RUN_PAGES;
+        if( pages.mappedPageCount() != count || pages.allocationCount() != allocations )
+            throw std::runtime_error( "PageSystem has " + std::to_string( pages.mappedPageCount() ) + " pages in "
+                                      + std::to_string( pages.allocationCount() ) + " allocations and not "
+                                      + std::to_string( count ) + " in " + std::to_string( allocations ) );
+        evict( pages, pageIds.front(), count, 0 );
+    }
+
+    const std::string name = "PageSystem, pages announced as neighbours";
+    plan.report( report, "pagesystem", name, count, "planRuns()" );
+    map.report( report, "pagesystem", name, count, "map()" );
+    mapPage.report( report, "pagesystem", name, count, "map, all calls per page" );
+    mapRun.report( report, "pagesystem", name, count, "map(), the run", "ms" );
+    evictPage.report( report, "pagesystem", name, count, "eviction, per evicted page" );
+}
+
 std::vector<uint32_t> parseList( const std::string& text )
 {
     std::vector<uint32_t> values;
@@ -988,6 +1038,7 @@ int main( int argc, char** argv )
                 runPageSystem( report, options, count, false, false );
                 runPageSystem( report, options, count, true, true );
                 runPageSystem( report, options, count, true, false );
+                runPageSystemRuns( report, options, count );
             }
         }
         if( hasSection( options, "scale" ) )
