@@ -305,40 +305,61 @@ TEST_F( VmmPageSystemTest, RetainedPageIsReleasedWithTheSystem )
 TEST_F( VmmPageSystemTest, AnnouncedNeighboursShareOneMapping )
 {
     PageSystem pages( 64, 64 );
-    pages.planRuns( { 4, 5, 6, 9, 20, 21 } );
+    pages.planRuns( { 4, 5, 6, 7, 9, 20, 21 } );
     EXPECT_EQ( pages.mappedPageCount(), 0u ) << "an announcement maps nothing";
     EXPECT_EQ( pages.allocationCount(), 0u );
 
     // The first page asked for brings the memory of its run; the others take their place in it.
     const uint32_t run = pages.map( 5 );
     EXPECT_EQ( pages.allocationCount(), 1u );
-    EXPECT_EQ( pages.physicalPageCount(), 3u );
+    EXPECT_EQ( pages.physicalPageCount(), 4u );
     EXPECT_EQ( pages.mappedPageCount(), 1u );
     EXPECT_EQ( pages.map( 4 ), run );
     EXPECT_EQ( pages.map( 6 ), run );
+    EXPECT_EQ( pages.map( 7 ), run );
     EXPECT_EQ( pages.map( 6 ), run ) << "mapping a mapped page again changes nothing";
     EXPECT_EQ( pages.allocationCount(), 1u );
-    EXPECT_EQ( pages.physicalPageCount(), 3u );
-    EXPECT_EQ( pages.mappedPageCount(), 3u );
+    EXPECT_EQ( pages.physicalPageCount(), 4u );
+    EXPECT_EQ( pages.mappedPageCount(), 4u );
 
     // A page without an announced neighbour, and a page that was not announced, get a mapping each.
     EXPECT_NE( pages.map( 9 ), run );
-    EXPECT_NE( pages.map( 7 ), run );
+    EXPECT_NE( pages.map( 12 ), run );
     EXPECT_EQ( pages.allocationCount(), 3u );
     const uint32_t secondRun = pages.map( 21 );
     EXPECT_NE( secondRun, run );
     EXPECT_EQ( pages.map( 20 ), secondRun );
     EXPECT_EQ( pages.allocationCount(), 4u );
-    EXPECT_EQ( pages.physicalPageCount(), 7u );
-    EXPECT_EQ( pages.mappedPageCount(), 7u );
-    EXPECT_EQ( pages.pagesInUse(), 7u );
+    EXPECT_EQ( pages.physicalPageCount(), 8u );
+    EXPECT_EQ( pages.mappedPageCount(), 8u );
+    EXPECT_EQ( pages.pagesInUse(), 8u );
 
     // Every page has memory of its own.
-    const std::vector<uint32_t> pageIds{ 4, 5, 6, 7, 9, 20, 21 };
+    const std::vector<uint32_t> pageIds{ 4, 5, 6, 7, 9, 12, 20, 21 };
     for( uint32_t pageId : pageIds )
         fillPage( pages.page( pageId ), static_cast<uint8_t>( 0x40 + pageId ) );
     for( uint32_t pageId : pageIds )
         EXPECT_EQ( pageValue( pages.page( pageId ) ), 0x40 + static_cast<int>( pageId ) ) << "page " << pageId;
+}
+
+TEST_F( VmmPageSystemTest, RunsHaveAPowerOfTwoPages )
+{
+    // The device rounds the memory of an allocation up to a power of two pages: one run of these 7 neighbours would
+    // take the memory of 8 pages.
+    PageSystem pages( 64, 64 );
+    pages.planRuns( { 10, 11, 12, 13, 14, 15, 16 } );
+    const uint32_t four = pages.map( 10 );
+    EXPECT_EQ( pages.physicalPageCount(), 4u );
+    EXPECT_EQ( pages.map( 13 ), four );
+    const uint32_t two = pages.map( 15 );
+    EXPECT_NE( two, four );
+    EXPECT_EQ( pages.map( 14 ), two );
+    const uint32_t one = pages.map( 16 );
+    EXPECT_NE( one, four );
+    EXPECT_NE( one, two );
+    EXPECT_EQ( pages.allocationCount(), 3u );
+    EXPECT_EQ( pages.physicalPageCount(), 7u );
+    EXPECT_EQ( pages.mappedPageCount(), 5u );
 }
 
 TEST_F( VmmPageSystemTest, RunsStopAtMappedPagesAndAtTheLongestRun )
@@ -346,12 +367,12 @@ TEST_F( VmmPageSystemTest, RunsStopAtMappedPagesAndAtTheLongestRun )
     PageSystem pages( 256, 256 );
     pages.map( 10 );
     // Page 10 divides its neighbours; a page twice, and a page outside the address space, change nothing.
-    pages.planRuns( { 13, 8, 9, 10, 11, 12, 12, 1000 } );
-    for( uint32_t pageId = 8; pageId <= 13; ++pageId )
+    pages.planRuns( { 12, 8, 9, 10, 11, 12, 1000 } );
+    for( uint32_t pageId = 8; pageId <= 12; ++pageId )
         pages.map( pageId );
-    EXPECT_EQ( pages.allocationCount(), 3u ) << "page 10, pages 8 to 9, pages 11 to 13";
-    EXPECT_EQ( pages.physicalPageCount(), 6u );
-    EXPECT_EQ( pages.mappedPageCount(), 6u );
+    EXPECT_EQ( pages.allocationCount(), 3u ) << "page 10, pages 8 to 9, pages 11 to 12";
+    EXPECT_EQ( pages.physicalPageCount(), 5u );
+    EXPECT_EQ( pages.mappedPageCount(), 5u );
     EXPECT_THROW( pages.map( 1000 ), std::out_of_range );
 
     std::vector<uint32_t> longRun;
@@ -361,7 +382,7 @@ TEST_F( VmmPageSystemTest, RunsStopAtMappedPagesAndAtTheLongestRun )
     for( uint32_t pageId : longRun )
         pages.map( pageId );
     EXPECT_EQ( pages.allocationCount(), 5u ) << "a run of the longest size and one of the 8 pages left";
-    EXPECT_EQ( pages.physicalPageCount(), 6u + PageSystem::MAX_RUN_PAGES + 8 );
+    EXPECT_EQ( pages.physicalPageCount(), 5u + PageSystem::MAX_RUN_PAGES + 8 );
     fillPage( pages.page( 100 + PageSystem::MAX_RUN_PAGES - 1 ), 0x3F );
     fillPage( pages.page( 100 + PageSystem::MAX_RUN_PAGES ), 0x40 );
     EXPECT_EQ( pageValue( pages.page( 100 + PageSystem::MAX_RUN_PAGES - 1 ) ), 0x3F );
@@ -467,16 +488,16 @@ TEST_F( VmmPageSystemTest, PagesOfAReleasedRunAreMappedToOtherMemory )
 
     // And the other way: a run at addresses that single pages had. The announcement applies the eviction.
     evict( pages, { 0, 1 }, 0 );
-    pages.planRuns( { 0, 1, 2 } );
+    pages.planRuns( { 0, 1, 2, 3 } );
     EXPECT_EQ( pages.mappedPageCount(), 0u );
     const uint32_t run = pages.map( 2 );
-    EXPECT_EQ( pages.map( 0 ), run );
-    EXPECT_EQ( pages.map( 1 ), run );
-    EXPECT_EQ( pages.physicalPageCount(), 3u );
+    for( uint32_t pageId = 0; pageId < 4; ++pageId )
+        EXPECT_EQ( pages.map( pageId ), run );
+    EXPECT_EQ( pages.physicalPageCount(), 4u );
     EXPECT_EQ( pages.allocationCount(), 1u );
-    for( uint32_t pageId = 0; pageId < 3; ++pageId )
+    for( uint32_t pageId = 0; pageId < 4; ++pageId )
         fillPage( pages.page( pageId ), static_cast<uint8_t>( 0x70 + pageId ) );
-    for( uint32_t pageId = 0; pageId < 3; ++pageId )
+    for( uint32_t pageId = 0; pageId < 4; ++pageId )
         EXPECT_EQ( pageValue( pages.page( pageId ) ), 0x70 + static_cast<int>( pageId ) );
 }
 
@@ -494,11 +515,12 @@ TEST_F( VmmPageSystemTest, APageOfARunCannotBeAliased )
     EXPECT_EQ( pages.mappedPageCount(), 2u );
 
     // An alias inside an announced run leaves the run's other pages to be mapped one by one.
-    pages.planRuns( { 20, 21, 22 } );
+    pages.planRuns( { 20, 21, 22, 23 } );
     pages.mapAlias( 21, single );
     EXPECT_NE( pages.map( 20 ), pages.map( 22 ) );
+    EXPECT_NE( pages.map( 22 ), pages.map( 23 ) );
     EXPECT_EQ( pages.map( 21 ), single );
-    EXPECT_EQ( pages.allocationCount(), 4u );
+    EXPECT_EQ( pages.allocationCount(), 5u );
     EXPECT_EQ( pageValue( pages.page( 21 ) ), 0x77 );
 }
 

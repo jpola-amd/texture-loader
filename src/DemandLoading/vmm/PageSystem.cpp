@@ -122,6 +122,19 @@ void PageSystem::planRuns( std::vector<uint32_t> pageIds )
     processPendingEvictedPages();
 
     plannedRuns_.clear();
+    // Divides neighbours into runs of a power of two pages, the largest first. A page left over is mapped by itself.
+    const auto addRuns = [this]( uint32_t firstPageId, uint32_t pageCount ) {
+        while( pageCount > 1 )
+        {
+            uint32_t runPages = MAX_RUN_PAGES;
+            while( runPages > pageCount )
+                runPages /= 2;
+            plannedRuns_[firstPageId] = runPages;
+            firstPageId += runPages;
+            pageCount -= runPages;
+        }
+    };
+
     uint32_t firstPageId = INVALID_PAGE;
     uint32_t pageCount   = 0;
     for( const uint32_t pageId : pageIds )
@@ -130,10 +143,9 @@ void PageSystem::planRuns( std::vector<uint32_t> pageIds )
         const bool isFree = pageId < virtual_.maxPages
                             && virtualIdToPhysicalId_.find( pageId ) == virtualIdToPhysicalId_.end()
                             && findMappedRun( pageId ) == INVALID_PAGE;
-        if( pageCount > 0 && ( !isFree || pageId != firstPageId + pageCount || pageCount == MAX_RUN_PAGES ) )
+        if( pageCount > 0 && ( !isFree || pageId != firstPageId + pageCount ) )
         {
-            if( pageCount > 1 )
-                plannedRuns_[firstPageId] = pageCount;
+            addRuns( firstPageId, pageCount );
             pageCount = 0;
         }
         if( !isFree )
@@ -142,8 +154,7 @@ void PageSystem::planRuns( std::vector<uint32_t> pageIds )
             firstPageId = pageId;
         pageCount++;
     }
-    if( pageCount > 1 )
-        plannedRuns_[firstPageId] = pageCount;
+    addRuns( firstPageId, pageCount );
 }
 
 // Returns the physical page of a new allocation of pageCount pages.

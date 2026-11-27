@@ -89,7 +89,7 @@ TEST_F( VmmPageRunTest, NeighbouringTilesOfAPassShareAMapping )
     EXPECT_EQ( stats.numEvictions, 0u );
 }
 
-TEST_F( VmmPageRunTest, AWholeTextureInOnePassIsOneRun )
+TEST_F( VmmPageRunTest, AWholeTextureInOnePassIsMappedInRuns )
 {
     createLoader( unlimitedOptions() );
     // Levels of 1024, 512 and 256 texels are tiled: 16, 4 and 1 tiles. The coarser levels are the mip tail.
@@ -106,7 +106,8 @@ TEST_F( VmmPageRunTest, AWholeTextureInOnePassIsOneRun )
     ASSERT_EQ( resourceIds.size(), 22u );
     requestResources( resourceIds );
 
-    EXPECT_EQ( impl_->pageAllocationCount(), 1u );
+    // The 22 pages are neighbours. A run has a power of two pages: 16, 4 and 2.
+    EXPECT_EQ( impl_->pageAllocationCount(), 3u );
     EXPECT_EQ( impl_->physicalPageCount(), 22u );
     EXPECT_TRUE( isResident( info.mipTailPage ) );
     for( uint32_t level = 0; level < info.mipTailFirstLevel(); ++level )

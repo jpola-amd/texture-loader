@@ -41,6 +41,7 @@ class PageSystem : NonCopyble
 
     // The most pages one run takes. hipMemMap() takes about as long for 64 pages as for one.
     static constexpr uint32_t MAX_RUN_PAGES = 64;
+    static_assert( ( MAX_RUN_PAGES & ( MAX_RUN_PAGES - 1 ) ) == 0, "MAX_RUN_PAGES must be a power of two" );
 
     explicit PageSystem( uint32_t maxVirtualPages, uint32_t maxPhysicalPages );
     ~PageSystem();
@@ -50,6 +51,8 @@ class PageSystem : NonCopyble
     /// as long for many pages as for one, but it maps one allocation, and from its start. So map() gives announced
     /// pages that are next to each other one allocation and one mapping, a run, when it is asked for the first of
     /// them, and it gives the others their part of the run when it is asked for them, with no call to HIP.
+    /// The device rounds the memory of an allocation up to a power of two pages, so a run has such a number of
+    /// pages and takes the memory of its pages only; 7 neighbours make runs of 4 and 2 pages and a page by itself.
     /// The pages of a run are evicted one by one, like other pages. The memory of the run is freed when the last of
     /// its mapped pages is evicted; until then map() gives an evicted page its old part of the run back. A page of
     /// a run cannot be aliased, and every page of a run has the physical page id of the run.
