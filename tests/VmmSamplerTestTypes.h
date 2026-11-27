@@ -24,4 +24,14 @@ struct SampleResult
     uint32_t padding[3]{};
 };
 
+// The texture and the filter of a lookup through the cubic filter of the hardware-texture loader.
+struct NativeCubicLookup
+{
+    uint32_t width        = 0;
+    uint32_t height       = 0;
+    uint32_t numMipLevels = 0;
+    uint32_t pointMips    = 0;
+    uint32_t filterMode   = 0;  // 2 is bicubic, 3 is smart bicubic.
+};
+
 }  // namespace hip_demand::vmm::test

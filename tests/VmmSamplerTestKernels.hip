@@ -88,3 +88,29 @@ extern "C" __global__ void sampleNativeGradLinearMip( hipTextureObject_t texture
     results[i].value = hip_demand::detail::sampleLinearMip( texture, 1024, 1024, 11, false, point.x, point.y, point.ddx, point.ddy, 16.0f );
     results[i].resident = 1u;
 }
+
+// filterMode: 2 is bicubic, 3 is smart bicubic.
+extern "C" __global__ void sampleVmmCubic( DeviceContext context, uint32_t textureId, uint32_t filterMode, const SamplePoint* points, uint32_t count, SampleResult* results )
+{
+    const uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
+    if( i >= count )
+        return;
+    const SamplePoint point    = points[i];
+    bool              resident = false;
+    const float4      value    = tex2DCubic<float4>( context, textureId, point.x, point.y, point.ddx, point.ddy, filterMode, resident );
+    results[i].value           = value;
+    results[i].resident        = resident ? 1u : 0u;
+}
+
+// The cubic filter of the hardware-texture loader on a native texture.
+extern "C" __global__ void sampleNativeCubic( hipTextureObject_t texture, NativeCubicLookup lookup, const SamplePoint* points, uint32_t count, SampleResult* results )
+{
+    const uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
+    if( i >= count )
+        return;
+    const SamplePoint point = points[i];
+    results[i].value = hip_demand::detail::sampleCubic( texture, static_cast<int>( lookup.width ), static_cast<int>( lookup.height ),
+                                                        static_cast<int>( lookup.numMipLevels ), lookup.pointMips != 0, point.x,
+                                                        point.y, point.ddx, point.ddy, lookup.filterMode );
+    results[i].resident = 1u;
+}

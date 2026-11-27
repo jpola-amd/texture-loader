@@ -3,6 +3,7 @@
 #include "VmmDeviceContext.h"
 #include "VmmDeviceUtils.h"
 #if defined( __HIPCC__ )
+#include "CubicFilter.h"
 #include "LinearMipFootprint.h"
 #endif
 #include <algorithm>
@@ -386,6 +387,141 @@ HIP_DEMAND_INLINE bool referenceFootprint( const DeviceContext& context, const F
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
+// Cubic footprints
+//
+// The 4x4 texels that a cubic filter reads from one mip level. The address of a texel is the sum of a term of its row
+// and a term of its column, so the footprint keeps the four rows and the four columns: 12 words stay in registers
+// from the residence checks to the loads, in place of a page and an offset for each of the 16 taps.
+// ---------------------------------------------------------------------------------------------------------------------
+
+struct CubicFootprint
+{
+    // The page of a texel is the level's first page + rowPage + ( column >> pageShift ). Its byte offset from the
+    // level's first page is ( rowPage << pageShift ) + rowOffset + column.
+    uint32_t rowPage[4];    // Tiled level: the tiles before the row's row of tiles. Mip tail: 0.
+    uint32_t rowOffset[4];  // Byte offset of the row in its tile. Mip tail: in the tail's page.
+    uint32_t column[4];     // The column's tile << pageShift, plus the byte offset of the column in a row.
+
+    bool singlePage  = true;  // All texels are in the page of the first one.
+    bool cornerPages = true;  // Every texel is in the page of one of the four corner texels.
+    float fracX      = 0.0f;  // Position of the filter between the second and the third column, and row.
+    float fracY      = 0.0f;
+    // A bit per column and per row that is outside the level in the border address mode. Its texels read as zero:
+    // they have no weight, see CubicWeights. Their addresses are those of texels of the level, see applyAddressMode().
+    uint32_t outsideColumns = 0;
+    uint32_t outsideRows    = 0;
+
+    // No texel of the footprint is inside the level.
+    HIP_DEMAND_INLINE bool allOutside() const { return outsideColumns == 0xFu || outsideRows == 0xFu; }
+
+    HIP_DEMAND_INLINE uint32_t pageId( const DeviceMipLevel& mip, uint32_t pageShift, uint32_t row, uint32_t col ) const
+    {
+        return mip.startPage + rowPage[row] + ( column[col] >> pageShift );
+    }
+};
+
+HIP_DEMAND_INLINE CubicFootprint
+makeCubicFootprint( const DeviceTextureInfo& texture, const DeviceMipLevel& mip, uint32_t pageShift, float x, float y )
+{
+    const float2 coords = texelCoordinates( texture, mip, x, y );
+    const float  fx     = coords.x - 0.5f;
+    const float  fy     = coords.y - 0.5f;
+    const float  floorX = floorf( fx );
+    const float  floorY = floorf( fy );
+    const int    x0     = static_cast<int>( floorX ) - 1;
+    const int    y0     = static_cast<int>( floorY ) - 1;
+
+    CubicFootprint footprint{};
+    footprint.fracX = fx - floorX;
+    footprint.fracY = fy - floorY;
+
+    // In-bounds coordinates need no address-mode handling.
+    int        xs[4]    = { x0, x0 + 1, x0 + 2, x0 + 3 };
+    int        ys[4]    = { y0, y0 + 1, y0 + 2, y0 + 3 };
+    const bool inBounds = x0 >= 0 && y0 >= 0 && static_cast<uint32_t>( x0 ) + 3 < mip.width && static_cast<uint32_t>( y0 ) + 3 < mip.height;
+    if( !inBounds )
+    {
+        footprint.outsideColumns = applyAddressMode( xs, static_cast<int>( mip.width ), texture.addressMode( 0 ) );
+        footprint.outsideRows    = applyAddressMode( ys, static_cast<int>( mip.height ), texture.addressMode( 1 ) );
+    }
+
+    const uint32_t bytesPerTexel = texture.bytesPerTexel();
+    if( mip.mipTail )
+    {
+        // The whole mip tail is one page with row-major levels.
+        const uint32_t rowBytes = mip.width * bytesPerTexel;
+        for( uint32_t i = 0; i < 4; ++i )
+        {
+            footprint.rowPage[i]   = 0;
+            footprint.rowOffset[i] = mip.mipTailOffset + static_cast<uint32_t>( ys[i] ) * rowBytes;
+            footprint.column[i]    = static_cast<uint32_t>( xs[i] ) * bytesPerTexel;
+        }
+        return footprint;
+    }
+
+    const uint32_t rowBytes = texture.tileWidth() * bytesPerTexel;
+    uint32_t       tileX[4];
+    for( uint32_t i = 0; i < 4; ++i )
+    {
+        const uint2 tile       = texture.getTileCoords( static_cast<uint32_t>( xs[i] ), static_cast<uint32_t>( ys[i] ) );
+        const uint2 local      = texture.getLocalCoords( static_cast<uint32_t>( xs[i] ), static_cast<uint32_t>( ys[i] ) );
+        tileX[i]               = tile.x;
+        footprint.rowPage[i]   = tile.y * mip.tilesX;
+        footprint.rowOffset[i] = local.y * rowBytes;
+        footprint.column[i]    = ( tile.x << pageShift ) + local.x * bytesPerTexel;
+    }
+
+    // Neighbouring texels are in one tile or in two, so the corner texels have every page of the footprint. The
+    // exception is a level whose last tile is one or two texels wide, read across that edge in the wrap or the mirror
+    // mode: the texels between the corners are then in a third tile.
+    const uint32_t* rowPage = footprint.rowPage;
+    footprint.singlePage    = tileX[1] == tileX[0] && tileX[2] == tileX[0] && tileX[3] == tileX[0] && rowPage[1] == rowPage[0]
+                              && rowPage[2] == rowPage[0] && rowPage[3] == rowPage[0];
+    footprint.cornerPages = ( tileX[1] == tileX[0] || tileX[1] == tileX[3] ) && ( tileX[2] == tileX[0] || tileX[2] == tileX[3] )
+                            && ( rowPage[1] == rowPage[0] || rowPage[1] == rowPage[3] )
+                            && ( rowPage[2] == rowPage[0] || rowPage[2] == rowPage[3] );
+    return footprint;
+}
+
+// Checks and references every page of a cubic footprint, given the residence word of its first page.
+HIP_DEMAND_INLINE bool referenceFootprint( const DeviceContext&  context,
+                                           const DeviceMipLevel& mip,
+                                           uint32_t              pageShift,
+                                           const CubicFootprint& footprint,
+                                           uint32_t              residenceWord )
+{
+    bool resident = referencePage( context, footprint.pageId( mip, pageShift, 0, 0 ), residenceWord );
+    if( footprint.singlePage )
+        return resident;
+
+    if( footprint.cornerPages )
+    {
+        const bool otherColumn = ( footprint.column[3] >> pageShift ) != ( footprint.column[0] >> pageShift );
+        const bool otherRow    = footprint.rowPage[3] != footprint.rowPage[0];
+        if( otherColumn )
+            resident = referencePage( context, footprint.pageId( mip, pageShift, 0, 3 ) ) && resident;
+        if( otherRow )
+            resident = referencePage( context, footprint.pageId( mip, pageShift, 3, 0 ) ) && resident;
+        if( otherColumn && otherRow )
+            resident = referencePage( context, footprint.pageId( mip, pageShift, 3, 3 ) ) && resident;
+        return resident;
+    }
+
+    // Every texel whose row and column both differ from the ones before them. A page may be referenced twice.
+    for( uint32_t row = 0; row < 4; ++row )
+    {
+        const bool newRow = row == 0 || footprint.rowPage[row] != footprint.rowPage[row - 1];
+        for( uint32_t col = 0; col < 4; ++col )
+        {
+            const bool newColumn = col == 0 || ( footprint.column[col] >> pageShift ) != ( footprint.column[col - 1] >> pageShift );
+            if( newRow && newColumn && ( row | col ) != 0 )
+                resident = referencePage( context, footprint.pageId( mip, pageShift, row, col ) ) && resident;
+        }
+    }
+    return resident;
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
 // Texel formats
 //
 // Texels are loaded as "filterable" floats and normalized once per sample. Unsigned normalized channels stay in integer
@@ -601,6 +737,50 @@ HIP_DEMAND_INLINE float4 filterFootprint( const uint8_t*           levelMemory,
     return weights.weight[0] * value00 + weights.weight[1] * value10 + weights.weight[2] * value01 + weights.weight[3] * value11;
 }
 
+#if defined( __HIPCC__ )
+// The weights of the columns and of the rows of a cubic footprint: those of the cubic B-spline. A column or a row
+// outside the level in the border mode has none, so its texels read as zero. Computed once, before the dispatch on
+// the texel format, as TapWeights.
+struct CubicWeights
+{
+    float column[4];
+    float row[4];
+};
+
+HIP_DEMAND_INLINE CubicWeights cubicWeights( const CubicFootprint& footprint )
+{
+    const float4 splineX = ::hip_demand::detail::cubicWeights( footprint.fracX );
+    const float4 splineY = ::hip_demand::detail::cubicWeights( footprint.fracY );
+    CubicWeights weights;
+    weights.column[0] = ( footprint.outsideColumns & 1u ) ? 0.0f : splineX.x;
+    weights.column[1] = ( footprint.outsideColumns & 2u ) ? 0.0f : splineX.y;
+    weights.column[2] = ( footprint.outsideColumns & 4u ) ? 0.0f : splineX.z;
+    weights.column[3] = ( footprint.outsideColumns & 8u ) ? 0.0f : splineX.w;
+    weights.row[0]    = ( footprint.outsideRows & 1u ) ? 0.0f : splineY.x;
+    weights.row[1]    = ( footprint.outsideRows & 2u ) ? 0.0f : splineY.y;
+    weights.row[2]    = ( footprint.outsideRows & 4u ) ? 0.0f : splineY.z;
+    weights.row[3]    = ( footprint.outsideRows & 8u ) ? 0.0f : splineY.w;
+    return weights;
+}
+
+// The weighted sum of the 4x4 texels of a cubic footprint, in the filterable scale of the format. rowMemory has the
+// address of each row's term: see CubicFootprint.
+template <class Format>
+HIP_DEMAND_INLINE float4 filterFootprint( const uint8_t* const ( &rowMemory )[4], const CubicFootprint& footprint, const CubicWeights& weights )
+{
+    float4 value = make_float4( 0.0f, 0.0f, 0.0f, 0.0f );
+    for( uint32_t row = 0; row < 4; ++row )
+    {
+        const float4 rowValue = weights.column[0] * Format::load( rowMemory[row] + footprint.column[0] )
+                                + weights.column[1] * Format::load( rowMemory[row] + footprint.column[1] )
+                                + weights.column[2] * Format::load( rowMemory[row] + footprint.column[2] )
+                                + weights.column[3] * Format::load( rowMemory[row] + footprint.column[3] );
+        value += weights.row[row] * rowValue;
+    }
+    return value;
+}
+#endif
+
 template <class Footprint>
 HIP_DEMAND_INLINE Footprint makeFootprint( const DeviceTextureInfo& texture, const DeviceMipLevel& mip, uint32_t pageShift, float x, float y )
 {
@@ -744,8 +924,10 @@ sampleTextureNoInline( const DeviceContext& context, TextureMetadata metadata, f
 }
 
 #if defined( __HIPCC__ )
-// The lookup of tex2DGradLinearMip() in a texture whose metadata is loaded.
-template <class Sample>
+// The lookup of tex2DGradLinearMip() in a texture whose metadata is loaded. One tap is inlined, or with
+// InlineOneTap false it is a call as the other taps are, for a caller that blends the result: see
+// sampleTextureNoInline().
+template <class Sample, bool InlineOneTap = true>
 HIP_DEMAND_INLINE Sample sampleGradLinearMip( const DeviceContext&   context,
                                               const TextureMetadata& metadata,
                                               float                  x,
@@ -761,7 +943,12 @@ HIP_DEMAND_INLINE Sample sampleGradLinearMip( const DeviceContext&   context,
         static_cast<int>( metadata.info.mipCount() ), pointMips, ddx, ddy, maxAnisotropy );
 
     if( footprint.taps == 1 )
-        return sampleTexture<Sample>( context, metadata, x, y, footprint.mipLevel, resident );
+    {
+        if constexpr( InlineOneTap )
+            return sampleTexture<Sample>( context, metadata, x, y, footprint.mipLevel, resident );
+        else
+            return sampleTextureNoInline<Sample>( context, metadata, x, y, footprint.mipLevel, resident );
+    }
 
     // Every tap is taken, also after one missed its pages: each records what it needs.
     resident = true;
@@ -776,6 +963,52 @@ HIP_DEMAND_INLINE Sample sampleGradLinearMip( const DeviceContext&   context,
         resident = resident && tapResident;
     }
     return sample * tapScale;
+}
+
+// The cubic filter on one mip level that has pages. requestedLevel is the level the filter was selected for, which is
+// finer than mipLevel when the texture has no pages for it yet: the loader is then asked to extend the texture.
+// Not inlined: a bicubic lookup filters two levels, and its code for every texel format would be there twice.
+template <class Sample>
+__device__ __attribute__( ( noinline ) ) Sample sampleCubicLevelNoInline( const DeviceContext& context,
+                                                                          TextureMetadata      texture,
+                                                                          uint32_t             mipLevel,
+                                                                          uint32_t             requestedLevel,
+                                                                          float                x,
+                                                                          float                y,
+                                                                          bool&                resident )
+{
+    const uint32_t       pageShift = pageSizeShift( context );
+    const DeviceMipLevel mip       = texture.mipLevel( mipLevel );
+    const CubicFootprint footprint = makeCubicFootprint( texture.info, mip, pageShift, x, y );
+
+    // A footprint outside the texture in the border mode is zero. It needs no page and no finer level.
+    if( footprint.allOutside() )
+    {
+        resident = true;
+        return Sample{};
+    }
+    const uint32_t residenceWord = loadPageResidenceWord( context, footprint.pageId( mip, pageShift, 0, 0 ) );
+
+    const bool fallback = requestedLevel < mipLevel;
+    if( fallback )
+        requestCascade( context, texture.id, requestedLevel );
+
+    const bool pagesResident = referenceFootprint( context, mip, pageShift, footprint, residenceWord );
+    resident                 = pagesResident && !fallback;
+    if( !pagesResident )
+        return Sample{};
+
+    // A level may be larger than 4 GiB, so a row's address is computed in 64 bits. A column's term fits 32 bits.
+    const uint8_t* levelMemory = context.pageMemory.ptr + ( static_cast<size_t>( mip.startPage ) << pageShift );
+    const uint8_t* rowMemory[4];
+    for( uint32_t row = 0; row < 4; ++row )
+        rowMemory[row] = levelMemory + ( static_cast<size_t>( footprint.rowPage[row] ) << pageShift ) + footprint.rowOffset[row];
+    const CubicWeights weights = cubicWeights( footprint );
+
+    return dispatchTexelFormat<Sample>( texture.info.format(), texture.info.numChannels(), [&]( auto texelFormat ) {
+        using Format = decltype( texelFormat );
+        return toSample<Sample>( Format::normalize( filterFootprint<Format>( rowMemory, footprint, weights ) ) );
+    } );
 }
 #endif
 
@@ -916,6 +1149,65 @@ HIP_DEMAND_INLINE Sample tex2DGradLinearMip( const DeviceContext& context,
         return Sample{};
 
     const Sample sample = sampleGradLinearMip<Sample>( context, metadata, x, y, ddx, ddy, maxAnisotropy, resident );
+    referenceTextureInfo( context, textureId );
+    return sample;
+}
+
+/// tex2DGrad() with the cubic filters of hip_demand::tex2DCubic() (TextureSampling.h), so that a renderer gets the
+/// same filtering from both loaders. filterMode 2 is bicubic: the cubic B-spline over 4x4 texels, on the mip level of
+/// the footprint or blended from two levels. filterMode 3 is smart bicubic: the cubic filter on level 0 where the
+/// texture is magnified, the lookup of tex2DGradLinearMip() for 16:1 anisotropy where the footprint is two texels or
+/// more, and a blend of the two between. Another filterMode gives that linear lookup. See CubicFilter.h.
+/// The gradients are fixed as in the other loader: not zero, not shorter than a texel, at most 16:1.
+/// Requires normalized coordinates.
+template <class Sample>
+HIP_DEMAND_INLINE Sample tex2DCubic( const DeviceContext& context,
+                                     uint32_t             textureId,
+                                     float                x,
+                                     float                y,
+                                     float2               ddx,
+                                     float2               ddy,
+                                     uint32_t             filterMode,
+                                     bool&                resident )
+{
+    resident = true;
+    if( textureId >= context.textureInfos.len )
+        return Sample{};
+
+    const TextureMetadata metadata = loadTextureMetadata( context, textureId, resident );
+    if( !resident )
+        return Sample{};
+
+    const bool pointMips = metadata.info.mipmapFilterMode() == hipFilterModePoint;
+    const ::hip_demand::detail::CubicFilter filter = ::hip_demand::detail::selectCubicFilter(
+        static_cast<int>( metadata.info.width ), static_cast<int>( metadata.info.height ),
+        static_cast<int>( metadata.info.mipCount() ), pointMips, filterMode, ddx, ddy );
+
+    // The linear and the cubic part are both taken, also after one missed its pages: each records what it needs.
+    // The linear part has no weight where the cubic part has all of it. Its texels are not read then.
+    Sample sample{};
+    if( filter.cubicBlend < 1.0f )
+        sample = sampleGradLinearMip<Sample, false>( context, metadata, x, y, ddx, ddy,
+                                                     ::hip_demand::detail::CUBIC_MAX_ANISOTROPY, resident );
+    if( filter.cubicBlend > 0.0f )
+    {
+        // The finest level the filter reads is the one the texture must have pages for. Without them the cubic part
+        // comes from the finest level that has pages, as a fallback.
+        const uint32_t requestedLevel = static_cast<uint32_t>( filter.level );
+        const bool     fallback       = requestedLevel < metadata.info.cascadeLevel;
+        const uint32_t mipLevel       = fallback ? metadata.info.cascadeLevel : requestedLevel;
+
+        bool   levelResident = false;
+        Sample cubic = sampleCubicLevelNoInline<Sample>( context, metadata, mipLevel, requestedLevel, x, y, levelResident );
+        resident     = resident && levelResident;
+        if( filter.blendNextLevel && !fallback )
+        {
+            const Sample next = sampleCubicLevelNoInline<Sample>( context, metadata, mipLevel + 1, mipLevel + 1, x, y, levelResident );
+            resident          = resident && levelResident;
+            cubic             = next + ( cubic - next ) * ( static_cast<float>( mipLevel + 1 ) - filter.mipLevel );
+        }
+        sample = sample + ( cubic - sample ) * filter.cubicBlend;
+    }
     referenceTextureInfo( context, textureId );
     return sample;
 }

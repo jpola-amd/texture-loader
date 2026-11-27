@@ -79,6 +79,7 @@ hip_add_executable(
             ${PROJECT_SOURCE_DIR}/include/DemandLoading/DeviceContext.h
             ${PROJECT_SOURCE_DIR}/include/DemandLoading/VmmDeviceContext.h
             ${PROJECT_SOURCE_DIR}/include/DemandLoading/LinearMipFootprint.h
+            ${PROJECT_SOURCE_DIR}/include/DemandLoading/CubicFilter.h
             ${PROJECT_SOURCE_DIR}/include/DemandLoading/TextureSampling.h
 )
 add_dependencies(texture_loader_tests vmm_sampler_test_kernel)
