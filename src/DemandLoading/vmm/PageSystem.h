@@ -6,6 +6,7 @@
 #include <hip/hip_runtime.h>
 #include <map>
 #include <mutex>
+#include <string>
 #include <unordered_map>
 #include <vector>
 
@@ -42,6 +43,16 @@ class PageSystem : NonCopyble
     // The most pages one run takes. hipMemMap() takes about as long for 64 pages as for one.
     static constexpr uint32_t MAX_RUN_PAGES = 64;
     static_assert( ( MAX_RUN_PAGES & ( MAX_RUN_PAGES - 1 ) ) == 0, "MAX_RUN_PAGES must be a power of two" );
+
+    // The most pages a page system reserves addresses for: 1 TiB. A size that the HIP runtime cannot reserve crashes
+    // the process inside hipMemAddressReserve() and returns no error, and that size differs between runtimes (see
+    // Options::maxVirtualPages). So a larger size is refused before the call.
+    static constexpr uint32_t MAX_VIRTUAL_PAGES = 16 * 1024 * 1024;
+
+    /// Throws std::invalid_argument when the page count is zero or more than MAX_VIRTUAL_PAGES. Makes no HIP call.
+    static void validateVirtualPageCount( uint32_t maxVirtualPages );
+    /// The text of the exception for a reservation of addresses that HIP refused with an error.
+    static std::string reservationError( uint32_t maxVirtualPages, hipError_t error );
 
     explicit PageSystem( uint32_t maxVirtualPages, uint32_t maxPhysicalPages );
     ~PageSystem();

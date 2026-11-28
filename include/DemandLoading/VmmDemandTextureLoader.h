@@ -48,8 +48,20 @@ class Ticket
 
 struct Options
 {
-    /// Maximum number of VMM pages in the reserved virtual address space, including texture metadata and image tiles.
-    uint32_t maxVirtualPages = 64 * 1024 * 1024;
+    /// Number of 64 KiB pages of virtual addresses that the loader reserves when it is created, for the image tiles
+    /// and the mip tails of all textures. The default reserves 256 GiB. Reserved addresses take no device memory,
+    /// but every page has two bits on the device, and four more with enableEviction, and the request pass after
+    /// every launch reads the bits of all pages.
+    /// A texture takes the addresses of every mip level when its metadata is loaded (with enableCascades: level by
+    /// level, as the levels are sampled), and it keeps them until the loader is destroyed, also when it is unloaded.
+    /// A texture that the addresses left have no room for is not loaded.
+    /// The value is 1 to 16 * 1024 * 1024 pages, 1 TiB. createDemandTextureLoader() refuses another value with
+    /// std::invalid_argument before it calls HIP: a size that the HIP runtime cannot reserve crashes the process
+    /// inside hipMemAddressReserve() and returns no error, and that size depends on the runtime. Measured on
+    /// Windows with gfx1201, one process per size: amdhip64_7.dll 10.0.3688 (HIP 7.18, of the ROCm SDK) reserves up
+    /// to 4095 GiB and crashes from 4 TiB on. amdhip64_7.dll 10.0.3683 (in the system folder, of the display
+    /// driver) reserves up to 255 GiB and crashes from 256 GiB on, so the default needs the runtime of the SDK.
+    uint32_t maxVirtualPages = 4 * 1024 * 1024;
 
     /// Memory budget of the image tiles, in 64 KiB pages. ~0u applies no limit. When the tiles a pass asks for do
     /// not fit, tiles that the last launch did not read are evicted, least recently used first, and the requests

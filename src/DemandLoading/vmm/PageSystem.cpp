@@ -2,13 +2,47 @@
 #include "../Internal/HipCheck.h"
 #include <algorithm>
 #include <iterator>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 
 namespace hip_demand::vmm {
 
+namespace {
+
+// The addresses of a number of pages, in GiB: "256", "0.25".
+std::string addressGiB( uint32_t pageCount )
+{
+    std::ostringstream text;
+    text << static_cast<double>( pageCount ) * PageSystem::PAGE_BYTES / ( 1024.0 * 1024.0 * 1024.0 );
+    return text.str();
+}
+
+}  // namespace
+
+void PageSystem::validateVirtualPageCount( uint32_t maxVirtualPages )
+{
+    if( maxVirtualPages == 0 || maxVirtualPages > MAX_VIRTUAL_PAGES )
+        throw std::invalid_argument( "maxVirtualPages must be between 1 and " + std::to_string( MAX_VIRTUAL_PAGES )
+                                     + " pages of 64 KiB (" + addressGiB( MAX_VIRTUAL_PAGES )
+                                     + " GiB of addresses), got " + std::to_string( maxVirtualPages ) + " ("
+                                     + addressGiB( maxVirtualPages ) + " GiB)" );
+}
+
+std::string PageSystem::reservationError( uint32_t maxVirtualPages, hipError_t error )
+{
+    std::ostringstream message;
+    message << "Cannot reserve " << addressGiB( maxVirtualPages ) << " GiB of virtual addresses for " << maxVirtualPages
+            << " pages of 64 KiB (Options::maxVirtualPages): hipMemAddressReserve returned "
+            << hipGetErrorString( error ) << " (code " << static_cast<int>( error ) << ")";
+    return message.str();
+}
+
 PageSystem::PageSystem( uint32_t maxVirtualPages, uint32_t maxPhysicalPages )
 {
+    // Before the first call to HIP.
+    validateVirtualPageCount( maxVirtualPages );
+
     virtual_.maxPages  = maxVirtualPages;
     physical_.maxPages = maxPhysicalPages;
 
@@ -30,8 +64,10 @@ PageSystem::PageSystem( uint32_t maxVirtualPages, uint32_t maxPhysicalPages )
 
     pageBytes_                = PAGE_BYTES;
     virtual_.addressSpace.len = static_cast<size_t>( virtual_.maxPages ) * pageBytes_;
-    HIP_CHECK( hipMemAddressReserve( reinterpret_cast<void**>( &virtual_.addressSpace.ptr ), virtual_.addressSpace.len,
-                                     pageBytes_, nullptr, 0 ) );
+    const hipError_t reserved = hipMemAddressReserve( reinterpret_cast<void**>( &virtual_.addressSpace.ptr ),
+                                                      virtual_.addressSpace.len, pageBytes_, nullptr, 0 );
+    if( reserved != hipSuccess )
+        throw std::runtime_error( reservationError( virtual_.maxPages, reserved ) );
 }
 
 PageSystem::~PageSystem()

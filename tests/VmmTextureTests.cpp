@@ -19,6 +19,41 @@ std::shared_ptr<TestImage> image1024( uint32_t numChannels = 1, uint32_t numMipL
 
 }  // namespace
 
+// --- default options ---
+
+TEST_F( VmmTextureTest, DefaultOptionsReserve256GiB )
+{
+    createLoader( Options{} );
+    EXPECT_EQ( options_.maxVirtualPages, 4u * 1024u * 1024u );
+    EXPECT_EQ( context_.pageSize, size_t( 64 ) * 1024 );
+    EXPECT_NE( context_.pageMemory.ptr, nullptr );
+    EXPECT_EQ( context_.pageMemory.len, size_t( 256 ) << 30 );
+    EXPECT_EQ( context_.resourceTable.textureTiles.count, options_.maxVirtualPages );
+}
+
+TEST_F( VmmTextureTest, LoaderWithDefaultOptionsLoadsATexture )
+{
+    createLoader( Options{} );
+    const DeviceTextureInfo     info    = loadTextureInfo( loader_->createTexture( image1024(), TextureDescriptor{} ) );
+    const std::vector<uint32_t> pageIds = loadLevel0( info );
+    ASSERT_EQ( pageIds.size(), 16u );
+    for( uint32_t pageId : pageIds )
+    {
+        EXPECT_TRUE( isResident( pageId ) ) << "page " << pageId;
+        EXPECT_EQ( pageValue( pageId ), 0xAA ) << "page " << pageId;
+    }
+}
+
+TEST_F( VmmTextureTest, VirtualPageCountOutsideTheLimitsIsRejected )
+{
+    // Without the check HIP refuses zero pages with another exception, and it reserves one page more than 1 TiB.
+    Options options         = defaultOptions();
+    options.maxVirtualPages = 0;
+    EXPECT_THROW( createDemandTextureLoader( options ), std::invalid_argument );
+    options.maxVirtualPages = PageSystem::MAX_VIRTUAL_PAGES + 1;
+    EXPECT_THROW( createDemandTextureLoader( options ), std::invalid_argument );
+}
+
 // --- creation ---
 
 TEST_F( VmmTextureTest, TexturesGetSequentialIds )
