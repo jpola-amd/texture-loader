@@ -154,6 +154,13 @@ uint32_t computeMipTailFirstLevel( const TextureInfo& image, uint32_t bytesPerTe
     return firstLevel;
 }
 
+void removeCompleteTickets( std::vector<std::shared_ptr<TicketImpl>>& tickets )
+{
+    tickets.erase( std::remove_if( tickets.begin(), tickets.end(),
+                                   []( const std::shared_ptr<TicketImpl>& ticket ) { return ticket->numTasksRemaining() == 0; } ),
+                   tickets.end() );
+}
+
 }  // namespace
 
 DemandTextureLoaderImpl::DemandTextureLoaderImpl( const Options& options )
@@ -330,26 +337,47 @@ Ticket DemandTextureLoaderImpl::processRequests( hipStream_t stream, const Devic
     std::lock_guard lock( mutex_ );
 
     Ticket ticket = TicketImpl::create( stream );
+    {
+        std::lock_guard ticketsLock( tickets_.mutex );
+        removeCompleteTickets( tickets_.inWork );
+        tickets_.inWork.push_back( TicketImpl::getImpl( ticket ) );
+    }
 
-    memset( deviceContext.counters, 0, stream );
+    try
+    {
+        memset( deviceContext.counters, 0, stream );
 
-    const uint32_t resourcesPerThread = std::max( 32U, roundUpToMultipleOf32( resourceTable_.count() / 65536U ) );
-    const uint32_t blockSize          = 256;
-    const uint32_t resourcesPerBlock  = resourcesPerThread * blockSize;
-    const uint32_t gridSize           = ceilDiv( resourceTable_.count(), resourcesPerBlock );
+        const uint32_t resourcesPerThread = std::max( 32U, roundUpToMultipleOf32( resourceTable_.count() / 65536U ) );
+        const uint32_t blockSize          = 256;
+        const uint32_t resourcesPerBlock  = resourcesPerThread * blockSize;
+        const uint32_t gridSize           = ceilDiv( resourceTable_.count(), resourcesPerBlock );
 
-    clearEvictedPages( stream );
+        clearEvictedPages( stream );
 
-    launchNum_++;
-    uint32_t lruThreshold = lruEvictable;
-    void*    arguments[]  = { &deviceContext_, &launchNum_, &lruThreshold };
-    HIP_CHECK( hipModuleLaunchKernel( kernels_.collectRequests, gridSize, 1, 1, blockSize, 1, 1, 0, stream, arguments, nullptr ) );
-    memcpyDtoH( requestedResources_, deviceContext.requestedResources, stream );
-    memcpyDtoH( counters_, deviceContext.counters, stream );
-    if( eviction_.candidates.len > 0 )
-        memcpyDtoH( eviction_.candidates, deviceContext.evictionCandidates, stream );
-    ProcessRequestCallback::enqueue( stream, new ProcessRequestCallback( *this, ticket ) );
+        launchNum_++;
+        uint32_t lruThreshold = lruEvictable;
+        void*    arguments[]  = { &deviceContext_, &launchNum_, &lruThreshold };
+        HIP_CHECK( hipModuleLaunchKernel( kernels_.collectRequests, gridSize, 1, 1, blockSize, 1, 1, 0, stream, arguments, nullptr ) );
+        memcpyDtoH( requestedResources_, deviceContext.requestedResources, stream );
+        memcpyDtoH( counters_, deviceContext.counters, stream );
+        if( eviction_.candidates.len > 0 )
+            memcpyDtoH( eviction_.candidates, deviceContext.evictionCandidates, stream );
+        ProcessRequestCallback::enqueue( stream, new ProcessRequestCallback( *this, ticket ) );
+    }
+    catch( ... )
+    {
+        // The stream callback, which starts the pass, was not queued: the pass has no request.
+        TicketImpl::getImpl( ticket )->initialize( 0 );
+        throw;
+    }
     return ticket;
+}
+
+uint32_t DemandTextureLoaderImpl::passesInWork()
+{
+    std::lock_guard lock( tickets_.mutex );
+    removeCompleteTickets( tickets_.inWork );
+    return static_cast<uint32_t>( tickets_.inWork.size() );
 }
 
 void DemandTextureLoaderImpl::processRequestsCallback( Ticket ticket )

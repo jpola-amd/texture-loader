@@ -161,6 +161,8 @@ class DemandTextureLoaderImpl : public DemandTextureLoader, NonCopyble
     uint32_t whiteBlackTileCount() const;
     /// Textures whose unload waits for the next launchPrepare(). A texture named twice counts twice.
     uint32_t pendingUnloadCount() const;
+    /// Passes whose ticket is not complete.
+    uint32_t passesInWork();
 
   private:
     struct PageRange
@@ -224,6 +226,15 @@ class DemandTextureLoaderImpl : public DemandTextureLoader, NonCopyble
 
     RequestProcessor requestProcessor_;
     PinnedUploadPool uploadPool_;
+
+    // The tickets of the passes in work: from processRequests() until the last request of the pass is processed.
+    // The loader does not own a pass through them. It reads from them whether its workers and the stream callback
+    // are at rest. The mutex is not held during a HIP call.
+    struct
+    {
+        std::mutex                               mutex;
+        std::vector<std::shared_ptr<TicketImpl>> inWork;
+    } tickets_{};
     struct
     {
         hipModule_t   module;

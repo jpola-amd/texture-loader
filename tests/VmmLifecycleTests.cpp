@@ -3,12 +3,62 @@
 // tiles of a texture back at the next launchPrepare().
 
 #include "VmmLoaderTestUtils.h"
+#include <chrono>
+#include <condition_variable>
 
 namespace hip_demand::vmm::test {
 
 namespace {
 
 constexpr size_t pageBytes = PageSystem::PAGE_BYTES;
+
+// An image whose readTile() waits at a gate until the test opens it.
+class BlockingImage : public TestImage
+{
+  public:
+    using TestImage::TestImage;
+
+    bool readTile( char* dest, unsigned int mipLevel, const Tile& tile, hipStream_t stream ) override
+    {
+        {
+            std::unique_lock<std::mutex> lock( gateMutex_ );
+            ++waiting_;
+            gateChanged_.notify_all();
+            gateChanged_.wait( lock, [this] { return open_; } );
+            --waiting_;
+        }
+        return TestImage::readTile( dest, mipLevel, tile, stream );
+    }
+
+    void open()
+    {
+        {
+            std::lock_guard<std::mutex> lock( gateMutex_ );
+            open_ = true;
+        }
+        gateChanged_.notify_all();
+    }
+
+    // Waits until the given number of reads wait at the gate. False after the timeout.
+    bool waitForReaders( uint32_t count, std::chrono::seconds timeout = std::chrono::seconds( 30 ) )
+    {
+        std::unique_lock<std::mutex> lock( gateMutex_ );
+        return gateChanged_.wait_for( lock, timeout, [&] { return waiting_ >= count; } );
+    }
+
+  private:
+    std::mutex              gateMutex_;
+    std::condition_variable gateChanged_;
+    uint32_t                waiting_ = 0;
+    bool                    open_    = false;
+};
+
+// Opens the gate when a test ends, also when an assertion ends it early, so that the workers can be joined.
+struct OpenAtExit
+{
+    std::shared_ptr<BlockingImage> image;
+    ~OpenAtExit() { image->open(); }
+};
 
 class VmmLifecycleTest : public VmmLoaderTest
 {
@@ -113,6 +163,34 @@ TEST_F( VmmLifecycleTest, UnloadAllNamesTheTexturesThatAreRegistered )
     loader_->unloadTexture( 1 );
     loader_->unloadAll();
     EXPECT_EQ( impl_->pendingUnloadCount(), 3u );
+}
+
+TEST_F( VmmLifecycleTest, APassIsInWorkUntilItsTicketIsComplete )
+{
+    createLoader( defaultOptions() );
+    EXPECT_EQ( impl_->passesInWork(), 0u );
+
+    const auto              image = std::make_shared<BlockingImage>( 1024, 1024, 1, TestImage::Pattern::Tiles );
+    const OpenAtExit        openAtExit{ image };
+    const DeviceTextureInfo info  = loadTextureInfo( loader_->createTexture( image, TextureDescriptor{} ) );
+    EXPECT_EQ( impl_->passesInWork(), 0u ) << "the pass of the metadata is complete";
+
+    // Two workers read, and both wait at the gate.
+    Ticket ticket = startPass( { pageResourceId( tilePageId( info, 0, 0, 0 ) ), pageResourceId( tilePageId( info, 0, 1, 0 ) ) } );
+    ASSERT_TRUE( image->waitForReaders( 2 ) );
+    EXPECT_EQ( impl_->passesInWork(), 1u );
+    EXPECT_EQ( ticket.numTasksRemaining(), 2 );
+
+    image->open();
+    ticket.wait();
+    EXPECT_EQ( impl_->passesInWork(), 0u );
+    ASSERT_EQ( hipStreamSynchronize( stream_ ), hipSuccess );
+    EXPECT_TRUE( isResident( tilePageId( info, 0, 0, 0 ) ) );
+
+    // A pass without a request is complete when the stream has run its callback.
+    ticket = startPass( {} );
+    ticket.wait();
+    EXPECT_EQ( impl_->passesInWork(), 0u );
 }
 
 }  // namespace hip_demand::vmm::test

@@ -258,16 +258,22 @@ class VmmLoaderTest : public ::testing::Test
     // Runs one request pass for the given resources, as a sampling kernel would request them, and returns its ticket.
     Ticket requestResources( const std::vector<uint32_t>& resourceIds )
     {
+        Ticket ticket = startPass( resourceIds );
+        ticket.wait();
+        EXPECT_EQ( hipStreamSynchronize( stream_ ), hipSuccess );
+        return ticket;
+    }
+
+    // Starts a request pass for the given resources and returns its ticket without waiting for it.
+    Ticket startPass( const std::vector<uint32_t>& resourceIds )
+    {
         loader_->launchPrepare( stream_, context_ );
         EXPECT_EQ( hipStreamSynchronize( stream_ ), hipSuccess );
         std::vector<uint32_t> words( context_.referenceBits.len, 0 );
         for( uint32_t resourceId : resourceIds )
             words[resourceId / 32] |= 1u << ( resourceId % 32 );
         EXPECT_EQ( hipMemcpy( context_.referenceBits.ptr, words.data(), words.size() * sizeof( uint32_t ), hipMemcpyHostToDevice ), hipSuccess );
-        Ticket ticket = loader_->processRequests( stream_, context_ );
-        ticket.wait();
-        EXPECT_EQ( hipStreamSynchronize( stream_ ), hipSuccess );
-        return ticket;
+        return loader_->processRequests( stream_, context_ );
     }
 
     // A pass that references nothing.
