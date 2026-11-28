@@ -148,6 +148,8 @@ class DemandTextureLoaderImpl : public DemandTextureLoader, NonCopyble
     void   launchPrepare( hipStream_t stream, DeviceContext& deviceContext ) override;
     Ticket processRequests( hipStream_t stream, const DeviceContext& deviceContext ) override;
     Statistics getStatistics() const override;
+    void       unloadTexture( uint32_t textureId ) override;
+    void       unloadAll() override;
 
     void processRequestsCallback( Ticket ticket );
     void processRequest( hipStream_t stream, uint32_t resourceId );
@@ -157,6 +159,8 @@ class DemandTextureLoaderImpl : public DemandTextureLoader, NonCopyble
     uint32_t physicalPageCount() const { return pageSystem_.physicalPageCount(); }
     uint32_t pageAllocationCount() const { return pageSystem_.allocationCount(); }
     uint32_t whiteBlackTileCount() const;
+    /// Textures whose unload waits for the next launchPrepare(). A texture named twice counts twice.
+    uint32_t pendingUnloadCount() const;
 
   private:
     struct PageRange
@@ -200,6 +204,13 @@ class DemandTextureLoaderImpl : public DemandTextureLoader, NonCopyble
     std::vector<std::unique_ptr<DemandTextureImpl>> textures_{};
     // Textures before this one have been through preloadTextures() (Options::preloadTextures).
     uint32_t preloadedTextureCount_ = 0;
+
+    // The textures of unloadTexture() and unloadAll() since the last launchPrepare(). Guarded by mutex_.
+    struct
+    {
+        std::vector<uint32_t> textures;
+        bool                  unknownIdReported = false;
+    } unload_{};
 
     // Guards the layout of textures over the virtual pages: pageTable_.textureTiles.nextAvailablePage (the page
     // allocator), pageRanges_, and DemandTextureImpl::info of every texture, which encodes that layout for the device.

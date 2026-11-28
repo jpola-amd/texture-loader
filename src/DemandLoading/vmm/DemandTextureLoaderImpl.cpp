@@ -946,6 +946,35 @@ uint32_t DemandTextureLoaderImpl::whiteBlackTileCount() const
     return static_cast<uint32_t>( whiteBlack_.pages.size() );
 }
 
+void DemandTextureLoaderImpl::unloadTexture( uint32_t textureId )
+{
+    std::lock_guard lock( mutex_ );
+
+    if( textureId >= textures_.size() )
+    {
+        if( !unload_.unknownIdReported )
+            logMessage( LogLevel::Error, "vmm loader: unloadTexture(): no texture has the id %u", textureId );
+        unload_.unknownIdReported = true;
+        return;
+    }
+    unload_.textures.push_back( textureId );
+}
+
+void DemandTextureLoaderImpl::unloadAll()
+{
+    std::lock_guard lock( mutex_ );
+
+    unload_.textures.resize( textures_.size() );
+    for( uint32_t textureId = 0; textureId < unload_.textures.size(); ++textureId )
+        unload_.textures[textureId] = textureId;
+}
+
+uint32_t DemandTextureLoaderImpl::pendingUnloadCount() const
+{
+    std::lock_guard lock( mutex_ );
+    return static_cast<uint32_t>( unload_.textures.size() );
+}
+
 Resource DemandTextureLoaderImpl::decodeResource( uint32_t resourceId ) const
 {
     std::lock_guard lock( metadataMutex_ );

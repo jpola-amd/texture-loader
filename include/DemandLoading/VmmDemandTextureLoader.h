@@ -140,6 +140,14 @@ class DemandTextureLoader
     virtual void   launchPrepare( hipStream_t stream, DeviceContext& deviceContext )         = 0;
     virtual Ticket processRequests( hipStream_t stream, const DeviceContext& deviceContext ) = 0;
     virtual Statistics getStatistics() const                                               = 0;
+
+    /// Schedules the tiles and the mip tail of a texture to be unloaded by the next launchPrepare(). The call makes
+    /// no HIP call. The texture stays registered and its metadata stays loaded: a launch that samples the texture
+    /// afterwards requests its tiles again. In a UDIM grid only the texture with this id is unloaded.
+    /// An id that no texture has is ignored. The first one is logged.
+    virtual void unloadTexture( uint32_t textureId ) = 0;
+    /// unloadTexture() for every texture that is registered now.
+    virtual void unloadAll() = 0;
 };
 
 std::unique_ptr<DemandTextureLoader> createDemandTextureLoader( const Options& options );
