@@ -157,6 +157,22 @@ class DemandTextureLoader
     virtual void unloadTexture( uint32_t textureId ) = 0;
     /// unloadTexture() for every texture that is registered now.
     virtual void unloadAll() = 0;
+
+    /// Stops demand loading, for use after a GPU fault, when a HIP call may never return. abort() makes no HIP call
+    /// and waits for no thread and for no lock that a thread holds during a HIP call. It drops the requests that
+    /// wait for a worker, completes every ticket that is not complete, so that Ticket::wait() returns, and cancels
+    /// the unloads that wait. A second call does nothing.
+    ///
+    /// Afterwards the loader starts no HIP call. launchPrepare() leaves its device context as it is,
+    /// processRequests() returns a ticket that is complete and has no task, unloadTexture() and unloadAll() do
+    /// nothing, and Ticket::wait() records no event. Nothing becomes resident any more and nothing is freed.
+    ///
+    /// What abort() cannot stop: a thread that is inside a HIP call or inside a read of an image source. A worker
+    /// ends that call and then leaves its request. A caller that is inside launchPrepare() or processRequests()
+    /// ends that function. getStatistics(), createTexture() and createUdimTexture() make no HIP call, but they
+    /// wait for such a caller.
+    virtual void abort() = 0;
+    virtual bool isAborted() const = 0;
 };
 
 std::unique_ptr<DemandTextureLoader> createDemandTextureLoader( const Options& options );

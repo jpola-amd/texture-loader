@@ -150,6 +150,8 @@ class DemandTextureLoaderImpl : public DemandTextureLoader, NonCopyble
     Statistics getStatistics() const override;
     void       unloadTexture( uint32_t textureId ) override;
     void       unloadAll() override;
+    void       abort() override;
+    bool       isAborted() const override { return aborted_.load(); }
 
     void processRequestsCallback( Ticket ticket );
     void processRequest( hipStream_t stream, uint32_t resourceId );
@@ -184,6 +186,8 @@ class DemandTextureLoaderImpl : public DemandTextureLoader, NonCopyble
     void          releasePage();
     void          notePagesInUse();
     void          reportOnce( uint32_t resourceId, const char* message );
+    // Leaves a request, by an exception, when the loader is aborted. Called before each HIP call of a request.
+    void          throwIfAborted() const;
     // Runs a read of an image source. One that fails or throws is counted, and logged for the first of its texture.
     template <class Read>
     bool readOrReport( uint32_t textureId, const char* what, Read&& read );
@@ -203,6 +207,10 @@ class DemandTextureLoaderImpl : public DemandTextureLoader, NonCopyble
     mutable std::mutex mutex_;
     Options            options_{};
     PageSystem         pageSystem_;
+
+    // Set by abort(), for good. Every function that makes HIP calls reads it before it takes a lock: after a GPU
+    // fault a thread can hold any of the loader's locks inside a HIP call that does not return.
+    std::atomic<bool> aborted_{ false };
 
     std::vector<std::unique_ptr<DemandTextureImpl>> textures_{};
     // Textures before this one have been through preloadTextures() (Options::preloadTextures).

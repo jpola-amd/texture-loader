@@ -5,6 +5,7 @@
 #include "HipEventPool.h"
 #include <DemandLoading/VmmDeviceContext.h>
 #include <algorithm>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <deque>
@@ -37,6 +38,10 @@ class PinnedUploadPool : NonCopyble
                 HIP_WARN( hipHostFree( buffer.ptr ) );
         }
     }
+
+    /// For a loader that is aborted. A buffer that is given back afterwards is left as it is, with no HIP call: a
+    /// copy from it may still be queued, and its memory is not used again. Takes no lock.
+    void abandon() { abandoned_.store( true ); }
 
     template <typename T>
     class Buffer
@@ -86,6 +91,12 @@ class PinnedUploadPool : NonCopyble
     void retire( HostSpan<T>& span, hipStream_t stream )
     {
         assert( span.ptr );
+
+        if( abandoned_.load() )
+        {
+            span = {};
+            return;
+        }
 
         std::lock_guard<std::mutex> lock( mutex_ );
 
@@ -162,6 +173,7 @@ class PinnedUploadPool : NonCopyble
     }
 
     const size_t                                     maxPendingUploads_;
+    std::atomic<bool>                                abandoned_{ false };
     std::mutex                                       mutex_;
     HipEventPool                                     eventPool_;
     std::deque<Pending>                              pendingQueue_;

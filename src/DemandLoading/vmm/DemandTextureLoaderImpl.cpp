@@ -317,7 +317,12 @@ void DemandTextureLoaderImpl::setUdimFields( DeviceTextureInfo& info, const Dema
 
 void DemandTextureLoaderImpl::launchPrepare( hipStream_t stream, DeviceContext& deviceContext )
 {
+    if( aborted_.load() )
+        return;
+
     std::lock_guard lock( mutex_ );
+    if( aborted_.load() )
+        return;
 
     // Before the preload, which can use the room.
     unloadPendingTextures( stream );
@@ -330,6 +335,9 @@ void DemandTextureLoaderImpl::launchPrepare( hipStream_t stream, DeviceContext& 
         preloadTextures( stream, firstTexture, textureCount );
     }
 
+    if( aborted_.load() )
+        return;
+
     deviceContext              = deviceContext_;
     deviceContext.textureInfos = deviceContext.textureInfos.subspan( 0, textures_.size() );
     clearEvictedPages( stream );
@@ -338,11 +346,18 @@ void DemandTextureLoaderImpl::launchPrepare( hipStream_t stream, DeviceContext& 
 
 Ticket DemandTextureLoaderImpl::processRequests( hipStream_t stream, const DeviceContext& deviceContext )
 {
+    if( aborted_.load() )
+        return TicketImpl::createCancelled( stream );
+
     std::lock_guard lock( mutex_ );
 
     Ticket ticket = TicketImpl::create( stream );
     {
         std::lock_guard ticketsLock( tickets_.mutex );
+        // abort() sets its flag before it takes the tickets under this lock: a ticket that it does not find here
+        // finds the flag set.
+        if( aborted_.load() )
+            return TicketImpl::createCancelled( stream );
         removeCompleteTickets( tickets_.inWork );
         tickets_.inWork.push_back( TicketImpl::getImpl( ticket ) );
     }
@@ -384,8 +399,37 @@ uint32_t DemandTextureLoaderImpl::passesInWork()
     return static_cast<uint32_t>( tickets_.inWork.size() );
 }
 
+void DemandTextureLoaderImpl::abort()
+{
+    if( aborted_.exchange( true ) )
+        return;
+
+    // Only locks that no thread holds during a HIP call from here on: the mutexes of the request processor, of
+    // its queue, of the ticket list and of the tickets.
+    uploadPool_.abandon();
+    requestProcessor_.abort();
+
+    std::vector<std::shared_ptr<TicketImpl>> tickets;
+    {
+        std::lock_guard lock( tickets_.mutex );
+        tickets.swap( tickets_.inWork );
+    }
+    for( const std::shared_ptr<TicketImpl>& ticket : tickets )
+        ticket->cancel();
+}
+
+void DemandTextureLoaderImpl::throwIfAborted() const
+{
+    if( aborted_.load() )
+        throw std::runtime_error( "the loader is aborted" );
+}
+
 void DemandTextureLoaderImpl::processRequestsCallback( Ticket ticket )
 {
+    // abort() completed the ticket. The stream of a healthy device still comes here.
+    if( aborted_.load() )
+        return;
+
     // The device counters may exceed the list sizes; clamping here avoids an atomicMin on the device.
     const uint32_t requestCount   = std::min( static_cast<uint32_t>( requestedResources_.len ),
                                               counters_.ptr[static_cast<uint32_t>( CounterIndex::RequestedResources )] );
@@ -401,6 +445,10 @@ void DemandTextureLoaderImpl::processRequestsCallback( Ticket ticket )
         eviction_.pendingUnmapCount = 0;
         eviction_.clearCount        = planEvictions( requestCount, evictableCount );
     }
+
+    // Planning the runs unmaps the evicted pages.
+    if( aborted_.load() )
+        return;
 
     planPageRuns( requestCount );
     requestProcessor_.submit( requestedResources_.ptr, requestCount, std::move( ticket ) );
@@ -491,8 +539,12 @@ void DemandTextureLoaderImpl::notePagesInUse()
 }
 
 // Logs a failure the first time its resource has it. A resource that fails is requested again by every launch.
+// A request that abort() ended is no failure.
 void DemandTextureLoaderImpl::reportOnce( uint32_t resourceId, const char* message )
 {
+    if( aborted_.load() )
+        return;
+
     {
         std::lock_guard lock( stats_.mutex );
         if( !stats_.reportedResources.insert( resourceId ).second )
@@ -588,6 +640,9 @@ void DemandTextureLoaderImpl::preloadTextures( hipStream_t stream, uint32_t firs
 
     for( uint32_t textureId = firstTexture; textureId < endTexture; ++textureId )
     {
+        if( aborted_.load() )
+            return;
+
         DemandTextureImpl& texture = *textures_[textureId];
         if( !load( resourceTable_.textureInfos.getResourceId( textureId ), [&] {
                 processTextureInfo( stream, texture );
@@ -622,6 +677,9 @@ void DemandTextureLoaderImpl::preloadTextures( hipStream_t stream, uint32_t firs
     const size_t chunkSize = deviceContext_.processedResources.len;
     for( size_t first = 0; first < loaded.size(); first += chunkSize )
     {
+        if( aborted_.load() )
+            return;
+
         const uint32_t count  = static_cast<uint32_t>( std::min( chunkSize, loaded.size() - first ) );
         auto           upload = uploadPool_.acquire<uint32_t>( chunkSize, stream );
         std::copy_n( loaded.data() + first, count, upload.span().ptr );
@@ -631,6 +689,9 @@ void DemandTextureLoaderImpl::preloadTextures( hipStream_t stream, uint32_t firs
 
 void DemandTextureLoaderImpl::processRequest( hipStream_t stream, uint32_t resourceId )
 {
+    if( aborted_.load() )
+        return;
+
     if( !beginLoading( resourceId ) )
         return;
 
@@ -704,6 +765,7 @@ DeviceTextureInfo DemandTextureLoaderImpl::textureInfo( const DemandTextureImpl&
 
 void DemandTextureLoaderImpl::processTextureInfo( hipStream_t stream, DemandTextureImpl& texture )
 {
+    throwIfAborted();
     const uint32_t textureId = texture.id;
     auto           upload    = uploadPool_.acquire<DeviceTextureInfo>( 1, stream );
 
@@ -724,6 +786,7 @@ void DemandTextureLoaderImpl::processTextureInfo( hipStream_t stream, DemandText
 
     TextureInfo image{};
     texture.image->open( &image );
+    throwIfAborted();
     validateImage( image );
     image.numMipLevels = std::min( image.numMipLevels, maxMipLevels );
 
@@ -807,6 +870,7 @@ void DemandTextureLoaderImpl::assignLevelPages( DemandTextureImpl& texture, uint
 
 void DemandTextureLoaderImpl::processCascade( hipStream_t stream, const Resource::Cascade& cascade )
 {
+    throwIfAborted();
     DemandTextureImpl& texture = getTexture( cascade.textureId );
     assert( texture.info.isLoaded() );
 
@@ -852,6 +916,7 @@ bool DemandTextureLoaderImpl::readOrReport( uint32_t textureId, const char* what
 // Returns whether the tile got a physical page of its own; false when it joined a shared white or black page.
 bool DemandTextureLoaderImpl::processTile( hipStream_t stream, const Resource::Tile& t )
 {
+    throwIfAborted();
     const DemandTextureImpl& texture = getTexture( t.textureId );
     const DeviceTextureInfo  info    = textureInfo( texture );
 
@@ -871,6 +936,8 @@ bool DemandTextureLoaderImpl::processTile( hipStream_t stream, const Resource::T
     } );
     if( !read )
         std::memset( tileSpan.ptr, 0, tileBytes );
+    // The read can take long. The mapping and the copy that follow are HIP calls.
+    throwIfAborted();
 
     // A tile on the right or bottom edge of its level is cut by it.
     const uint32_t visibleTileWidth  = std::min( tile.width, info.levelWidth( t.mipLevel ) - t.tileX * tile.width );
@@ -895,6 +962,7 @@ bool DemandTextureLoaderImpl::processTile( hipStream_t stream, const Resource::T
         {
             const uint32_t physicalPageId = pageSystem_.map( t.pageId );
             pageSystem_.retain( physicalPageId );
+            throwIfAborted();
             memcpyHtoD( pageSystem_.page( t.pageId ).subspan( 0, tileBytes ), tileSpan, stream );
             addTransferredBytes( tileBytes );
             whiteBlack_.pages.emplace( std::move( key ), physicalPageId );
@@ -903,6 +971,7 @@ bool DemandTextureLoaderImpl::processTile( hipStream_t stream, const Resource::T
     }
 
     pageSystem_.map( t.pageId );
+    throwIfAborted();
     memcpyHtoD( pageSystem_.page( t.pageId ).subspan( 0, tileBytes ), tileSpan, stream );
     addTransferredBytes( tileBytes );
     return true;
@@ -910,6 +979,7 @@ bool DemandTextureLoaderImpl::processTile( hipStream_t stream, const Resource::T
 
 void DemandTextureLoaderImpl::processMipTail( hipStream_t stream, const DemandTextureImpl& texture, uint32_t pageId )
 {
+    throwIfAborted();
     const DeviceTextureInfo info = textureInfo( texture );
     assert( info.mipTailFirstLevel() < info.mipCount() );
 
@@ -927,8 +997,10 @@ void DemandTextureLoaderImpl::processMipTail( hipStream_t stream, const DemandTe
     } );
     if( !read )
         std::memset( pageBuffer.span().ptr, 0, pageBuffer.span().sizeInBytes() );
+    throwIfAborted();
 
     pageSystem_.map( pageId );
+    throwIfAborted();
     memcpyHtoD( pageSystem_.page( pageId ), pageBuffer.span(), stream );
     addTransferredBytes( pageBuffer.span().sizeInBytes() );
 }
@@ -981,6 +1053,9 @@ uint32_t DemandTextureLoaderImpl::whiteBlackTileCount() const
 
 void DemandTextureLoaderImpl::unloadTexture( uint32_t textureId )
 {
+    if( aborted_.load() )
+        return;
+
     std::lock_guard lock( mutex_ );
 
     if( textureId >= textures_.size() )
@@ -995,6 +1070,9 @@ void DemandTextureLoaderImpl::unloadTexture( uint32_t textureId )
 
 void DemandTextureLoaderImpl::unloadAll()
 {
+    if( aborted_.load() )
+        return;
+
     std::lock_guard lock( mutex_ );
 
     unload_.textures.resize( textures_.size() );
@@ -1071,6 +1149,8 @@ void DemandTextureLoaderImpl::unloadPendingTextures( hipStream_t stream )
         }
         // The pages go in this call, so the device must not see them resident when it returns.
         HIP_CHECK( hipStreamSynchronize( stream ) );
+        if( aborted_.load() )
+            return;
 
         {
             std::lock_guard bitsLock( bits_.mutex );
@@ -1137,6 +1217,9 @@ Resource DemandTextureLoaderImpl::decodeResource( uint32_t resourceId ) const
 
 void DemandTextureLoaderImpl::updateProcessedResources( hipStream_t stream )
 {
+    if( aborted_.load() )
+        return;
+
     std::lock_guard lock( processed_.mutex );
     if( processed_.count == 0 )
         return;

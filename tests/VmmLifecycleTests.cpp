@@ -1,10 +1,12 @@
 // SPDX-License-Identifier: MIT
 // Tests for the lifecycle calls of the VMM loader: unloadTexture() and unloadAll(), which give the memory of the
-// tiles of a texture back at the next launchPrepare().
+// tiles of a texture back at the next launchPrepare(), and abort(), which stops the loader without a HIP call.
 
 #include "VmmLoaderTestUtils.h"
 #include <chrono>
 #include <condition_variable>
+#include <future>
+#include <thread>
 
 namespace hip_demand::vmm::test {
 
@@ -118,6 +120,63 @@ class VmmLifecycleTest : public VmmLoaderTest
     {
         return isResourceResident( textureInfoResourceId( textureId ) ) && readTextureInfo( textureId ).isLoaded();
     }
+
+    // Polls until the condition holds. False after the timeout.
+    template <class Condition>
+    static bool waitUntil( Condition condition, std::chrono::seconds timeout = std::chrono::seconds( 30 ) )
+    {
+        const auto end = std::chrono::steady_clock::now() + timeout;
+        while( !condition() )
+        {
+            if( std::chrono::steady_clock::now() > end )
+                return false;
+            std::this_thread::sleep_for( std::chrono::milliseconds( 2 ) );
+        }
+        return true;
+    }
+
+    // Gives the workers that left a read the time to do what they would do next.
+    static void letWorkersRun() { std::this_thread::sleep_for( std::chrono::milliseconds( 200 ) ); }
+};
+
+// A host function on a stream that waits until the test lets it go: what follows it on the stream does not run.
+class StreamBlocker
+{
+  public:
+    void block( hipStream_t stream )
+    {
+        auto* state = new std::shared_ptr<State>( state_ );
+        ASSERT_EQ( hipLaunchHostFunc( stream, &StreamBlocker::wait, state ), hipSuccess );
+    }
+
+    void release()
+    {
+        {
+            std::lock_guard<std::mutex> lock( state_->mutex );
+            state_->released = true;
+        }
+        state_->changed.notify_all();
+    }
+
+    ~StreamBlocker() { release(); }
+
+  private:
+    // Shared with the host function, which can still wait when a test ends early.
+    struct State
+    {
+        std::mutex              mutex;
+        std::condition_variable changed;
+        bool                    released = false;
+    };
+
+    static void wait( void* argument )
+    {
+        const std::unique_ptr<std::shared_ptr<State>> state( static_cast<std::shared_ptr<State>*>( argument ) );
+        std::unique_lock<std::mutex>                  lock( ( *state )->mutex );
+        ( *state )->changed.wait( lock, [&] { return ( *state )->released; } );
+    }
+
+    std::shared_ptr<State> state_ = std::make_shared<State>();
 };
 
 }  // namespace
@@ -570,6 +629,169 @@ TEST_F( VmmLifecycleTest, APassIsInWorkUntilItsTicketIsComplete )
     ticket = startPass( {} );
     ticket.wait();
     EXPECT_EQ( impl_->passesInWork(), 0u );
+}
+
+TEST_F( VmmLifecycleTest, AnAbortedLoaderLeavesTheDeviceAlone )
+{
+    createLoader( defaultOptions() );
+    const DeviceTextureInfo     info  = loadTexture( tilesImage() );
+    const std::vector<uint32_t> pages = texturePages( info );
+    EXPECT_FALSE( loader_->isAborted() );
+
+    // Values that launchPrepare() and processRequests() overwrite: the first clears the reference bits, the second
+    // the counters.
+    prepareLaunch();
+    const uint32_t marker = 0xC0FFEE11u;
+    ASSERT_EQ( hipMemcpy( context_.referenceBits.ptr, &marker, sizeof( marker ), hipMemcpyHostToDevice ), hipSuccess );
+    ASSERT_EQ( hipMemcpy( context_.counters.ptr, &marker, sizeof( marker ), hipMemcpyHostToDevice ), hipSuccess );
+    const auto deviceWord = [&]( const DeviceSpan<uint32_t>& span ) {
+        uint32_t word = 0;
+        EXPECT_EQ( hipMemcpy( &word, span.ptr, sizeof( word ), hipMemcpyDeviceToHost ), hipSuccess );
+        return word;
+    };
+
+    loader_->abort();
+    EXPECT_TRUE( loader_->isAborted() );
+
+    DeviceContext context{};
+    loader_->launchPrepare( stream_, context );
+    EXPECT_EQ( context.pageMemory.ptr, nullptr ) << "the context is left as it was";
+    Ticket ticket = loader_->processRequests( stream_, context_ );
+    EXPECT_EQ( ticket.numTasksTotal(), 0 );
+    EXPECT_EQ( ticket.numTasksRemaining(), 0 );
+    ticket.wait();
+    EXPECT_EQ( impl_->passesInWork(), 0u );
+    ASSERT_EQ( hipStreamSynchronize( stream_ ), hipSuccess );
+    EXPECT_EQ( deviceWord( context_.referenceBits ), marker );
+    EXPECT_EQ( deviceWord( context_.counters ), marker );
+
+    // Nothing was freed, and the statistics are still there.
+    EXPECT_EQ( impl_->physicalPageCount(), 22u );
+    EXPECT_EQ( residentCount( pages ), 22u );
+    EXPECT_EQ( loader_->getStatistics().residentTileBytes, 22 * pageBytes );
+
+    // A second abort() does nothing.
+    loader_->abort();
+    EXPECT_TRUE( loader_->isAborted() );
+}
+
+TEST_F( VmmLifecycleTest, AbortCancelsTheUnloadsThatWait )
+{
+    createLoader( defaultOptions() );
+    const DeviceTextureInfo     info  = loadTexture( tilesImage() );
+    const std::vector<uint32_t> pages = texturePages( info );
+
+    loader_->unloadTexture( 0 );
+    loader_->abort();
+    loader_->launchPrepare( stream_, context_ );
+    ASSERT_EQ( hipStreamSynchronize( stream_ ), hipSuccess );
+    EXPECT_EQ( impl_->physicalPageCount(), 22u ) << "the tiles are still mapped";
+    EXPECT_EQ( residentCount( pages ), 22u );
+    EXPECT_EQ( loader_->getStatistics().numUnloadedPages, 0u );
+
+    // An unload after abort() is not taken.
+    loader_->unloadAll();
+    loader_->unloadTexture( 0 );
+    EXPECT_EQ( impl_->pendingUnloadCount(), 1u );
+}
+
+TEST_F( VmmLifecycleTest, AbortDoesNotWaitForAWorkerInARead )
+{
+    createLoader( defaultOptions() );
+    const auto              image = std::make_shared<BlockingImage>( 1024, 1024, 1, TestImage::Pattern::Tiles );
+    const OpenAtExit        openAtExit{ image };
+    const DeviceTextureInfo info  = loadTextureInfo( loader_->createTexture( image, TextureDescriptor{} ) );
+    const uint32_t          first = tilePageId( info, 0, 0, 0 ), second = tilePageId( info, 0, 1, 0 );
+
+    // Both workers wait in a read.
+    Ticket ticket = startPass( { pageResourceId( first ), pageResourceId( second ) } );
+    ASSERT_TRUE( image->waitForReaders( 2 ) );
+    ASSERT_EQ( ticket.numTasksRemaining(), 2 );
+
+    // abort() returns while they wait, and the ticket of the pass is complete.
+    std::future<void> aborted = std::async( std::launch::async, [&] { loader_->abort(); } );
+    ASSERT_EQ( aborted.wait_for( std::chrono::seconds( 20 ) ), std::future_status::ready );
+    std::future<void> waited = std::async( std::launch::async, [&] { ticket.wait(); } );
+    ASSERT_EQ( waited.wait_for( std::chrono::seconds( 20 ) ), std::future_status::ready );
+    EXPECT_EQ( ticket.numTasksTotal(), 2 );
+    EXPECT_EQ( ticket.numTasksRemaining(), 0 );
+    EXPECT_EQ( impl_->passesInWork(), 0u );
+
+    // The reads return. The workers map nothing and copy nothing afterwards: no tile becomes resident.
+    image->open();
+    ASSERT_TRUE( waitUntil( [&] { return image->getNumTilesRead() == 2; } ) );
+    letWorkersRun();
+    ASSERT_EQ( hipStreamSynchronize( stream_ ), hipSuccess );
+    EXPECT_EQ( impl_->physicalPageCount(), 0u );
+    EXPECT_FALSE( isResident( first ) );
+    EXPECT_FALSE( isResident( second ) );
+    EXPECT_EQ( loader_->getStatistics().bytesTransferredToDevice, 0u );
+}
+
+TEST_F( VmmLifecycleTest, AbortDropsTheRequestsInTheQueue )
+{
+    Options options    = defaultOptions();
+    options.maxThreads = 1;
+    createLoader( options );
+    const auto              image = std::make_shared<BlockingImage>( 1024, 1024, 1, TestImage::Pattern::Tiles );
+    const OpenAtExit        openAtExit{ image };
+    const DeviceTextureInfo info  = loadTextureInfo( loader_->createTexture( image, TextureDescriptor{} ) );
+    const std::vector<uint32_t> pages = texturePages( info );
+    ASSERT_EQ( pages.size(), 16u );
+
+    // The one worker waits in the read of the first tile. Fifteen requests wait in the queue.
+    Ticket ticket = startPass( resourceIds( pages ) );
+    ASSERT_TRUE( image->waitForReaders( 1 ) );
+    ASSERT_EQ( ticket.numTasksTotal(), 16 );
+
+    loader_->abort();
+    ticket.wait();
+    EXPECT_EQ( ticket.numTasksTotal(), 16 );
+    EXPECT_EQ( ticket.numTasksRemaining(), 0 );
+
+    image->open();
+    ASSERT_TRUE( waitUntil( [&] { return image->getNumTilesRead() == 1; } ) );
+    letWorkersRun();
+    EXPECT_EQ( image->getNumTilesRead(), 1u ) << "the worker took no request from the queue";
+    ASSERT_EQ( hipStreamSynchronize( stream_ ), hipSuccess );
+    EXPECT_EQ( residentCount( pages ), 0u );
+    EXPECT_EQ( impl_->physicalPageCount(), 0u );
+}
+
+TEST_F( VmmLifecycleTest, AbortCompletesATicketWhoseStreamDoesNotReachItsCallback )
+{
+    // After a GPU fault the stream stops, and the callback that gives a ticket its tasks never runs. Here a host
+    // function holds the stream.
+    createLoader( defaultOptions() );
+    const auto              image = tilesImage();
+    const DeviceTextureInfo info  = loadTextureInfo( loader_->createTexture( image, TextureDescriptor{} ) );
+    const uint32_t          page  = tilePageId( info, 0, 0, 0 );
+
+    loader_->launchPrepare( stream_, context_ );
+    ASSERT_EQ( hipStreamSynchronize( stream_ ), hipSuccess );
+    const uint32_t resourceId = pageResourceId( page );
+    const uint32_t word       = 1u << ( resourceId % 32 );
+    ASSERT_EQ( hipMemcpy( context_.referenceBits.ptr + resourceId / 32, &word, sizeof( word ), hipMemcpyHostToDevice ), hipSuccess );
+
+    StreamBlocker blocker;
+    blocker.block( stream_ );
+    Ticket ticket = loader_->processRequests( stream_, context_ );
+    EXPECT_EQ( ticket.numTasksRemaining(), -1 ) << "the callback has not run";
+    EXPECT_EQ( impl_->passesInWork(), 1u );
+
+    loader_->abort();
+    std::future<void> waited = std::async( std::launch::async, [&] { ticket.wait(); } );
+    ASSERT_EQ( waited.wait_for( std::chrono::seconds( 20 ) ), std::future_status::ready );
+    EXPECT_EQ( ticket.numTasksTotal(), 0 );
+
+    // The stream of a healthy device goes on and runs the callback after abort(): it starts no pass.
+    blocker.release();
+    ASSERT_EQ( hipStreamSynchronize( stream_ ), hipSuccess );
+    letWorkersRun();
+    EXPECT_EQ( ticket.numTasksTotal(), 0 );
+    EXPECT_EQ( image->getNumTilesRead(), 0u );
+    EXPECT_FALSE( isResident( page ) );
+    EXPECT_EQ( impl_->physicalPageCount(), 0u );
 }
 
 // The ticket and the request queue need no device.
