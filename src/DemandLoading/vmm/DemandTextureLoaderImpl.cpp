@@ -414,8 +414,13 @@ void DemandTextureLoaderImpl::abort()
         std::lock_guard lock( tickets_.mutex );
         tickets.swap( tickets_.inWork );
     }
+    size_t cancelledCount = 0;
     for( const std::shared_ptr<TicketImpl>& ticket : tickets )
+    {
+        cancelledCount += ticket->numTasksRemaining() != 0 ? 1 : 0;
         ticket->cancel();
+    }
+    logMessage( LogLevel::Warn, "vmm loader: aborted, %zu request passes were in work", cancelledCount );
 }
 
 void DemandTextureLoaderImpl::throwIfAborted() const
