@@ -60,6 +60,11 @@ class PageSystem : NonCopyble
     void mapAlias( uint32_t pageId, uint32_t physicalPageId );
     void retain( uint32_t physicalPageId );
     void enqueueEvictedPages( const HostSpan<EvictionCandidate>& pages, uint32_t reusablePageCount );
+    /// Unmaps the pages now, after the evicted pages that wait, and frees the memory that no mapped page uses any
+    /// more. None of it is kept for reuse. A page that is not mapped is skipped. The pages are not counted as
+    /// evictions (unmappedPageCount()). Returns the number of pages that were mapped.
+    /// The caller makes sure that no kernel reads the pages and that no copy to them is queued on a stream.
+    uint32_t unmapPages( const std::vector<uint32_t>& pageIds );
 
     DeviceSpan<uint8_t> page( uint32_t pageId ) const
     {
@@ -87,8 +92,18 @@ class PageSystem : NonCopyble
     static void invalidateDeviceTlb();
 
   private:
-    void     processPendingEvictedPages();
-    uint32_t createAllocation( uint32_t pageCount );
+    // What removeMapping() did with a virtual page.
+    struct RemovedMapping
+    {
+        bool wasMapped = false;
+        bool unmapped  = false;  // hipMemUnmap() was called.
+        // A single physical page that is left without a user. The caller keeps it for reuse or releases it.
+        uint32_t freePhysicalPage = INVALID_PAGE;
+    };
+
+    void           processPendingEvictedPages();
+    RemovedMapping removeMapping( uint32_t virtualPageId );
+    uint32_t       createAllocation( uint32_t pageCount );
     void     releaseAllocation( uint32_t physicalPageId );
     void     mapAllocation( uint32_t firstPageId, uint32_t physicalPageId );
     uint32_t mapRun( uint32_t firstPageId, uint32_t pageCount );
