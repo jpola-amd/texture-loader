@@ -311,4 +311,54 @@ class DemandTextureLoaderImpl : public DemandTextureLoader, NonCopyble
     } stats_{};
 };
 
+// What createDemandTextureLoader() returns: the owner of a loader, to which it forwards every call. Its destructor
+// destroys the loader, except after abort(). The destructor of the loader makes HIP calls and joins the workers,
+// and a worker or the stream callback of a pass can still come to the loader after abort(). So an aborted loader is
+// left alive, with everything it holds.
+class DemandTextureLoaderOwner final : public DemandTextureLoader, NonCopyble
+{
+  public:
+    explicit DemandTextureLoaderOwner( std::unique_ptr<DemandTextureLoaderImpl> loader )
+        : loader_( std::move( loader ) )
+    {
+    }
+
+    ~DemandTextureLoaderOwner() override
+    {
+        if( loader_ && loader_->isAborted() )
+            (void)loader_.release();
+    }
+
+    const DemandTexture& createTexture( std::shared_ptr<ImageSource> imageSource, const TextureDescriptor& textureDesc ) override
+    {
+        return loader_->createTexture( std::move( imageSource ), textureDesc );
+    }
+    const DemandTexture& createUdimTexture( const std::vector<std::shared_ptr<ImageSource>>& imageSources,
+                                            const std::vector<TextureDescriptor>&            textureDescs,
+                                            uint32_t                                         udim,
+                                            uint32_t                                         vdim,
+                                            uint32_t                                         numChannels ) override
+    {
+        return loader_->createUdimTexture( imageSources, textureDescs, udim, vdim, numChannels );
+    }
+    void launchPrepare( hipStream_t stream, DeviceContext& deviceContext ) override
+    {
+        loader_->launchPrepare( stream, deviceContext );
+    }
+    Ticket processRequests( hipStream_t stream, const DeviceContext& deviceContext ) override
+    {
+        return loader_->processRequests( stream, deviceContext );
+    }
+    Statistics getStatistics() const override { return loader_->getStatistics(); }
+    void       unloadTexture( uint32_t textureId ) override { loader_->unloadTexture( textureId ); }
+    void       unloadAll() override { loader_->unloadAll(); }
+    void       abort() override { loader_->abort(); }
+    bool       isAborted() const override { return loader_->isAborted(); }
+
+    DemandTextureLoaderImpl& impl() { return *loader_; }
+
+  private:
+    std::unique_ptr<DemandTextureLoaderImpl> loader_;
+};
+
 }  // namespace hip_demand::vmm

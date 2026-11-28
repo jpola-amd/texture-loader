@@ -1245,7 +1245,7 @@ std::unique_ptr<DemandTextureLoader> createDemandTextureLoader( const Options& o
 {
     auto loader = std::make_unique<DemandTextureLoaderImpl>( options );
     loader->init();
-    return loader;
+    return std::make_unique<DemandTextureLoaderOwner>( std::move( loader ) );
 }
 
 }  // namespace hip_demand::vmm

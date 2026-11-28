@@ -794,6 +794,74 @@ TEST_F( VmmLifecycleTest, AbortCompletesATicketWhoseStreamDoesNotReachItsCallbac
     EXPECT_EQ( impl_->physicalPageCount(), 0u );
 }
 
+TEST_F( VmmLifecycleTest, DestroyingAnAbortedLoaderDoesNotWaitForAWorker )
+{
+    createLoader( defaultOptions() );
+    const auto                     image = std::make_shared<BlockingImage>( 1024, 1024, 1, TestImage::Pattern::Tiles );
+    const OpenAtExit               openAtExit{ image };
+    const std::weak_ptr<TestImage> held = image;
+    const DeviceTextureInfo        info = loadTextureInfo( loader_->createTexture( image, TextureDescriptor{} ) );
+
+    Ticket ticket = startPass( { pageResourceId( tilePageId( info, 0, 0, 0 ) ) } );
+    ASSERT_TRUE( image->waitForReaders( 1 ) );
+    loader_->abort();
+    ticket.wait();
+
+    // The destructor returns while the worker waits in the read.
+    std::future<void> destroyed = std::async( std::launch::async, [&] { loader_.reset(); } );
+    ASSERT_EQ( destroyed.wait_for( std::chrono::seconds( 20 ) ), std::future_status::ready );
+    EXPECT_NO_THROW( destroyed.get() );
+
+    // The worker comes back to the loader afterwards. It is still there, with its image.
+    const long usersOfTheImage = held.use_count();
+    EXPECT_GE( usersOfTheImage, 2 ) << "the test and the texture of the loader";
+    image->open();
+    ASSERT_TRUE( waitUntil( [&] { return image->getNumTilesRead() == 1; } ) );
+    letWorkersRun();
+    EXPECT_EQ( held.use_count(), usersOfTheImage );
+    EXPECT_TRUE( impl_->isAborted() );
+    EXPECT_EQ( impl_->physicalPageCount(), 0u );
+    ASSERT_EQ( hipStreamSynchronize( stream_ ), hipSuccess );
+}
+
+TEST_F( VmmLifecycleTest, DestroyingAnAbortedLoaderDoesNotWaitForTheStream )
+{
+    createLoader( defaultOptions() );
+    const auto image = tilesImage();
+    loadTexture( image );
+    prepareLaunch();
+
+    // The stream is held before the callback of the pass.
+    StreamBlocker blocker;
+    blocker.block( stream_ );
+    Ticket ticket = loader_->processRequests( stream_, context_ );
+    loader_->abort();
+    ticket.wait();
+
+    std::future<void> destroyed = std::async( std::launch::async, [&] { loader_.reset(); } );
+    ASSERT_EQ( destroyed.wait_for( std::chrono::seconds( 20 ) ), std::future_status::ready );
+    EXPECT_NO_THROW( destroyed.get() );
+
+    // The stream runs the callback afterwards, on a loader that is still there with what it had loaded.
+    blocker.release();
+    ASSERT_EQ( hipStreamSynchronize( stream_ ), hipSuccess );
+    EXPECT_EQ( ticket.numTasksTotal(), 0 );
+    EXPECT_EQ( impl_->physicalPageCount(), 22u );
+    EXPECT_EQ( image.use_count(), 2 );
+}
+
+TEST_F( VmmLifecycleTest, DestroyingALoaderThatWasNotAbortedFreesItsTextures )
+{
+    createLoader( defaultOptions() );
+    const auto                     image = tilesImage();
+    const std::weak_ptr<TestImage> held  = image;
+    loadTexture( image );
+    ASSERT_EQ( held.use_count(), 2 );
+
+    loader_.reset();
+    EXPECT_EQ( held.use_count(), 1 );
+}
+
 // The ticket and the request queue need no device.
 
 TEST( VmmTicketTest, CancelCompletesATicketThatHasNoTaskCountYet )

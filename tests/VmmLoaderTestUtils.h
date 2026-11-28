@@ -233,8 +233,9 @@ class VmmLoaderTest : public ::testing::Test
     {
         options_ = options;
         loader_  = createDemandTextureLoader( options );
-        impl_    = dynamic_cast<DemandTextureLoaderImpl*>( loader_.get() );
-        ASSERT_NE( impl_, nullptr );
+        auto* owner = dynamic_cast<DemandTextureLoaderOwner*>( loader_.get() );
+        ASSERT_NE( owner, nullptr );
+        impl_ = &owner->impl();
         // Fills the context with the resource table the request ids are computed from.
         loader_->launchPrepare( stream_, context_ );
         ASSERT_EQ( hipStreamSynchronize( stream_ ), hipSuccess );

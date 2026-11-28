@@ -171,6 +171,11 @@ class DemandTextureLoader
     /// ends that call and then leaves its request. A caller that is inside launchPrepare() or processRequests()
     /// ends that function. getStatistics(), createTexture() and createUdimTexture() make no HIP call, but they
     /// wait for such a caller.
+    ///
+    /// The destructor of an aborted loader makes no HIP call and waits for no thread either. It frees nothing: the
+    /// memory and the mappings of the tiles, the reserved addresses, the device buffers and the pinned buffers, the
+    /// kernel module, the worker threads and the host state with the image sources all stay, because a worker or
+    /// the stream may still use them. A program that goes on after abort() has lost them for good.
     virtual void abort() = 0;
     virtual bool isAborted() const = 0;
 };
