@@ -6,6 +6,8 @@
 #include <hip/hip_runtime.h>
 #include <DemandLoading/vmm/PageSystem.h>
 #include <cstdint>
+#include <stdexcept>
+#include <string>
 #include <vector>
 
 namespace hip_demand::vmm::test {
@@ -59,6 +61,49 @@ void evict( PageSystem& pages, std::vector<uint32_t> pageIds, uint32_t reusableP
 }
 
 }  // namespace
+
+// --- the reservation of addresses ---
+
+// No fixture: the check and the text need no device.
+TEST( VmmPageSystemReservation, PageCountIsValidatedWithoutHip )
+{
+    EXPECT_NO_THROW( PageSystem::validateVirtualPageCount( 1 ) );
+    EXPECT_NO_THROW( PageSystem::validateVirtualPageCount( PageSystem::MAX_VIRTUAL_PAGES ) );
+    EXPECT_EQ( size_t( PageSystem::MAX_VIRTUAL_PAGES ) * pageBytes, size_t( 1 ) << 40 );
+
+    EXPECT_THROW( PageSystem::validateVirtualPageCount( 0 ), std::invalid_argument );
+    EXPECT_THROW( PageSystem::validateVirtualPageCount( PageSystem::MAX_VIRTUAL_PAGES + 1 ), std::invalid_argument );
+    EXPECT_THROW( PageSystem::validateVirtualPageCount( ~0u ), std::invalid_argument );
+
+    // 4 TiB, the default the loader had. HIP 7.18 on Windows crashes when it is asked for it.
+    try
+    {
+        PageSystem::validateVirtualPageCount( 64u * 1024u * 1024u );
+        ADD_FAILURE() << "4 TiB was accepted";
+    }
+    catch( const std::invalid_argument& error )
+    {
+        const std::string text = error.what();
+        EXPECT_NE( text.find( "maxVirtualPages" ), std::string::npos ) << text;
+        EXPECT_NE( text.find( "67108864 (4096 GiB)" ), std::string::npos ) << text;
+        EXPECT_NE( text.find( "16777216 pages of 64 KiB (1024 GiB of addresses)" ), std::string::npos ) << text;
+    }
+}
+
+TEST( VmmPageSystemReservation, ErrorNamesTheSizeTheOptionAndTheHipError )
+{
+    const std::string text = PageSystem::reservationError( 4u * 1024u * 1024u, hipErrorOutOfMemory );
+    EXPECT_NE( text.find( "256 GiB" ), std::string::npos ) << text;
+    EXPECT_NE( text.find( "4194304 pages" ), std::string::npos ) << text;
+    EXPECT_NE( text.find( "Options::maxVirtualPages" ), std::string::npos ) << text;
+    EXPECT_NE( text.find( "hipMemAddressReserve" ), std::string::npos ) << text;
+    EXPECT_NE( text.find( hipGetErrorString( hipErrorOutOfMemory ) ), std::string::npos ) << text;
+    EXPECT_NE( text.find( "(code " + std::to_string( static_cast<int>( hipErrorOutOfMemory ) ) + ")" ), std::string::npos ) << text;
+
+    // A size that is no whole number of GiB.
+    const std::string small = PageSystem::reservationError( 4096, hipErrorInvalidValue );
+    EXPECT_NE( small.find( "0.25 GiB" ), std::string::npos ) << small;
+}
 
 TEST_F( VmmPageSystemTest, AliasesShareOnePhysicalPage )
 {

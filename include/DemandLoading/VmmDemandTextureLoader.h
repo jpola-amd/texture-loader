@@ -55,8 +55,12 @@ struct Options
     /// A texture takes the addresses of every mip level when its metadata is loaded (with enableCascades: level by
     /// level, as the levels are sampled), and it keeps them until the loader is destroyed, also when it is unloaded.
     /// A texture that the addresses left have no room for is not loaded.
-    /// Measured with HIP 7.18 on Windows (amdhip64_7.dll 10.0.3688, gfx1201): hipMemAddressReserve() reserves up to
-    /// 4095 GiB, and from 4 TiB (64 * 1024 * 1024 pages) on it crashes the process and returns no error.
+    /// The value is 1 to 16 * 1024 * 1024 pages, 1 TiB. createDemandTextureLoader() refuses another value with
+    /// std::invalid_argument before it calls HIP: a size that the HIP runtime cannot reserve crashes the process
+    /// inside hipMemAddressReserve() and returns no error, and that size depends on the runtime. Measured on
+    /// Windows with gfx1201, one process per size: amdhip64_7.dll 10.0.3688 (HIP 7.18, of the ROCm SDK) reserves up
+    /// to 4095 GiB and crashes from 4 TiB on. amdhip64_7.dll 10.0.3683 (in the system folder, of the display
+    /// driver) reserves up to 255 GiB and crashes from 256 GiB on, so the default needs the runtime of the SDK.
     uint32_t maxVirtualPages = 4 * 1024 * 1024;
 
     /// Memory budget of the image tiles, in 64 KiB pages. ~0u applies no limit. When the tiles a pass asks for do

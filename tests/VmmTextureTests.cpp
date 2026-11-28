@@ -44,6 +44,16 @@ TEST_F( VmmTextureTest, LoaderWithDefaultOptionsLoadsATexture )
     }
 }
 
+TEST_F( VmmTextureTest, VirtualPageCountOutsideTheLimitsIsRejected )
+{
+    // Without the check HIP refuses zero pages with another exception, and it reserves one page more than 1 TiB.
+    Options options         = defaultOptions();
+    options.maxVirtualPages = 0;
+    EXPECT_THROW( createDemandTextureLoader( options ), std::invalid_argument );
+    options.maxVirtualPages = PageSystem::MAX_VIRTUAL_PAGES + 1;
+    EXPECT_THROW( createDemandTextureLoader( options ), std::invalid_argument );
+}
+
 // --- creation ---
 
 TEST_F( VmmTextureTest, TexturesGetSequentialIds )
