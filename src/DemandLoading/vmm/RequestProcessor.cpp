@@ -46,6 +46,16 @@ void RequestProcessor::stop()
     }
 }
 
+void RequestProcessor::abort()
+{
+    aborted_.store( true );
+    {
+        std::lock_guard<std::mutex> lock( mutex_ );
+        stopped_ = true;
+    }
+    queue_.abort();
+}
+
 void RequestProcessor::submit( const uint32_t* resourceIds, uint32_t count, Ticket ticket )
 {
     std::lock_guard<std::mutex> lock( mutex_ );
@@ -71,6 +81,9 @@ void RequestProcessor::workerLoop()
 
             std::shared_ptr<TicketImpl>& ticket = TicketImpl::getImpl( request.ticket );
             loader_->processRequest( ticket->getStream(), request.resourceId );
+            // The end of a pass is a device update, and nothing goes to the device after abort().
+            if( aborted_.load() )
+                break;
             if( ticket->finishTaskAndClaimFinalization() )
             {
                 loader_->updateProcessedResources( ticket->getStream() );

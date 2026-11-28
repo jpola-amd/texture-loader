@@ -14,6 +14,13 @@ class TicketImpl
 {
   public:
     static Ticket create( hipStream_t stream ) { return Ticket( std::make_shared<TicketImpl>( stream ) ); }
+    // A ticket that is complete and has no task, for a loader that is aborted.
+    static Ticket createCancelled( hipStream_t stream )
+    {
+        Ticket ticket = create( stream );
+        ticket.impl_->cancel();
+        return ticket;
+    }
     static std::shared_ptr<TicketImpl>& getImpl( Ticket& ticket ) { return ticket.impl_; }
 
     TicketImpl( hipStream_t stream )
@@ -25,11 +32,34 @@ class TicketImpl
     {
         {
             std::unique_lock<std::mutex> lock( mutex_ );
+            if( cancelled_ )
+                return;
             numTasksTotal_     = numTasks;
             numTasksRemaining_ = numTasks;
         }
         if( numTasks == 0 )
             isDone_.notify_all();
+    }
+
+    // Completes the ticket in whatever state it is, for a loader that is aborted: wait() returns, with no HIP call.
+    // The stream callback and the workers of the pass may still come to the ticket afterwards. What they do with it
+    // then changes nothing. The tasks that were not finished stay in numTasksTotal().
+    void cancel()
+    {
+        {
+            std::lock_guard lock( mutex_ );
+            cancelled_ = true;
+            if( numTasksTotal_ < 0 )
+                numTasksTotal_ = 0;
+            numTasksRemaining_ = 0;
+        }
+        isDone_.notify_all();
+    }
+
+    bool isCancelled() const
+    {
+        std::lock_guard lock( mutex_ );
+        return cancelled_;
     }
 
     hipStream_t getStream() const { return stream_; }
@@ -48,9 +78,14 @@ class TicketImpl
 
     void wait( hipEvent_t* event = nullptr )
     {
-        std::unique_lock<std::mutex> lock( mutex_ );
-        isDone_.wait( lock, [this] { return numTasksRemaining_ == 0; } );
-        if( event )
+        bool record = false;
+        {
+            std::unique_lock<std::mutex> lock( mutex_ );
+            isDone_.wait( lock, [this] { return numTasksRemaining_ == 0; } );
+            record = event && !cancelled_;
+        }
+        // Outside the lock: cancel() must not wait for a HIP call.
+        if( record )
         {
             HIP_CHECK( hipEventRecord( *event, stream_ ) );
         }
@@ -59,6 +94,8 @@ class TicketImpl
     bool finishTaskAndClaimFinalization()
     {
         std::lock_guard lock( mutex_ );
+        if( cancelled_ )
+            return false;
         assert( numTasksRemaining_ > 0 );
 
         if( numTasksRemaining_ > 1 )
@@ -73,6 +110,8 @@ class TicketImpl
     void publishCompletion()
     {
         std::lock_guard lock( mutex_ );
+        if( cancelled_ )
+            return;
         assert( numTasksRemaining_ == 1 );
         numTasksRemaining_ = 0;
         isDone_.notify_all();
@@ -82,6 +121,7 @@ class TicketImpl
     const hipStream_t       stream_            = nullptr;
     int                     numTasksTotal_     = -1;
     int                     numTasksRemaining_ = -1;
+    bool                    cancelled_         = false;
     mutable std::mutex      mutex_;
     std::condition_variable isDone_;
 };

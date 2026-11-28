@@ -572,4 +572,79 @@ TEST_F( VmmLifecycleTest, APassIsInWorkUntilItsTicketIsComplete )
     EXPECT_EQ( impl_->passesInWork(), 0u );
 }
 
+// The ticket and the request queue need no device.
+
+TEST( VmmTicketTest, CancelCompletesATicketThatHasNoTaskCountYet )
+{
+    Ticket                            ticket = TicketImpl::create( nullptr );
+    const std::shared_ptr<TicketImpl> impl   = TicketImpl::getImpl( ticket );
+    ASSERT_EQ( ticket.numTasksRemaining(), -1 ) << "the stream callback has not run";
+
+    impl->cancel();
+    EXPECT_TRUE( impl->isCancelled() );
+    EXPECT_EQ( ticket.numTasksTotal(), 0 );
+    EXPECT_EQ( ticket.numTasksRemaining(), 0 );
+    ticket.wait();
+
+    // The stream callback comes later and changes nothing.
+    impl->initialize( 5 );
+    EXPECT_EQ( ticket.numTasksTotal(), 0 );
+    EXPECT_EQ( ticket.numTasksRemaining(), 0 );
+    ticket.wait();
+}
+
+TEST( VmmTicketTest, CancelCompletesATicketWithTasksInWork )
+{
+    Ticket                            ticket = TicketImpl::create( nullptr );
+    const std::shared_ptr<TicketImpl> impl   = TicketImpl::getImpl( ticket );
+    impl->initialize( 3 );
+    EXPECT_FALSE( impl->finishTaskAndClaimFinalization() );
+    ASSERT_EQ( ticket.numTasksRemaining(), 2 );
+
+    impl->cancel();
+    EXPECT_EQ( ticket.numTasksTotal(), 3 );
+    EXPECT_EQ( ticket.numTasksRemaining(), 0 );
+
+    // The workers that had the other two tasks finish them afterwards. None of them ends the pass.
+    EXPECT_FALSE( impl->finishTaskAndClaimFinalization() );
+    EXPECT_FALSE( impl->finishTaskAndClaimFinalization() );
+    impl->publishCompletion();
+    EXPECT_EQ( ticket.numTasksRemaining(), 0 );
+    impl->cancel();
+    EXPECT_EQ( ticket.numTasksTotal(), 3 );
+}
+
+TEST( VmmTicketTest, ACancelledTicketRecordsNoEvent )
+{
+    // wait() records the event on the stream of the ticket, which is a HIP call. Neither handle is valid here.
+    Ticket     ticket = TicketImpl::createCancelled( nullptr );
+    hipEvent_t event  = nullptr;
+    EXPECT_EQ( ticket.numTasksTotal(), 0 );
+    EXPECT_NO_THROW( ticket.wait( &event ) );
+}
+
+TEST( VmmRequestQueueTest, AbortDropsTheRequestsInTheQueue )
+{
+    RequestQueue                queue( 16 );
+    Ticket                      ticket = TicketImpl::create( nullptr );
+    const std::vector<uint32_t> ids{ 10, 11, 12, 13, 14 };
+    queue.push( ids.data(), static_cast<uint32_t>( ids.size() ), ticket );
+    ASSERT_EQ( ticket.numTasksTotal(), 5 );
+
+    ResourceRequest request;
+    ASSERT_TRUE( queue.pop( request ) );
+    EXPECT_EQ( request.resourceId, 10u );
+
+    queue.abort();
+    EXPECT_FALSE( queue.pop( request ) ) << "four requests were dropped";
+    EXPECT_EQ( ticket.numTasksRemaining(), 5 ) << "the queue does not complete the ticket";
+
+    // A pass that comes after it has no task.
+    Ticket later = TicketImpl::create( nullptr );
+    queue.push( ids.data(), static_cast<uint32_t>( ids.size() ), later );
+    EXPECT_EQ( later.numTasksTotal(), 0 );
+    EXPECT_FALSE( queue.pop( request ) );
+    later.wait();
+}
+
 }  // namespace hip_demand::vmm::test
