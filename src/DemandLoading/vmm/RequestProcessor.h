@@ -4,6 +4,7 @@
 #include "HipEventPool.h"
 #include "TicketImpl.h"
 #include <algorithm>
+#include <atomic>
 #include <condition_variable>
 #include <cstdint>
 #include <mutex>
@@ -77,6 +78,19 @@ class RequestQueue : NonCopyble
         notEmpty_.notify_all();
     }
 
+    // Closes the queue and drops the requests in it, so that pop() returns false from now on. The tickets of the
+    // dropped requests are not told: the caller completes them.
+    void abort()
+    {
+        std::queue<ResourceRequest> dropped;
+        {
+            std::lock_guard<std::mutex> lock( mutex_ );
+            closed_ = true;
+            dropped.swap( requests_ );
+        }
+        notEmpty_.notify_all();
+    }
+
   private:
     const size_t                maxQueueSize_;
     mutable std::mutex          mutex_;
@@ -95,6 +109,10 @@ class RequestProcessor : NonCopyble
 
     void submit( const uint32_t* resourceIds, uint32_t count, Ticket ticket );
     void stop();
+    /// Stops taking requests and drops those in the queue, without a HIP call and without waiting for a worker. A
+    /// worker that is in a request finishes it and then leaves, without the device update that ends a pass. The
+    /// tickets are not told: the caller completes them. The destructor still joins the workers.
+    void abort();
 
     uint32_t threadCount() const noexcept { return static_cast<uint32_t>( workers_.size() ); }
 
@@ -105,6 +123,7 @@ class RequestProcessor : NonCopyble
     RequestQueue             queue_;
     std::vector<std::thread> workers_;
     bool                     stopped_ = false;
+    std::atomic<bool>        aborted_{ false };
     DemandTextureLoaderImpl* loader_  = nullptr;
 };
 

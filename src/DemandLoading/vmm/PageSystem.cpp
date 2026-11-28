@@ -378,42 +378,18 @@ void PageSystem::processPendingEvictedPages()
     bool   unmappedPages = false;
     for( const uint32_t virtualPageId : virtual_.pendingEvictedPages )
     {
-        const auto mapping = virtualIdToPhysicalId_.find( virtualPageId );
-        if( mapping == virtualIdToPhysicalId_.end() )
+        const RemovedMapping removed = removeMapping( virtualPageId );
+        if( !removed.wasMapped )
             continue;
-        const uint32_t physicalPageId = mapping->second;
-        PhysicalPage&  physicalPage   = physical_.pages.at( physicalPageId );
-        const bool     isRun          = physicalPage.pageCount > 1;
-
-        // The mapping of a run stays for its other pages.
-        if( !isRun )
-        {
-            const DeviceSpan<uint8_t> virtualPage = page( virtualPageId );
-            HIP_CHECK( hipMemUnmap( virtualPage.ptr, virtualPage.len ) );
-            unmappedPages = true;
-        }
-        virtualIdToPhysicalId_.erase( mapping );
         virtual_.unmappedCount++;
-
-        physicalPage.useCount--;
-        // Shared and retained pages, and runs with other mapped pages, stay allocated for their other users.
-        if( physicalPage.useCount > 0 )
+        unmappedPages = unmappedPages || removed.unmapped;
+        if( removed.freePhysicalPage == INVALID_PAGE )
             continue;
-
-        if( isRun )
-        {
-            // A run is not kept for reuse: the pages mapped next are not a run of its size.
-            HIP_CHECK( hipMemUnmap( page( physicalPage.firstVirtualPage ).ptr, physicalPage.pageCount * pageBytes_ ) );
-            unmappedPages = true;
-            mappedRuns_.erase( physicalPage.firstVirtualPage );
-            releaseAllocation( physicalPageId );
-            continue;
-        }
 
         if( freedPages < pagesToReuse )
-            physical_.reusablePages.push_back( physicalPageId );
+            physical_.reusablePages.push_back( removed.freePhysicalPage );
         else
-            releaseAllocation( physicalPageId );
+            releaseAllocation( removed.freePhysicalPage );
         freedPages++;
     }
 
@@ -423,6 +399,73 @@ void PageSystem::processPendingEvictedPages()
     // The unmapped pages are mapped again, to other physical pages, before the device touches them next.
     if( unmappedPages )
         invalidateDeviceTlb();
+}
+
+// Takes the mapping of a virtual page away. The memory of a run goes with the last of its mapped pages. A single
+// physical page that is left without a user is given to the caller.
+PageSystem::RemovedMapping PageSystem::removeMapping( uint32_t virtualPageId )
+{
+    RemovedMapping removed{};
+    const auto     mapping = virtualIdToPhysicalId_.find( virtualPageId );
+    if( mapping == virtualIdToPhysicalId_.end() )
+        return removed;
+    removed.wasMapped = true;
+
+    const uint32_t physicalPageId = mapping->second;
+    PhysicalPage&  physicalPage   = physical_.pages.at( physicalPageId );
+    const bool     isRun          = physicalPage.pageCount > 1;
+
+    // The mapping of a run stays for its other pages.
+    if( !isRun )
+    {
+        const DeviceSpan<uint8_t> virtualPage = page( virtualPageId );
+        HIP_CHECK( hipMemUnmap( virtualPage.ptr, virtualPage.len ) );
+        removed.unmapped = true;
+    }
+    virtualIdToPhysicalId_.erase( mapping );
+
+    physicalPage.useCount--;
+    // Shared and retained pages, and runs with other mapped pages, stay allocated for their other users.
+    if( physicalPage.useCount > 0 )
+        return removed;
+
+    if( isRun )
+    {
+        // A run is not kept for reuse: the pages mapped next are not a run of its size.
+        HIP_CHECK( hipMemUnmap( page( physicalPage.firstVirtualPage ).ptr, physicalPage.pageCount * pageBytes_ ) );
+        removed.unmapped = true;
+        mappedRuns_.erase( physicalPage.firstVirtualPage );
+        releaseAllocation( physicalPageId );
+        return removed;
+    }
+
+    removed.freePhysicalPage = physicalPageId;
+    return removed;
+}
+
+uint32_t PageSystem::unmapPages( const std::vector<uint32_t>& pageIds )
+{
+    std::lock_guard<std::mutex> lock( mutex_ );
+
+    // The evictions asked for before come first, with the pages that they keep for reuse.
+    processPendingEvictedPages();
+
+    uint32_t pageCount     = 0;
+    bool     unmappedPages = false;
+    for( const uint32_t pageId : pageIds )
+    {
+        const RemovedMapping removed = removeMapping( pageId );
+        if( !removed.wasMapped )
+            continue;
+        pageCount++;
+        unmappedPages = unmappedPages || removed.unmapped;
+        if( removed.freePhysicalPage != INVALID_PAGE )
+            releaseAllocation( removed.freePhysicalPage );
+    }
+
+    if( unmappedPages )
+        invalidateDeviceTlb();
+    return pageCount;
 }
 
 }  // namespace hip_demand::vmm

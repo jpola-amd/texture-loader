@@ -116,6 +116,8 @@ struct Statistics
     bool budgetExhausted = false;
     /// Tiles and mip tails that the image source failed to read. They are resident and read as zero.
     size_t numFailedReads = 0;
+    /// Tiles and mip tails that unloadTexture() and unloadAll() took away. They do not count in numEvictions.
+    size_t numUnloadedPages = 0;
 };
 
 class DemandTexture
@@ -140,6 +142,42 @@ class DemandTextureLoader
     virtual void   launchPrepare( hipStream_t stream, DeviceContext& deviceContext )         = 0;
     virtual Ticket processRequests( hipStream_t stream, const DeviceContext& deviceContext ) = 0;
     virtual Statistics getStatistics() const                                               = 0;
+
+    /// Schedules the tiles and the mip tail of a texture to be unloaded by the next launchPrepare(), which clears
+    /// their residence on the device and frees their memory. The call itself makes no HIP call. The texture stays
+    /// registered and its metadata stays loaded: a launch that samples the texture afterwards requests its tiles
+    /// again. In a UDIM grid only the texture with this id is unloaded.
+    /// An id that no texture has is ignored. The first one is logged.
+    ///
+    /// Before that launchPrepare() the caller completes the ticket of the last processRequests(), and no launch that
+    /// samples the textures of this loader may be running. launchPrepare() then waits for its stream, where the last
+    /// pass may have left copies to the pages. While a ticket is not complete, the unloads wait for a later
+    /// launchPrepare().
+    /// The texture keeps its page addresses, its id and its image source.
+    virtual void unloadTexture( uint32_t textureId ) = 0;
+    /// unloadTexture() for every texture that is registered now.
+    virtual void unloadAll() = 0;
+
+    /// Stops demand loading, for use after a GPU fault, when a HIP call may never return. abort() makes no HIP call
+    /// and waits for no thread and for no lock that a thread holds during a HIP call. It drops the requests that
+    /// wait for a worker, completes every ticket that is not complete, so that Ticket::wait() returns, and cancels
+    /// the unloads that wait. A second call does nothing.
+    ///
+    /// Afterwards the loader starts no HIP call. launchPrepare() leaves its device context as it is,
+    /// processRequests() returns a ticket that is complete and has no task, unloadTexture() and unloadAll() do
+    /// nothing, and Ticket::wait() records no event. Nothing becomes resident any more and nothing is freed.
+    ///
+    /// What abort() cannot stop: a thread that is inside a HIP call or inside a read of an image source. A worker
+    /// ends that call and then leaves its request. A caller that is inside launchPrepare() or processRequests()
+    /// ends that function. getStatistics(), createTexture() and createUdimTexture() make no HIP call, but they
+    /// wait for such a caller.
+    ///
+    /// The destructor of an aborted loader makes no HIP call and waits for no thread either. It frees nothing: the
+    /// memory and the mappings of the tiles, the reserved addresses, the device buffers and the pinned buffers, the
+    /// kernel module, the worker threads and the host state with the image sources all stay, because a worker or
+    /// the stream may still use them. A program that goes on after abort() has lost them for good.
+    virtual void abort() = 0;
+    virtual bool isAborted() const = 0;
 };
 
 std::unique_ptr<DemandTextureLoader> createDemandTextureLoader( const Options& options );

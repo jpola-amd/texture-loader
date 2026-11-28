@@ -148,6 +148,10 @@ class DemandTextureLoaderImpl : public DemandTextureLoader, NonCopyble
     void   launchPrepare( hipStream_t stream, DeviceContext& deviceContext ) override;
     Ticket processRequests( hipStream_t stream, const DeviceContext& deviceContext ) override;
     Statistics getStatistics() const override;
+    void       unloadTexture( uint32_t textureId ) override;
+    void       unloadAll() override;
+    void       abort() override;
+    bool       isAborted() const override { return aborted_.load(); }
 
     void processRequestsCallback( Ticket ticket );
     void processRequest( hipStream_t stream, uint32_t resourceId );
@@ -157,6 +161,10 @@ class DemandTextureLoaderImpl : public DemandTextureLoader, NonCopyble
     uint32_t physicalPageCount() const { return pageSystem_.physicalPageCount(); }
     uint32_t pageAllocationCount() const { return pageSystem_.allocationCount(); }
     uint32_t whiteBlackTileCount() const;
+    /// Textures whose unload waits for the next launchPrepare(). A texture named twice counts twice.
+    uint32_t pendingUnloadCount() const;
+    /// Passes whose ticket is not complete.
+    uint32_t passesInWork();
 
   private:
     struct PageRange
@@ -178,6 +186,8 @@ class DemandTextureLoaderImpl : public DemandTextureLoader, NonCopyble
     void          releasePage();
     void          notePagesInUse();
     void          reportOnce( uint32_t resourceId, const char* message );
+    // Leaves a request, by an exception, when the loader is aborted. Called before each HIP call of a request.
+    void          throwIfAborted() const;
     // Runs a read of an image source. One that fails or throws is counted, and logged for the first of its texture.
     template <class Read>
     bool readOrReport( uint32_t textureId, const char* what, Read&& read );
@@ -185,6 +195,7 @@ class DemandTextureLoaderImpl : public DemandTextureLoader, NonCopyble
     bool          beginLoading( uint32_t resourceId );
     void          endLoading( uint32_t resourceId, bool resident );
     void          preloadTextures( hipStream_t stream, uint32_t firstTexture, uint32_t endTexture );
+    void          unloadPendingTextures( hipStream_t stream );
     void          publishResources( hipStream_t stream, const HostSpan<uint32_t>& resourceIds, uint32_t count );
     void          processTextureInfo( hipStream_t stream, DemandTextureImpl& texture );
     bool          processTile( hipStream_t stream, const Resource::Tile& tile );
@@ -197,9 +208,20 @@ class DemandTextureLoaderImpl : public DemandTextureLoader, NonCopyble
     Options            options_{};
     PageSystem         pageSystem_;
 
+    // Set by abort(), for good. Every function that makes HIP calls reads it before it takes a lock: after a GPU
+    // fault a thread can hold any of the loader's locks inside a HIP call that does not return.
+    std::atomic<bool> aborted_{ false };
+
     std::vector<std::unique_ptr<DemandTextureImpl>> textures_{};
     // Textures before this one have been through preloadTextures() (Options::preloadTextures).
     uint32_t preloadedTextureCount_ = 0;
+
+    // The textures of unloadTexture() and unloadAll() since the last launchPrepare(). Guarded by mutex_.
+    struct
+    {
+        std::vector<uint32_t> textures;
+        bool                  unknownIdReported = false;
+    } unload_{};
 
     // Guards the layout of textures over the virtual pages: pageTable_.textureTiles.nextAvailablePage (the page
     // allocator), pageRanges_, and DemandTextureImpl::info of every texture, which encodes that layout for the device.
@@ -213,12 +235,22 @@ class DemandTextureLoaderImpl : public DemandTextureLoader, NonCopyble
 
     RequestProcessor requestProcessor_;
     PinnedUploadPool uploadPool_;
+
+    // The tickets of the passes in work: from processRequests() until the last request of the pass is processed.
+    // The loader does not own a pass through them. It reads from them whether its workers and the stream callback
+    // are at rest. The mutex is not held during a HIP call.
+    struct
+    {
+        std::mutex                               mutex;
+        std::vector<std::shared_ptr<TicketImpl>> inWork;
+    } tickets_{};
     struct
     {
         hipModule_t   module;
         hipFunction_t collectRequests;
         hipFunction_t updateProcessedResources;
         hipFunction_t updateEvictedPages;
+        hipFunction_t updateUnloadedResources;
     } kernels_{};
     uint32_t launchNum_ = 0;
 
@@ -270,12 +302,63 @@ class DemandTextureLoaderImpl : public DemandTextureLoader, NonCopyble
         size_t             bytesTransferredToDevice = 0;
         size_t             deniedRequests           = 0;
         size_t             failedReads              = 0;
+        size_t             unloadedPages            = 0;
         uint32_t           peakPagesInUse           = 0;
         bool               budgetExhausted          = false;
         // Resources and textures whose failure was reported already.
         std::unordered_set<uint32_t> reportedResources;
         std::unordered_set<uint32_t> reportedTextures;
     } stats_{};
+};
+
+// What createDemandTextureLoader() returns: the owner of a loader, to which it forwards every call. Its destructor
+// destroys the loader, except after abort(). The destructor of the loader makes HIP calls and joins the workers,
+// and a worker or the stream callback of a pass can still come to the loader after abort(). So an aborted loader is
+// left alive, with everything it holds.
+class DemandTextureLoaderOwner final : public DemandTextureLoader, NonCopyble
+{
+  public:
+    explicit DemandTextureLoaderOwner( std::unique_ptr<DemandTextureLoaderImpl> loader )
+        : loader_( std::move( loader ) )
+    {
+    }
+
+    ~DemandTextureLoaderOwner() override
+    {
+        if( loader_ && loader_->isAborted() )
+            (void)loader_.release();
+    }
+
+    const DemandTexture& createTexture( std::shared_ptr<ImageSource> imageSource, const TextureDescriptor& textureDesc ) override
+    {
+        return loader_->createTexture( std::move( imageSource ), textureDesc );
+    }
+    const DemandTexture& createUdimTexture( const std::vector<std::shared_ptr<ImageSource>>& imageSources,
+                                            const std::vector<TextureDescriptor>&            textureDescs,
+                                            uint32_t                                         udim,
+                                            uint32_t                                         vdim,
+                                            uint32_t                                         numChannels ) override
+    {
+        return loader_->createUdimTexture( imageSources, textureDescs, udim, vdim, numChannels );
+    }
+    void launchPrepare( hipStream_t stream, DeviceContext& deviceContext ) override
+    {
+        loader_->launchPrepare( stream, deviceContext );
+    }
+    Ticket processRequests( hipStream_t stream, const DeviceContext& deviceContext ) override
+    {
+        return loader_->processRequests( stream, deviceContext );
+    }
+    Statistics getStatistics() const override { return loader_->getStatistics(); }
+    void       unloadTexture( uint32_t textureId ) override { loader_->unloadTexture( textureId ); }
+    void       unloadAll() override { loader_->unloadAll(); }
+    void       abort() override { loader_->abort(); }
+    bool       isAborted() const override { return loader_->isAborted(); }
+
+    DemandTextureLoaderImpl& impl() { return *loader_; }
+
+  private:
+    std::unique_ptr<DemandTextureLoaderImpl> loader_;
 };
 
 }  // namespace hip_demand::vmm

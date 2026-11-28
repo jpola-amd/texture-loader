@@ -574,4 +574,103 @@ TEST_F( VmmPageSystemTest, ARunBeyondThePhysicalPagesIsMappedPageByPage )
     EXPECT_EQ( pages.mappedPageCount(), 3u );
 }
 
+TEST_F( VmmPageSystemTest, UnmapPagesFreesTheirMemoryAtOnce )
+{
+    PageSystem pages( 16, 16 );
+    for( uint32_t pageId = 0; pageId < 3; ++pageId )
+    {
+        pages.map( pageId );
+        fillPage( pages.page( pageId ), static_cast<uint8_t>( 0xA0 + pageId ) );
+    }
+
+    // Page 5 is not mapped, and a page named twice is unmapped once.
+    EXPECT_EQ( pages.unmapPages( { 0, 5, 2, 0 } ), 2u );
+    EXPECT_EQ( pages.mappedPageCount(), 1u );
+    EXPECT_EQ( pages.physicalPageCount(), 1u ) << "nothing is kept for reuse";
+    EXPECT_EQ( pages.pagesInUse(), 1u );
+    EXPECT_EQ( pages.unmappedPageCount(), 0u ) << "these are not evictions";
+    EXPECT_EQ( pageValue( pages.page( 1 ) ), 0xA1 );
+
+    // An unmapped page is mapped again like a new one.
+    pages.map( 0 );
+    fillPage( pages.page( 0 ), 0x33 );
+    EXPECT_EQ( pageValue( pages.page( 0 ) ), 0x33 );
+    EXPECT_EQ( pageValue( pages.page( 1 ) ), 0xA1 );
+    EXPECT_EQ( pages.physicalPageCount(), 2u );
+
+    EXPECT_EQ( pages.unmapPages( {} ), 0u );
+    EXPECT_EQ( pages.unmapPages( { 0, 1 } ), 2u );
+    EXPECT_EQ( pages.physicalPageCount(), 0u );
+    EXPECT_EQ( pages.allocationCount(), 0u );
+}
+
+TEST_F( VmmPageSystemTest, UnmapPagesLeavesSharedAndRetainedPagesToTheirOtherUsers )
+{
+    PageSystem     pages( 16, 16 );
+    const uint32_t shared = pages.map( 0 );
+    pages.mapAlias( 1, shared );
+    fillPage( pages.page( 0 ), 0xAB );
+    const uint32_t retained = pages.map( 4 );
+    pages.retain( retained );
+    fillPage( pages.page( 4 ), 0xCD );
+
+    EXPECT_EQ( pages.unmapPages( { 0, 4 } ), 2u );
+    EXPECT_EQ( pages.mappedPageCount(), 1u );
+    EXPECT_EQ( pages.physicalPageCount(), 2u );
+    EXPECT_EQ( pageValue( pages.page( 1 ) ), 0xAB );
+    pages.mapAlias( 5, retained );
+    EXPECT_EQ( pageValue( pages.page( 5 ) ), 0xCD );
+
+    // The shared page goes with its last user. The retained page stays.
+    EXPECT_EQ( pages.unmapPages( { 1, 5 } ), 2u );
+    EXPECT_EQ( pages.mappedPageCount(), 0u );
+    EXPECT_EQ( pages.physicalPageCount(), 1u );
+}
+
+TEST_F( VmmPageSystemTest, UnmapPagesFreesARunWithItsLastPage )
+{
+    PageSystem pages( 16, 16 );
+    pages.planRuns( { 0, 1, 2, 3 } );
+    for( uint32_t pageId = 0; pageId < 4; ++pageId )
+    {
+        pages.map( pageId );
+        fillPage( pages.page( pageId ), static_cast<uint8_t>( 0xA0 + pageId ) );
+    }
+    ASSERT_EQ( pages.allocationCount(), 1u );
+
+    EXPECT_EQ( pages.unmapPages( { 0, 1 } ), 2u );
+    EXPECT_EQ( pages.allocationCount(), 1u );
+    EXPECT_EQ( pages.physicalPageCount(), 4u ) << "the run keeps its memory for its other pages";
+    EXPECT_EQ( pages.mappedPageCount(), 2u );
+    EXPECT_EQ( pageValue( pages.page( 2 ) ), 0xA2 );
+    EXPECT_EQ( pageValue( pages.page( 3 ) ), 0xA3 );
+
+    EXPECT_EQ( pages.unmapPages( { 2, 3 } ), 2u );
+    EXPECT_EQ( pages.allocationCount(), 0u );
+    EXPECT_EQ( pages.physicalPageCount(), 0u );
+
+    // The addresses of the run take single pages afterwards.
+    pages.map( 1 );
+    fillPage( pages.page( 1 ), 0x44 );
+    EXPECT_EQ( pageValue( pages.page( 1 ) ), 0x44 );
+    EXPECT_EQ( pages.physicalPageCount(), 1u );
+}
+
+TEST_F( VmmPageSystemTest, UnmapPagesAppliesTheEvictionsThatWait )
+{
+    PageSystem pages( 16, 16 );
+    for( uint32_t pageId = 0; pageId < 3; ++pageId )
+        pages.map( pageId );
+
+    // Page 0 is evicted and its memory is kept for reuse. Page 1 is evicted and unmapped: it counts once, as an
+    // eviction.
+    evict( pages, { 0, 1 }, 1 );
+    EXPECT_EQ( pages.unmapPages( { 1, 2 } ), 1u );
+    EXPECT_EQ( pages.mappedPageCount(), 0u );
+    EXPECT_EQ( pages.unmappedPageCount(), 2u );
+    EXPECT_EQ( pages.physicalPageCount(), 1u );
+    EXPECT_EQ( pages.pagesInUse(), 0u );
+    EXPECT_EQ( pages.pagesInUseAfterEvictions(), 0u );
+}
+
 }  // namespace hip_demand::vmm::test
