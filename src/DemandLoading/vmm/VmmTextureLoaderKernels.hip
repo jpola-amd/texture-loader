@@ -199,4 +199,16 @@ extern "C" __global__ void updateEvictedPages( DeviceContext context, uint32_t e
     }
 }
 
+// Marks unloaded resources as not resident. The host puts their ids into the list of processed resources, which no
+// pass uses at that time.
+extern "C" __global__ void updateUnloadedResources( DeviceContext context, uint32_t unloadedCount )
+{
+    uint32_t globalIdx = blockIdx.x * blockDim.x + threadIdx.x;
+    while( globalIdx < unloadedCount )
+    {
+        atomicUnsetBit(context.residenceBits, context.processedResources.ptr[globalIdx]);
+        globalIdx += gridDim.x * blockDim.x;
+    }
+}
+
 }

@@ -190,6 +190,7 @@ void DemandTextureLoaderImpl::init()
     HIP_CHECK( hipModuleGetFunction( &kernels_.collectRequests, kernels_.module, "collectRequestsAndEvictionCandidates" ) );
     HIP_CHECK( hipModuleGetFunction( &kernels_.updateProcessedResources, kernels_.module, "updateProcessedResources" ) );
     HIP_CHECK( hipModuleGetFunction( &kernels_.updateEvictedPages, kernels_.module, "updateEvictedPages" ) );
+    HIP_CHECK( hipModuleGetFunction( &kernels_.updateUnloadedResources, kernels_.module, "updateUnloadedResources" ) );
 
     options_.enableEviction = options_.enableEviction && options_.maxEvictedPages > 0;
 
@@ -317,6 +318,9 @@ void DemandTextureLoaderImpl::setUdimFields( DeviceTextureInfo& info, const Dema
 void DemandTextureLoaderImpl::launchPrepare( hipStream_t stream, DeviceContext& deviceContext )
 {
     std::lock_guard lock( mutex_ );
+
+    // Before the preload, which can use the room.
+    unloadPendingTextures( stream );
 
     const uint32_t textureCount = static_cast<uint32_t>( textures_.size() );
     if( options_.preloadTextures && preloadedTextureCount_ < textureCount )
@@ -939,6 +943,7 @@ Statistics DemandTextureLoaderImpl::getStatistics() const
         stats.bytesTransferredToDevice = stats_.bytesTransferredToDevice;
         stats.numDeniedRequests        = stats_.deniedRequests;
         stats.numFailedReads           = stats_.failedReads;
+        stats.numUnloadedPages         = stats_.unloadedPages;
         stats.budgetExhausted          = stats_.budgetExhausted;
         stats.peakResidentTileBytes    = static_cast<size_t>( stats_.peakPagesInUse ) * pageSystem_.pageBytes();
     }
@@ -1001,6 +1006,91 @@ uint32_t DemandTextureLoaderImpl::pendingUnloadCount() const
 {
     std::lock_guard lock( mutex_ );
     return static_cast<uint32_t>( unload_.textures.size() );
+}
+
+// Unloads the textures of unloadTexture() and unloadAll(): their tiles and mip tails that are resident stop being
+// so on the device and on the host and are unmapped. The records of the textures stay. launchPrepare() calls this
+// with mutex_ held.
+void DemandTextureLoaderImpl::unloadPendingTextures( hipStream_t stream )
+{
+    if( unload_.textures.empty() )
+        return;
+
+    // The workers of a pass map pages and queue copies to them, and its stream callback unmaps evicted pages.
+    if( passesInWork() > 0 )
+    {
+        logMessage( LogLevel::Warn, "vmm loader: a request pass is in work, so %zu texture unloads wait for the next launchPrepare()",
+                    unload_.textures.size() );
+        return;
+    }
+
+    // A level has pages when it has a page range: a texture whose metadata is not loaded has none, and a texture
+    // with cascades has them for its coarser levels only.
+    std::vector<uint32_t> pageIds;
+    {
+        std::vector<bool> unloaded( textures_.size(), false );
+        for( const uint32_t textureId : unload_.textures )
+            unloaded[textureId] = true;
+
+        std::scoped_lock locks( metadataMutex_, bits_.mutex );
+        for( const PageRange& range : pageRanges_ )
+        {
+            if( !unloaded[range.texture->id] )
+                continue;
+            const DeviceTextureInfo& info      = range.texture->info;
+            const bool               isMipTail = range.level >= info.mipTailFirstLevel();
+            const uint32_t           pageCount = isMipTail ? 1 : info.getMipLevel( range.level ).pageCount();
+            for( uint32_t pageId = range.startPage; pageId < range.startPage + pageCount; ++pageId )
+            {
+                if( bits_.residence.test( resourceTable_.textureTiles.getResourceId( pageId ) ) )
+                    pageIds.push_back( pageId );
+            }
+        }
+    }
+
+    if( !pageIds.empty() )
+    {
+        // The last pass may have left copies to these pages on the stream, and the kernel that marks them resident.
+        HIP_CHECK( hipStreamSynchronize( stream ) );
+
+        // The device's list takes maxRequests resources at a time.
+        const size_t chunkSize = deviceContext_.processedResources.len;
+        for( size_t first = 0; first < pageIds.size(); first += chunkSize )
+        {
+            uint32_t count  = static_cast<uint32_t>( std::min( chunkSize, pageIds.size() - first ) );
+            auto     upload = uploadPool_.acquire<uint32_t>( chunkSize, stream );
+            for( uint32_t i = 0; i < count; ++i )
+                upload.span().ptr[i] = resourceTable_.textureTiles.getResourceId( pageIds[first + i] );
+
+            const uint32_t resourcesPerThread = 2;
+            const uint32_t blockSize          = 256;
+            const uint32_t gridSize           = ceilDiv( count, resourcesPerThread * blockSize );
+            void*          args[]             = { &deviceContext_, &count };
+            memcpyHtoD( deviceContext_.processedResources, upload.span(), count, stream );
+            HIP_CHECK( hipModuleLaunchKernel( kernels_.updateUnloadedResources, gridSize, 1, 1, blockSize, 1, 1, 0, stream, args, nullptr ) );
+        }
+        // The pages go in this call, so the device must not see them resident when it returns.
+        HIP_CHECK( hipStreamSynchronize( stream ) );
+
+        {
+            std::lock_guard bitsLock( bits_.mutex );
+            for( const uint32_t pageId : pageIds )
+                bits_.residence.set( resourceTable_.textureTiles.getResourceId( pageId ), false );
+        }
+        pageSystem_.unmapPages( pageIds );
+
+        // The pages are room for preloadTextures(). The next pass computes the allowance again.
+        if( options_.maxPhysicalPages != ~0u )
+        {
+            const uint32_t inUse = pageSystem_.pagesInUseAfterEvictions();
+            mapAllowance_.store( options_.maxPhysicalPages > inUse ? options_.maxPhysicalPages - inUse : 0 );
+        }
+
+        std::lock_guard statsLock( stats_.mutex );
+        stats_.unloadedPages += pageIds.size();
+    }
+
+    unload_.textures.clear();
 }
 
 Resource DemandTextureLoaderImpl::decodeResource( uint32_t resourceId ) const

@@ -191,6 +191,7 @@ class DemandTextureLoaderImpl : public DemandTextureLoader, NonCopyble
     bool          beginLoading( uint32_t resourceId );
     void          endLoading( uint32_t resourceId, bool resident );
     void          preloadTextures( hipStream_t stream, uint32_t firstTexture, uint32_t endTexture );
+    void          unloadPendingTextures( hipStream_t stream );
     void          publishResources( hipStream_t stream, const HostSpan<uint32_t>& resourceIds, uint32_t count );
     void          processTextureInfo( hipStream_t stream, DemandTextureImpl& texture );
     bool          processTile( hipStream_t stream, const Resource::Tile& tile );
@@ -241,6 +242,7 @@ class DemandTextureLoaderImpl : public DemandTextureLoader, NonCopyble
         hipFunction_t collectRequests;
         hipFunction_t updateProcessedResources;
         hipFunction_t updateEvictedPages;
+        hipFunction_t updateUnloadedResources;
     } kernels_{};
     uint32_t launchNum_ = 0;
 
@@ -292,6 +294,7 @@ class DemandTextureLoaderImpl : public DemandTextureLoader, NonCopyble
         size_t             bytesTransferredToDevice = 0;
         size_t             deniedRequests           = 0;
         size_t             failedReads              = 0;
+        size_t             unloadedPages            = 0;
         uint32_t           peakPagesInUse           = 0;
         bool               budgetExhausted          = false;
         // Resources and textures whose failure was reported already.
