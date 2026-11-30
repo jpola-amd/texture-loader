@@ -478,6 +478,7 @@ This project uses the **HIP Module API** for Visual Studio compatibility:
 
 - Device code compiled separately with `hipcc` to `.co` files
 - Runtime loading via `hipModuleLoad` and `hipModuleLaunchKernel`
+- The kernels of the VMM loader are inside the library. A client deploys no `.co` file for the loader
 - Works with any CMake generator (VS, Ninja, Make)
 - Custom `cmake/FindHIP.cmake` module handles compilation
 

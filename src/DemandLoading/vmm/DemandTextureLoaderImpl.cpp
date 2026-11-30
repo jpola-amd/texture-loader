@@ -1,54 +1,16 @@
 #include "DemandTextureLoaderImpl.h"
+#include "KernelsCodeObject.h"
 #include "WhiteBlackTile.h"
 #include <DemandLoading/Logging.h>
 #include <ImageSource/TextureInfo.h>
 
 #include <algorithm>
 #include <array>
-#include <filesystem>
 #include <set>
-
-#if defined( _WIN32 )
-#define NOMINMAX
-#include <Windows.h>
-#else
-#include <dlfcn.h>
-#endif
 
 namespace hip_demand::vmm {
 
 namespace {
-
-std::filesystem::path getLibraryDirectory()
-{
-#if defined( _WIN32 )
-    HMODULE module = nullptr;
-    if( !GetModuleHandleExW( GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-                             reinterpret_cast<LPCWSTR>( &getLibraryDirectory ), &module ) )
-    {
-        throw std::runtime_error( "Failed to locate hip_demand_texture library" );
-    }
-
-    std::vector<wchar_t> path( MAX_PATH );
-    DWORD                pathLength = GetModuleFileNameW( module, path.data(), static_cast<DWORD>( path.size() ) );
-    if( pathLength == path.size() )
-    {
-        path.resize( 32768 );
-        pathLength = GetModuleFileNameW( module, path.data(), static_cast<DWORD>( path.size() ) );
-    }
-
-    if( pathLength == 0 || pathLength == path.size() )
-        throw std::runtime_error( "Failed to get hip_demand_texture library path" );
-
-    return std::filesystem::path( path.data(), path.data() + pathLength ).parent_path();
-#else
-    Dl_info libraryInfo{};
-    if( dladdr( reinterpret_cast<const void*>( &getLibraryDirectory ), &libraryInfo ) == 0 || !libraryInfo.dli_fname )
-        throw std::runtime_error( "Failed to locate hip_demand_texture library" );
-
-    return std::filesystem::path( libraryInfo.dli_fname ).parent_path();
-#endif
-}
 
 class HipCallback
 {
@@ -185,8 +147,9 @@ void DemandTextureLoaderImpl::init()
     if( options_.maxRequests == 0 )
         throw std::invalid_argument( "maxRequests cannot be 0" );
 
-    const std::filesystem::path kernelsPath = getLibraryDirectory() / "hip_demand_texture_kernels.co";
-    HIP_CHECK( hipModuleLoad( &kernels_.module, kernelsPath.string().c_str() ) );
+    // The kernels are a part of the library. The loader reads no code object file, also not one beside the library.
+    logMessage( LogLevel::Debug, "vmm loader: kernels from the library, %zu bytes", kernelsCodeObjectSize );
+    HIP_CHECK( hipModuleLoadData( &kernels_.module, kernelsCodeObject ) );
     HIP_CHECK( hipModuleGetFunction( &kernels_.collectRequests, kernels_.module, "collectRequestsAndEvictionCandidates" ) );
     HIP_CHECK( hipModuleGetFunction( &kernels_.updateProcessedResources, kernels_.module, "updateProcessedResources" ) );
     HIP_CHECK( hipModuleGetFunction( &kernels_.updateEvictedPages, kernels_.module, "updateEvictedPages" ) );

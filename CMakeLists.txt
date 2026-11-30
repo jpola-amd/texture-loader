@@ -95,6 +95,7 @@ set(TEXTURE_LOADER_HEADERS
     src/DemandLoading/Internal/Utils.h
     src/DemandLoading/vmm/DemandTextureLoaderImpl.h
     src/DemandLoading/vmm/HipEventPool.h
+    src/DemandLoading/vmm/KernelsCodeObject.h
     src/DemandLoading/vmm/Lru.h
     src/DemandLoading/vmm/PageSystem.h
     src/DemandLoading/vmm/PinnedUploadPool.h
@@ -135,6 +136,25 @@ add_library(hip_demand_texture SHARED
     ${TEXTURE_LOADER_HEADERS}
 )
 
+# The VMM loader takes its kernels from an array inside the library. This step writes the source file with that array
+# from the code object of the kernels. The file is in the build folder.
+set(HIP_DEMAND_KERNELS_SOURCE "${CMAKE_CURRENT_BINARY_DIR}/generated/VmmKernelsCodeObject.cpp")
+add_custom_command(
+    OUTPUT "${HIP_DEMAND_KERNELS_SOURCE}"
+    COMMAND ${CMAKE_COMMAND}
+        "-DINPUT=${hip_demand_texture_kernels_CODE_OBJECT}"
+        "-DOUTPUT=${HIP_DEMAND_KERNELS_SOURCE}"
+        -DNAMESPACE=hip_demand::vmm
+        -DSYMBOL=kernelsCodeObject
+        -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/EmbedCodeObject.cmake"
+    DEPENDS
+        "${hip_demand_texture_kernels_CODE_OBJECT}"
+        "${CMAKE_CURRENT_SOURCE_DIR}/cmake/EmbedCodeObject.cmake"
+    COMMENT "Writing the VMM kernels code object as a source file"
+    VERBATIM
+)
+target_sources(hip_demand_texture PRIVATE "${HIP_DEMAND_KERNELS_SOURCE}")
+
 # Export all symbols on Windows so the shared library is usable without
 # explicit __declspec(dllexport) annotations.
 set_target_properties(hip_demand_texture PROPERTIES
@@ -154,15 +174,9 @@ target_link_libraries(hip_demand_texture
         hip::host
 )
 
+# Build the code object before the library. Without this order, a parallel build can run the kernel compile two times,
+# because the rule of the code object is then a part of both targets.
 add_dependencies(hip_demand_texture hip_demand_texture_kernels)
-
-add_custom_command(TARGET hip_demand_texture POST_BUILD
-    COMMAND ${CMAKE_COMMAND} -E copy_if_different
-        $<TARGET_PROPERTY:hip_demand_texture_kernels,HIP_CODE_OBJECT>
-        $<TARGET_FILE_DIR:hip_demand_texture>/hip_demand_texture_kernels.co
-    COMMENT "Copying request compaction HIP kernel code object"
-    VERBATIM
-)
 
 target_compile_definitions(hip_demand_texture PRIVATE __HIP_PLATFORM_AMD__)
 
@@ -202,20 +216,6 @@ install(TARGETS hip_demand_texture
     ARCHIVE DESTINATION lib
     RUNTIME DESTINATION bin
 )
-
-if(WIN32)
-    install(FILES
-        $<TARGET_PROPERTY:hip_demand_texture_kernels,HIP_CODE_OBJECT>
-        DESTINATION bin
-        RENAME hip_demand_texture_kernels.co
-    )
-else()
-    install(FILES
-        $<TARGET_PROPERTY:hip_demand_texture_kernels,HIP_CODE_OBJECT>
-        DESTINATION lib
-        RENAME hip_demand_texture_kernels.co
-    )
-endif()
 
 install(DIRECTORY include/
     DESTINATION include
