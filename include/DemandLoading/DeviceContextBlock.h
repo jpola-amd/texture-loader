@@ -32,8 +32,11 @@ constexpr uint32_t contextBytesOf( Backend backend ) noexcept
 /// The device context of one loader for one launch: a header of 16 bytes, then the typed context of the backend.
 ///
 /// A block of zeros is an empty block. Its tag is Backend::None.
-/// Only a loader writes the four fields of the header. A client compares a block with matches().
-/// The block holds device pointers. It is valid for the launch that it was filled for, and for no other launch.
+/// Only a loader writes the four fields of the header: its launchPrepare( stream, block ) fills the block. A client
+/// compares the block with matches() before the launch, and gives it to processRequests( stream, block ) of the same
+/// loader after the launch. A loader refuses a block there that matches() is false for.
+/// The block holds device pointers. It is valid for the launch that follows the launchPrepare() that filled it, and
+/// for no other launch.
 ///
 /// The layout is a device layout: 256 bytes, alignment 8, the context at offset 16. Device code takes the typed
 /// context out of the block with hip_demand::deviceContext() of DeviceContext.h or with

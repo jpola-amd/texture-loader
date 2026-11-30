@@ -42,6 +42,8 @@ public:
                                          int channels, const TextureDesc& desc);
     void launchPrepare(hipStream_t stream);
     DeviceContext getDeviceContext() const;
+    void launchPrepare(hipStream_t stream, DeviceContextBlock& block);
+    size_t processRequests(hipStream_t stream, const DeviceContextBlock& block);
     size_t processRequests(hipStream_t stream, const DeviceContext& deviceContext);
     Ticket processRequestsAsync(hipStream_t stream, const DeviceContext& deviceContext);
     size_t getResidentTextureCount() const;

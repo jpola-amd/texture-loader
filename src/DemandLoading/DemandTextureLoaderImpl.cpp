@@ -636,9 +636,41 @@ DeviceContext DemandTextureLoader::Impl::getDeviceContext() const {
     return context;
 }
 
+void DemandTextureLoader::Impl::launchPrepare(hipStream_t stream, DeviceContextBlock& block) {
+    launchPrepare(stream);
+    // A loader that failed to initialize has no context. An empty block says so: matches() is
+    // false for it, and the client starts no launch with it.
+    if (initializationError_ != LoaderError::Success) {
+        block = DeviceContextBlock{};
+        return;
+    }
+    // getDeviceContext() writes the number of registered textures of this moment into its copy.
+    internal::fillBlock(block, getDeviceContext());
+}
+
 // -----------------------------------------------------------------------------
 // Request Processing
 // -----------------------------------------------------------------------------
+
+size_t DemandTextureLoader::Impl::processRequests(hipStream_t stream, const DeviceContextBlock& block) {
+    if (initializationError_ != LoaderError::Success) {
+        lastError_ = initializationError_;
+        logMessage(LogLevel::Error, "processRequests: loader initialization failed");
+        return 0;
+    }
+    if (aborted_.load(std::memory_order_acquire)) {
+        return 0;
+    }
+    // Refuse a block that is not of this loader before a pointer of it is read: its context
+    // bytes can be those of the other backend, or of no backend.
+    const std::string refusal = internal::blockRefusal(block, Backend::HardwareTextures);
+    if (!refusal.empty()) {
+        lastError_ = LoaderError::InvalidParameter;
+        logMessage(LogLevel::Error, "processRequests: %s", refusal.c_str());
+        return 0;
+    }
+    return processRequests(stream, hip_demand::deviceContext(block));
+}
 
 size_t DemandTextureLoader::Impl::processRequests(hipStream_t stream, const DeviceContext& deviceContext) {
     if (initializationError_ != LoaderError::Success) {

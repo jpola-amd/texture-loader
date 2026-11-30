@@ -130,6 +130,23 @@ public:
     // texture has. Get the context again after a registration.
     DeviceContext getDeviceContext() const;
 
+    /// Prepares the next launch and fills the block. Give the block to the shaders, and after
+    /// the launch to processRequests(). The block holds device pointers: it is valid for the
+    /// launch that follows, and for no other.
+    /// The call does the work of launchPrepare(stream), and then stores the context of
+    /// getDeviceContext() in the block. It reports an upload error through getLastError(), as
+    /// launchPrepare(stream) does.
+    /// A loader that failed to initialize gives an empty block: matches() is false for it.
+    void launchPrepare(hipStream_t stream, DeviceContextBlock& block);
+
+    /// Processes the texture requests of the launch that used this block.
+    /// Returns the number of textures loaded, as processRequests(stream, deviceContext) does.
+    /// The loader refuses a block that is empty, that has another layout version or that the
+    /// other backend filled. It then reads no pointer of the block. It returns 0, sets
+    /// getLastError() to LoaderError::InvalidParameter, and logs the reason.
+    /// After abort() the call returns 0, and the loader does not examine the block.
+    size_t processRequests(hipStream_t stream, const DeviceContextBlock& block);
+
     // Process texture requests after kernel launch using the provided device context
     // Returns number of textures loaded
     size_t processRequests(hipStream_t stream, const DeviceContext& deviceContext);
