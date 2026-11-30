@@ -261,6 +261,22 @@ hipModuleGetFunction(&kernel, module, "myKernel");
 hipModuleLaunchKernel(kernel, ...);
 ```
 
+### Kernels of the VMM Loader
+
+The VMM loader has four kernels of its own, in `src/DemandLoading/vmm/VmmTextureLoaderKernels.hip`.
+These kernels are a part of the library:
+
+1. `hipcc` compiles them into `hip_demand_texture_kernels.co` in the build folder.
+2. `cmake/EmbedCodeObject.cmake` writes `generated/VmmKernelsCodeObject.cpp` in the build folder.
+   This file has the bytes of the code object as an array.
+3. The library compiles this file. The loader gives the array to `hipModuleLoadData()`.
+
+The loader reads no code object file at run time. An install has no
+`hip_demand_texture_kernels.co`, and a client does not deploy one. If a file with this name is
+beside the library, the loader ignores it.
+
+The examples and the tests load the code objects of their own kernels from files.
+
 ## GPU Architecture Configuration
 
 ### Find Your Architecture
