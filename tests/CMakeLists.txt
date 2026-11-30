@@ -145,7 +145,12 @@ add_dependencies(texture_loader_tests texture_sampling_test_module)
 gtest_discover_tests(texture_loader_tests WORKING_DIRECTORY "${PROJECT_BINARY_DIR}")
 
 # Contract state and ABI tests run without initializing a GPU.
-add_executable(shared_contract_tests SharedContractTests.cpp SharedContractAbiTests.cpp)
+add_executable(shared_contract_tests
+    SharedContractTests.cpp
+    SharedContractAbiTests.cpp
+    DeviceContextBlockTests.cpp
+    DeviceContextBlockHeaderAlone.cpp
+)
 target_include_directories(shared_contract_tests PRIVATE ${PROJECT_SOURCE_DIR}/src)
 target_compile_definitions(shared_contract_tests PRIVATE __HIP_PLATFORM_AMD__
     CONTRACT_LOADER_PATH="$<TARGET_FILE:hip_demand_texture>")
