@@ -1061,6 +1061,331 @@ TEST_F(TextureSamplingTest, PagingMapOrRequestPublishesSamplerOnlyWhileResident)
     EXPECT_EQ(cleared.desc.isInitialized, 0u);
 }
 
+// The lookups of TextureSampling.h: the five that return bool, and the OptiX Toolkit-style templates of four of
+// them. tex2DGradLinearMip has no template. Arnold calls Cubic and LinearMip.
+constexpr std::array<SamplingPath, 9> LookupPaths{
+    SamplingPath::Implicit,    SamplingPath::Lod,    SamplingPath::Gradient,    SamplingPath::Cubic,
+    SamplingPath::LinearMip,   SamplingPath::OtkImplicit, SamplingPath::OtkLod, SamplingPath::OtkGradient,
+    SamplingPath::OtkCubic};
+
+bool isTemplatePath(SamplingPath path) {
+    return path == SamplingPath::OtkImplicit || path == SamplingPath::OtkLod ||
+           path == SamplingPath::OtkGradient || path == SamplingPath::OtkCubic;
+}
+
+// The default color of the caller in the tests below. No texel and no rule of the sampler gives it.
+constexpr std::array<float, 4> CallerDefault{-2, .125f, 9, .5f};
+
+SamplingInput lookupInput(uint32_t id, SamplingPath path) {
+    SamplingInput input = inputFor(id, path, .5f, .5f);
+    // lod is the filter mode of the cubic lookups (2 is bicubic), and the anisotropy of LinearMip.
+    if (path == SamplingPath::Cubic || path == SamplingPath::OtkCubic)
+        input.lod = 2;
+    else if (path == SamplingPath::LinearMip)
+        input.lod = 1;
+    input.ddx = make_float2(.25f, 0);
+    input.ddy = make_float2(0, .25f);
+    input.defaultColor = make_float4(CallerDefault[0], CallerDefault[1], CallerDefault[2], CallerDefault[3]);
+    return input;
+}
+
+// Values in the request list that no kernel writes. A request changes the first of them.
+constexpr std::array<uint32_t, 8> RequestCanary{17, 18, 19, 20, 21, 22, 23, 24};
+
+void writeRequestCanary(const DeviceContext& context) {
+    ASSERT_EQ(hipMemcpy(context.requests, RequestCanary.data(), sizeof(RequestCanary), hipMemcpyHostToDevice),
+              hipSuccess);
+}
+
+struct RequestState {
+    uint32_t count = UINT32_MAX;
+    uint32_t overflow = UINT32_MAX;
+    std::array<uint32_t, 8> requests{};
+};
+
+void readRequestState(const DeviceContext& context, RequestState& state) {
+    ASSERT_EQ(hipMemcpy(&state.count, context.requestCount, sizeof(state.count), hipMemcpyDeviceToHost), hipSuccess);
+    ASSERT_EQ(hipMemcpy(&state.overflow, context.requestOverflow, sizeof(state.overflow), hipMemcpyDeviceToHost),
+              hipSuccess);
+    ASSERT_EQ(hipMemcpy(state.requests.data(), context.requests, sizeof(state.requests), hipMemcpyDeviceToHost),
+              hipSuccess);
+}
+
+void expectNoRequest(const DeviceContext& context) {
+    RequestState state;
+    ASSERT_NO_FATAL_FAILURE(readRequestState(context, state));
+    EXPECT_EQ(state.count, 0u);
+    EXPECT_EQ(state.overflow, 0u);
+    EXPECT_EQ(state.requests, RequestCanary) << "The list of requests changed";
+}
+
+// The address that the path PagingAddress returns as bits in x and y.
+uint64_t pagingAddress(const SamplingResult& result) {
+    uint32_t low = 0, high = 0;
+    std::memcpy(&low, &result.value.x, sizeof(low));
+    std::memcpy(&high, &result.value.y, sizeof(high));
+    return (static_cast<uint64_t>(high) << 32) | low;
+}
+
+// A 4 x 4 float texture of one color, with one level. Each filter gives that color.
+constexpr std::array<float, 4> UniformColor{.25f, .5f, .75f, 1};
+
+std::shared_ptr<TypedImageSource> makeUniformSource() {
+    auto source = std::make_shared<TypedImageSource>();
+    source->info.width = source->info.height = 4;
+    source->info.numChannels = 4;
+    source->info.numMipLevels = 1;
+    source->info.format = HIP_AD_FORMAT_FLOAT;
+    source->info.isValid = true;
+    std::vector<float> texels;
+    for (int texel = 0; texel < 16; ++texel)
+        texels.insert(texels.end(), UniformColor.begin(), UniformColor.end());
+    source->pixels.resize(texels.size() * sizeof(float));
+    std::memcpy(source->pixels.data(), texels.data(), source->pixels.size());
+    return source;
+}
+
+// An id that no texture has is an id at or above the number of registered textures. Each lookup returns zero
+// and says "resident" for it, and records no request. The capacity of this loader is 64, so the first id that
+// is not registered is inside the capacity.
+TEST_F(TextureSamplingTest, IdThatNoTextureHasReadsAsZeroAndResident) {
+    const auto expectZeroAndResident = [&](const char* state, uint32_t registered) {
+        SCOPED_TRACE(state);
+        DeviceContext context{};
+        ASSERT_TRUE(loader_->launchPrepare(nullptr, context));
+        ASSERT_EQ(hipDeviceSynchronize(), hipSuccess);
+        ASSERT_EQ(context.maxTextures, registered);
+        ASSERT_NO_FATAL_FAILURE(writeRequestCanary(context));
+        std::vector<SamplingInput> inputs;
+        // 63 is the last id of the capacity, and 64 is the first id after it.
+        for (uint32_t id : {registered, registered + 1, 63u, 64u, InvalidTextureId - 1, InvalidTextureId})
+            for (SamplingPath path : LookupPaths)
+                inputs.push_back(lookupInput(id, path));
+        std::vector<SamplingResult> results;
+        ASSERT_EQ(harness_.sample(context, inputs, results), hipSuccess);
+        ASSERT_EQ(results.size(), inputs.size());
+        for (size_t i = 0; i < results.size(); ++i) {
+            SCOPED_TRACE(testing::Message() << "id=" << inputs[i].textureId
+                                            << " path=" << static_cast<int>(inputs[i].path));
+            EXPECT_EQ(results[i].resident, 1u);
+            EXPECT_EQ(components(results[i].value), (std::array<float, 4>{0, 0, 0, 0}));
+        }
+        ASSERT_NO_FATAL_FAILURE(expectNoRequest(context));
+        EXPECT_EQ(loader_->processRequests(nullptr, context), 0u);
+    };
+
+    ASSERT_NO_FATAL_FAILURE(expectZeroAndResident("no texture", 0));
+
+    const auto source = makeUniformSource();
+    TextureDesc desc;
+    desc.generateMipmaps = false;
+    const TextureHandle pending = loader_->createTexture(source, desc);
+    ASSERT_TRUE(pending.valid);
+    ASSERT_EQ(pending.id, 0u);
+    ASSERT_NO_FATAL_FAILURE(expectZeroAndResident("one texture that is not resident", 1));
+
+    // A registration that failed adds no id. The first id that is not registered is still 1.
+    const float texel[4]{};
+    const TextureHandle failed = loader_->createTextureFromMemory(texel, 0, 1, 4);
+    ASSERT_FALSE(failed.valid);
+    ASSERT_EQ(failed.id, InvalidTextureId);
+    ASSERT_NO_FATAL_FAILURE(expectZeroAndResident("after a registration that failed", 1));
+
+    TextureHandle handle;
+    hipTextureObject_t texture{};
+    ASSERT_NO_FATAL_FAILURE(requestAndLoad(source, desc, handle, texture));
+    ASSERT_EQ(handle.id, pending.id);
+    ASSERT_NO_FATAL_FAILURE(expectZeroAndResident("one resident texture", 1));
+}
+
+// The limit of a context is that of the call that gave it. A context of before a registration does not have the
+// new id: the caller gets the context again. The new id needs no launchPrepare() to be requested.
+TEST_F(TextureSamplingTest, ContextOfBeforeARegistrationDoesNotHaveTheNewId) {
+    DeviceContext before{};
+    ASSERT_TRUE(loader_->launchPrepare(nullptr, before));
+    ASSERT_EQ(hipDeviceSynchronize(), hipSuccess);
+    TextureDesc desc;
+    desc.generateMipmaps = false;
+    const TextureHandle handle = loader_->createTexture(makeUniformSource(), desc);
+    ASSERT_TRUE(handle.valid);
+    ASSERT_EQ(before.maxTextures, handle.id);
+    ASSERT_NO_FATAL_FAILURE(writeRequestCanary(before));
+    const std::vector<SamplingInput> inputs{lookupInput(handle.id, SamplingPath::Cubic)};
+    std::vector<SamplingResult> results;
+    ASSERT_EQ(harness_.sample(before, inputs, results), hipSuccess);
+    ASSERT_EQ(results.size(), 1u);
+    EXPECT_EQ(results[0].resident, 1u);
+    EXPECT_EQ(components(results[0].value), (std::array<float, 4>{0, 0, 0, 0}));
+    ASSERT_NO_FATAL_FAILURE(expectNoRequest(before));
+
+    const DeviceContext now = loader_->getDeviceContext();
+    ASSERT_EQ(now.maxTextures, handle.id + 1);
+    ASSERT_EQ(harness_.sample(now, inputs, results), hipSuccess);
+    ASSERT_EQ(results.size(), 1u);
+    EXPECT_EQ(results[0].resident, 0u);
+    EXPECT_EQ(components(results[0].value), CallerDefault);
+    RequestState state;
+    ASSERT_NO_FATAL_FAILURE(readRequestState(now, state));
+    EXPECT_EQ(state.count, 1u);
+    EXPECT_EQ(state.requests[0], handle.id);
+    EXPECT_EQ(loader_->processRequests(nullptr, now), 1u) << static_cast<int>(loader_->getLastError());
+}
+
+// A loader that failed, and Arnold with no loader, give an empty context. Each id is then an id that no texture
+// has. The pointers of the context are null, so a lookup must return before it reads through one of them.
+TEST_F(TextureSamplingTest, EmptyContextReadsAsZeroAndResident) {
+    std::vector<SamplingInput> inputs;
+    for (uint32_t id : {0u, 1u, 63u, 4096u, InvalidTextureId - 1, InvalidTextureId})
+        for (SamplingPath path : LookupPaths)
+            inputs.push_back(lookupInput(id, path));
+    const size_t lookups = inputs.size();
+    // pagingMapOrRequest() has no sample to return: 0 and not valid, as before.
+    for (uint32_t id : {0u, InvalidTextureId})
+        inputs.push_back(lookupInput(id, SamplingPath::PagingAddress));
+    std::vector<SamplingResult> results;
+    ASSERT_EQ(harness_.sample(DeviceContext{}, inputs, results), hipSuccess);
+    ASSERT_EQ(results.size(), inputs.size());
+    for (size_t i = 0; i < results.size(); ++i) {
+        SCOPED_TRACE(testing::Message() << "id=" << inputs[i].textureId
+                                        << " path=" << static_cast<int>(inputs[i].path));
+        if (i < lookups) {
+            EXPECT_EQ(results[i].resident, 1u);
+            EXPECT_EQ(components(results[i].value), (std::array<float, 4>{0, 0, 0, 0}));
+        } else {
+            EXPECT_EQ(results[i].resident, 0u);
+            EXPECT_EQ(pagingAddress(results[i]), 0u);
+        }
+    }
+}
+
+// The default color of the caller is for a texture that is registered and not resident yet: the lookup says
+// "not resident" and records one request. When the texture is resident, the lookup returns its texels.
+TEST_F(TextureSamplingTest, RegisteredTextureGivesTheDefaultColorUntilItIsResident) {
+    const auto source = makeUniformSource();
+    TextureDesc desc;
+    desc.generateMipmaps = false;
+    const TextureHandle handle = loader_->createTexture(source, desc);
+    ASSERT_TRUE(handle.valid);
+
+    DeviceContext context{};
+    std::vector<SamplingResult> results;
+    for (SamplingPath path : LookupPaths) {
+        SCOPED_TRACE(testing::Message() << "path=" << static_cast<int>(path));
+        // launchPrepare() sets the number of requests to 0.
+        ASSERT_TRUE(loader_->launchPrepare(nullptr, context));
+        ASSERT_EQ(hipDeviceSynchronize(), hipSuccess);
+        ASSERT_NO_FATAL_FAILURE(writeRequestCanary(context));
+        ASSERT_EQ(harness_.sample(context, {lookupInput(handle.id, path)}, results), hipSuccess);
+        ASSERT_EQ(results.size(), 1u);
+        EXPECT_EQ(results[0].resident, 0u);
+        // The templates have no default color of the caller: they return the color of the OptiX Toolkit.
+        EXPECT_EQ(components(results[0].value),
+                  isTemplatePath(path) ? (std::array<float, 4>{1, 0, 1, 0}) : CallerDefault);
+        RequestState state;
+        ASSERT_NO_FATAL_FAILURE(readRequestState(context, state));
+        EXPECT_EQ(state.count, 1u);
+        EXPECT_EQ(state.overflow, 0u);
+        auto expected = RequestCanary;
+        expected[0] = handle.id;
+        EXPECT_EQ(state.requests, expected);
+    }
+
+    // In one launch with ids that no texture has: the request of the registered texture is the only one.
+    ASSERT_TRUE(loader_->launchPrepare(nullptr, context));
+    ASSERT_EQ(hipDeviceSynchronize(), hipSuccess);
+    ASSERT_NO_FATAL_FAILURE(writeRequestCanary(context));
+    ASSERT_EQ(harness_.sample(context, {lookupInput(handle.id, SamplingPath::Cubic),
+                                        lookupInput(handle.id + 1, SamplingPath::Cubic),
+                                        lookupInput(InvalidTextureId, SamplingPath::LinearMip)},
+                              results), hipSuccess);
+    ASSERT_EQ(results.size(), 3u);
+    EXPECT_EQ(results[0].resident, 0u);
+    EXPECT_EQ(components(results[0].value), CallerDefault);
+    for (size_t i = 1; i < results.size(); ++i) {
+        EXPECT_EQ(results[i].resident, 1u);
+        EXPECT_EQ(components(results[i].value), (std::array<float, 4>{0, 0, 0, 0}));
+    }
+    RequestState state;
+    ASSERT_NO_FATAL_FAILURE(readRequestState(context, state));
+    EXPECT_EQ(state.count, 1u);
+    EXPECT_EQ(state.requests[0], handle.id);
+    EXPECT_EQ(state.requests[1], RequestCanary[1]);
+
+    ASSERT_EQ(loader_->processRequests(nullptr, context), 1u) << static_cast<int>(loader_->getLastError());
+    ASSERT_TRUE(loader_->launchPrepare(nullptr, context));
+    ASSERT_EQ(hipDeviceSynchronize(), hipSuccess);
+    ASSERT_NO_FATAL_FAILURE(writeRequestCanary(context));
+    std::vector<SamplingInput> inputs;
+    for (SamplingPath path : LookupPaths)
+        inputs.push_back(lookupInput(handle.id, path));
+    ASSERT_EQ(harness_.sample(context, inputs, results), hipSuccess);
+    ASSERT_EQ(results.size(), inputs.size());
+    for (size_t i = 0; i < results.size(); ++i) {
+        SCOPED_TRACE(testing::Message() << "path=" << static_cast<int>(inputs[i].path));
+        expectSample(results[i], UniformColor);
+    }
+    ASSERT_NO_FATAL_FAILURE(expectNoRequest(context));
+}
+
+// pagingMapOrRequest() has no sample to return. For an id that no texture has it returns 0, sets *valid to
+// false and records no request. That did not change with the rule of the lookups.
+TEST_F(TextureSamplingTest, PagingMapOrRequestKeepsItsAnswerForAnIdThatNoTextureHas) {
+    const auto source = makeUniformSource();
+    TextureDesc desc;
+    desc.generateMipmaps = false;
+    TextureHandle handle;
+    hipTextureObject_t texture{};
+    ASSERT_NO_FATAL_FAILURE(requestAndLoad(source, desc, handle, texture));
+    DeviceContext context{};
+    ASSERT_TRUE(loader_->launchPrepare(nullptr, context));
+    ASSERT_EQ(hipDeviceSynchronize(), hipSuccess);
+    ASSERT_EQ(context.maxTextures, 1u);
+    ASSERT_NO_FATAL_FAILURE(writeRequestCanary(context));
+
+    std::vector<SamplingInput> inputs{lookupInput(handle.id, SamplingPath::PagingAddress)};
+    for (uint32_t id : {1u, 2u, 63u, 64u, InvalidTextureId - 1, InvalidTextureId})
+        inputs.push_back(lookupInput(id, SamplingPath::PagingAddress));
+    inputs.push_back(lookupInput(1, SamplingPath::PagingSampler));
+    std::vector<SamplingResult> results;
+    ASSERT_EQ(harness_.sample(context, inputs, results), hipSuccess);
+    ASSERT_EQ(results.size(), inputs.size());
+    // A resident texture: the address of its sampler record.
+    EXPECT_EQ(results[0].resident, 1u);
+    EXPECT_EQ(pagingAddress(results[0]), reinterpret_cast<uint64_t>(context.samplers + handle.id));
+    for (size_t i = 1; i + 1 < results.size(); ++i) {
+        SCOPED_TRACE(testing::Message() << "id=" << inputs[i].textureId);
+        EXPECT_EQ(results[i].resident, 0u);
+        EXPECT_EQ(pagingAddress(results[i]), 0u);
+    }
+    // The kernel reads no sampler record for a page that is not valid: its start value stays.
+    EXPECT_EQ(results.back().resident, 0u);
+    EXPECT_EQ(components(results.back().value), CallerDefault);
+    ASSERT_NO_FATAL_FAILURE(expectNoRequest(context));
+
+    // A registered texture that is not resident: 0, not valid, and one request. As before.
+    const TextureHandle pending = loader_->createTexture(makeUniformSource(), desc);
+    ASSERT_TRUE(pending.valid);
+    ASSERT_EQ(pending.id, 1u);
+    ASSERT_TRUE(loader_->launchPrepare(nullptr, context));
+    ASSERT_EQ(hipDeviceSynchronize(), hipSuccess);
+    ASSERT_EQ(context.maxTextures, 2u);
+    ASSERT_NO_FATAL_FAILURE(writeRequestCanary(context));
+    ASSERT_EQ(harness_.sample(context, {lookupInput(pending.id, SamplingPath::PagingAddress),
+                                        lookupInput(2, SamplingPath::PagingAddress)},
+                              results), hipSuccess);
+    ASSERT_EQ(results.size(), 2u);
+    for (const auto& result : results) {
+        EXPECT_EQ(result.resident, 0u);
+        EXPECT_EQ(pagingAddress(result), 0u);
+    }
+    RequestState state;
+    ASSERT_NO_FATAL_FAILURE(readRequestState(context, state));
+    EXPECT_EQ(state.count, 1u);
+    EXPECT_EQ(state.overflow, 0u);
+    EXPECT_EQ(state.requests[0], pending.id);
+    EXPECT_EQ(state.requests[1], RequestCanary[1]);
+}
+
 TEST_F(TextureSamplingTest, CubicSamplingMatchesBSplineReference) {
     constexpr int size = 8;
     auto source = std::make_shared<TypedImageSource>();

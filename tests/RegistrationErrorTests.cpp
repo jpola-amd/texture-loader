@@ -391,8 +391,12 @@ TEST_F(RegistrationErrors, FailedHandlesNeverSampleOrRequestTextureZeroOnDevice)
         std::vector<SamplingInput> inputs;
         for (const auto& handle : failed) {
             expectFailure(handle, LoaderError::MaxTexturesExceeded);
+            // Each lookup of the sampler, and recordTextureRequest(). For the cubic lookups lod is the filter
+            // mode, and for LinearMip it is the anisotropy.
             for (SamplingPath path : {SamplingPath::Implicit, SamplingPath::Lod,
-                                      SamplingPath::Gradient, SamplingPath::RecordRequest}) {
+                                      SamplingPath::Gradient, SamplingPath::Cubic, SamplingPath::LinearMip,
+                                      SamplingPath::OtkImplicit, SamplingPath::OtkLod, SamplingPath::OtkGradient,
+                                      SamplingPath::OtkCubic, SamplingPath::RecordRequest}) {
                 SamplingInput input;
                 input.textureId = handle.id;
                 input.path = path;
