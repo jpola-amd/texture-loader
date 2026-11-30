@@ -135,6 +135,25 @@ add_library(hip_demand_texture SHARED
     ${TEXTURE_LOADER_HEADERS}
 )
 
+# The VMM loader takes its kernels from an array inside the library. This step writes the source file with that array
+# from the code object of the kernels. The file is in the build folder.
+set(HIP_DEMAND_KERNELS_SOURCE "${CMAKE_CURRENT_BINARY_DIR}/generated/VmmKernelsCodeObject.cpp")
+add_custom_command(
+    OUTPUT "${HIP_DEMAND_KERNELS_SOURCE}"
+    COMMAND ${CMAKE_COMMAND}
+        "-DINPUT=${hip_demand_texture_kernels_CODE_OBJECT}"
+        "-DOUTPUT=${HIP_DEMAND_KERNELS_SOURCE}"
+        -DNAMESPACE=hip_demand::vmm
+        -DSYMBOL=kernelsCodeObject
+        -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/EmbedCodeObject.cmake"
+    DEPENDS
+        "${hip_demand_texture_kernels_CODE_OBJECT}"
+        "${CMAKE_CURRENT_SOURCE_DIR}/cmake/EmbedCodeObject.cmake"
+    COMMENT "Writing the VMM kernels code object as a source file"
+    VERBATIM
+)
+target_sources(hip_demand_texture PRIVATE "${HIP_DEMAND_KERNELS_SOURCE}")
+
 # Export all symbols on Windows so the shared library is usable without
 # explicit __declspec(dllexport) annotations.
 set_target_properties(hip_demand_texture PROPERTIES
@@ -154,6 +173,8 @@ target_link_libraries(hip_demand_texture
         hip::host
 )
 
+# Build the code object before the library. Without this order, a parallel build can run the kernel compile two times,
+# because the rule of the code object is then a part of both targets.
 add_dependencies(hip_demand_texture hip_demand_texture_kernels)
 
 add_custom_command(TARGET hip_demand_texture POST_BUILD

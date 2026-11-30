@@ -24,6 +24,7 @@ cmake_install.cmake
 !cmake/FindHIP.cmake
 !cmake/VcpkgBootstrap.cmake
 !cmake/Mempulse.cmake
+!cmake/EmbedCodeObject.cmake
 !tests/VcpkgBootstrapTests.cmake
 external/vcpkg/
 vcpkg_installed/
