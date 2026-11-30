@@ -34,6 +34,7 @@ add_executable(texture_loader_tests
     MemoryPoolTests.cpp
     TicketTests.cpp
     SharedContractDeviceTests.cpp
+    DeviceContextBlockDeviceTests.cpp
     RegistrationErrorTests.cpp
     TextureSamplingHarness.cpp
     TextureSamplingTests.cpp
@@ -121,6 +122,24 @@ add_dependencies(texture_loader_tests shared_contract_kernel)
 target_compile_definitions(texture_loader_tests PRIVATE
     CONTRACT_KERNEL_PATH="${shared_contract_kernel_CODE_OBJECT}")
 
+# The layout asserts of DeviceContextBlock and of the two typed contexts, for each target. Its kernels take the
+# typed context out of a block for the device tests.
+hip_add_executable(
+    TARGET device_context_block_kernel
+    SOURCES DeviceContextBlockTestKernel.hip
+    ARCHITECTURES ${HIP_ARCHITECTURES}
+    OPTIONS -O3 --std=c++17
+    INCLUDES ${PROJECT_SOURCE_DIR}/include
+    DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/DeviceContextBlockTestData.h
+            ${PROJECT_SOURCE_DIR}/include/DemandLoading/DeviceContextBlock.h
+            ${PROJECT_SOURCE_DIR}/include/DemandLoading/DeviceContext.h
+            ${PROJECT_SOURCE_DIR}/include/DemandLoading/TextureSampler.h
+            ${PROJECT_SOURCE_DIR}/include/DemandLoading/VmmDeviceContext.h
+)
+add_dependencies(texture_loader_tests device_context_block_kernel)
+target_compile_definitions(texture_loader_tests PRIVATE
+    DEVICE_CONTEXT_BLOCK_KERNEL_PATH="${device_context_block_kernel_CODE_OBJECT}")
+
 hip_add_executable(
     TARGET texture_sampling_kernel
     SOURCES TextureSamplingTestKernel.hip
@@ -179,6 +198,7 @@ target_compile_definitions(vmm_mapping_cost PRIVATE __HIP_PLATFORM_AMD__)
 
 install(TARGETS texture_loader_tests image_data_tests RUNTIME DESTINATION bin COMPONENT tests)
 install(FILES "${texture_sampling_kernel_CODE_OBJECT}" "${shared_contract_kernel_CODE_OBJECT}"
+        "${device_context_block_kernel_CODE_OBJECT}"
     DESTINATION bin COMPONENT tests)
 
 message(STATUS "Building unit tests")
