@@ -34,6 +34,7 @@ add_executable(texture_loader_tests
     MemoryPoolTests.cpp
     TicketTests.cpp
     SharedContractDeviceTests.cpp
+    DeviceContextBlockDeviceTests.cpp
     RegistrationErrorTests.cpp
     TextureSamplingHarness.cpp
     TextureSamplingTests.cpp
@@ -79,6 +80,7 @@ hip_add_executable(
             ${PROJECT_SOURCE_DIR}/include/DemandLoading/VmmTextureSampling.h
             ${PROJECT_SOURCE_DIR}/include/DemandLoading/SrgbDecoding.h
             ${PROJECT_SOURCE_DIR}/include/DemandLoading/DeviceContext.h
+            ${PROJECT_SOURCE_DIR}/include/DemandLoading/DeviceContextBlock.h
             ${PROJECT_SOURCE_DIR}/include/DemandLoading/VmmDeviceContext.h
             ${PROJECT_SOURCE_DIR}/include/DemandLoading/LinearMipFootprint.h
             ${PROJECT_SOURCE_DIR}/include/DemandLoading/CubicFilter.h
@@ -111,6 +113,7 @@ add_custom_command(OUTPUT "${shared_contract_kernel_CODE_OBJECT}" APPEND
     DEPENDS ContractDeviceTestData.h
             "${PROJECT_SOURCE_DIR}/include/DemandLoading/Contracts.h"
             "${PROJECT_SOURCE_DIR}/include/DemandLoading/DeviceContext.h"
+            "${PROJECT_SOURCE_DIR}/include/DemandLoading/DeviceContextBlock.h"
             "${PROJECT_SOURCE_DIR}/include/DemandLoading/TextureSampler.h"
             "${PROJECT_SOURCE_DIR}/include/DemandLoading/TextureSampling.h"
             "${PROJECT_SOURCE_DIR}/include/DemandLoading/CubicFilter.h"
@@ -118,6 +121,24 @@ add_custom_command(OUTPUT "${shared_contract_kernel_CODE_OBJECT}" APPEND
 add_dependencies(texture_loader_tests shared_contract_kernel)
 target_compile_definitions(texture_loader_tests PRIVATE
     CONTRACT_KERNEL_PATH="${shared_contract_kernel_CODE_OBJECT}")
+
+# The layout asserts of DeviceContextBlock and of the two typed contexts, for each target. Its kernels take the
+# typed context out of a block for the device tests.
+hip_add_executable(
+    TARGET device_context_block_kernel
+    SOURCES DeviceContextBlockTestKernel.hip
+    ARCHITECTURES ${HIP_ARCHITECTURES}
+    OPTIONS -O3 --std=c++17
+    INCLUDES ${PROJECT_SOURCE_DIR}/include
+    DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/DeviceContextBlockTestData.h
+            ${PROJECT_SOURCE_DIR}/include/DemandLoading/DeviceContextBlock.h
+            ${PROJECT_SOURCE_DIR}/include/DemandLoading/DeviceContext.h
+            ${PROJECT_SOURCE_DIR}/include/DemandLoading/TextureSampler.h
+            ${PROJECT_SOURCE_DIR}/include/DemandLoading/VmmDeviceContext.h
+)
+add_dependencies(texture_loader_tests device_context_block_kernel)
+target_compile_definitions(texture_loader_tests PRIVATE
+    DEVICE_CONTEXT_BLOCK_KERNEL_PATH="${device_context_block_kernel_CODE_OBJECT}")
 
 hip_add_executable(
     TARGET texture_sampling_kernel
@@ -129,6 +150,7 @@ hip_add_executable(
 add_custom_command(OUTPUT "${texture_sampling_kernel_CODE_OBJECT}" APPEND
     DEPENDS TextureSamplingTestData.h
             "${PROJECT_SOURCE_DIR}/include/DemandLoading/DeviceContext.h"
+            "${PROJECT_SOURCE_DIR}/include/DemandLoading/DeviceContextBlock.h"
             "${PROJECT_SOURCE_DIR}/include/DemandLoading/TextureSampler.h"
             "${PROJECT_SOURCE_DIR}/include/DemandLoading/TextureSampling.h"
             "${PROJECT_SOURCE_DIR}/include/DemandLoading/CubicFilter.h"
@@ -145,7 +167,12 @@ add_dependencies(texture_loader_tests texture_sampling_test_module)
 gtest_discover_tests(texture_loader_tests WORKING_DIRECTORY "${PROJECT_BINARY_DIR}")
 
 # Contract state and ABI tests run without initializing a GPU.
-add_executable(shared_contract_tests SharedContractTests.cpp SharedContractAbiTests.cpp)
+add_executable(shared_contract_tests
+    SharedContractTests.cpp
+    SharedContractAbiTests.cpp
+    DeviceContextBlockTests.cpp
+    DeviceContextBlockHeaderAlone.cpp
+)
 target_include_directories(shared_contract_tests PRIVATE ${PROJECT_SOURCE_DIR}/src)
 target_compile_definitions(shared_contract_tests PRIVATE __HIP_PLATFORM_AMD__
     CONTRACT_LOADER_PATH="$<TARGET_FILE:hip_demand_texture>")
@@ -171,6 +198,7 @@ target_compile_definitions(vmm_mapping_cost PRIVATE __HIP_PLATFORM_AMD__)
 
 install(TARGETS texture_loader_tests image_data_tests RUNTIME DESTINATION bin COMPONENT tests)
 install(FILES "${texture_sampling_kernel_CODE_OBJECT}" "${shared_contract_kernel_CODE_OBJECT}"
+        "${device_context_block_kernel_CODE_OBJECT}"
     DESTINATION bin COMPONENT tests)
 
 message(STATUS "Building unit tests")
