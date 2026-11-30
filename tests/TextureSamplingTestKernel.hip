@@ -84,6 +84,16 @@ extern "C" __global__ void sampleLegacyTextures(
         resident = hip_demand::tex2DGradLinearMip(context, input.textureId, input.u, input.v, input.ddx,
                                                   input.ddy, input.lod, value, input.defaultColor);
         break;
+    case SamplingPath::OtkCubic:
+        value = hip_demand::tex2DCubic<float4>(context, input.textureId, input.u, input.v, input.ddx, input.ddy,
+                                               static_cast<unsigned int>(input.lod), &resident);
+        break;
+    case SamplingPath::PagingAddress: {
+        const unsigned long long address = hip_demand::pagingMapOrRequest(context, input.textureId, &resident);
+        value = make_float4(__uint_as_float(static_cast<unsigned int>(address)),
+                            __uint_as_float(static_cast<unsigned int>(address >> 32)), 0, 0);
+        break;
+    }
     }
     outputs[index].value = value;
     outputs[index].resident = resident ? 1u : 0u;

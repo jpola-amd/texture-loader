@@ -267,7 +267,8 @@ TEST_F(LoaderTestFixture, GetDeviceContext) {
     EXPECT_NE(ctx.residentFlags, nullptr);
     EXPECT_NE(ctx.requestCount, nullptr);
     EXPECT_NE(ctx.requestOverflow, nullptr);
-    EXPECT_EQ(ctx.maxTextures, 64u);
+    // The limit of the ids is the number of registered textures: this loader has none. The capacity is 64.
+    EXPECT_EQ(ctx.maxTextures, 0u);
     EXPECT_EQ(ctx.maxRequests, 256u);
 }
 

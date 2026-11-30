@@ -323,8 +323,14 @@ These deliberate differences apply:
 
 - The loader stores whole textures. A resident sampler has every mip level
   resident, `mipTailFirstLevel` is 0, and `isSparseTexture` is 0.
-- The loader does not publish base-color pages. Pages at or above `maxTextures`
-  return 0 and do not record a request. There is no `getBaseColor`.
+- The loader does not publish base-color pages. Pages at or above
+  `DeviceContext::maxTextures` return 0 and do not record a request. There is
+  no `getBaseColor`.
+- `DeviceContext::maxTextures` is the number of registered textures, not
+  `LoaderOptions::maxTextures`. An id at or above it is an id that no texture
+  has. A lookup with such an id returns zero in each channel and says
+  "resident", and records no request. The VMM sampler has the same rule. The
+  OptiX Toolkit does not compare the id with a limit.
 - The hardware sampler has no anisotropy, so `desc.maxAnisotropy` is 1.
   There is no software cubic filtering (`tex2DCubic`).
 - `unloadTextureTiles` unloads immediately. The OptiX Toolkit defers the unload to the next `launchPrepare`.
@@ -347,8 +353,9 @@ Texture zero is valid. Default and failed handles use `InvalidTextureId`
 (`UINT32_MAX`), with `valid=false` and a non-success error; the result layout
 is unchanged. Failed registration does not consume capacity or leave lookup
 aliases. Unload and priority updates reject unregistered/out-of-range IDs.
-Device sampling of the invalid sentinel returns the supplied default color
-with `false` and records no demand.
+A device lookup with the invalid sentinel, or with another id that no texture
+has, returns zero and `true`, and records no demand. The supplied default
+color is for a registered texture that is not resident yet.
 
 `maxTextures` and `maxRequestsPerLaunch` must each be in `[1, UINT32_MAX]`
 and fit the host allocation representation. At capacity 4096, registrations

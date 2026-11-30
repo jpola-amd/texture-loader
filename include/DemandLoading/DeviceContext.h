@@ -25,11 +25,15 @@ struct DeviceContext {
     uint32_t* requests;           // Request buffer
     uint32_t* requestCount;       // Atomic counter for requests
     uint32_t* requestOverflow;    // Flag set when request buffer overflows
+    // The limit of the texture ids: the number of registered textures. An id at or above it is an
+    // id that no texture has. It is not the capacity of the loader (LoaderOptions::maxTextures):
+    // the arrays have one element for each id below the capacity, and the capacity is not less
+    // than this limit. An empty context has 0 here.
     uint32_t maxTextures;
     uint32_t maxRequests;
     // Appended after the original fields so their offsets stay unchanged.
     // Entry N is valid only while the resident flag for texture N is set.
-    TextureSampler* samplers;     // Array of maxTextures sampler records
+    TextureSampler* samplers;     // Array of sampler records, one for each id below the capacity
 };
 
 // A DeviceContextBlock holds this context at its offset 16. matches() compares with the size of contextBytesOf().

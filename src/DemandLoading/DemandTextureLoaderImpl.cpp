@@ -219,7 +219,7 @@ LoaderError DemandTextureLoader::Impl::initialize() {
 
     // Create HIP event pool for async operations (pre-allocate 4 events)
     hipEventPool_ = std::make_unique<internal::HipEventPool>(4);
-    deviceContext_.maxTextures = static_cast<uint32_t>(options_.maxTextures);
+    // deviceContext_.maxTextures stays 0 here. getDeviceContext() writes the limit of the ids into its copy.
     deviceContext_.maxRequests = static_cast<uint32_t>(options_.maxRequestsPerLaunch);
     return LoaderError::Success;
 }
@@ -624,7 +624,16 @@ void DemandTextureLoader::Impl::launchPrepare(hipStream_t stream) {
 }
 
 DeviceContext DemandTextureLoader::Impl::getDeviceContext() const {
-    return initializationError_ == LoaderError::Success ? deviceContext_ : DeviceContext{};
+    if (initializationError_ != LoaderError::Success)
+        return DeviceContext{};
+    DeviceContext context = deviceContext_;
+    // The limit of the ids on the device is the number of registered textures, not the capacity
+    // of the loader: an id at or above it is an id that no texture has (TextureSampling.h). The
+    // arrays keep the size of the capacity. An id that was registered after the last
+    // launchPrepare() has a resident flag of zero on the device, so a lookup requests it.
+    std::lock_guard<std::mutex> lock(mutex_);
+    context.maxTextures = nextTextureId_;
+    return context;
 }
 
 // -----------------------------------------------------------------------------

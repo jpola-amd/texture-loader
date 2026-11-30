@@ -99,18 +99,29 @@ __device__ __forceinline__ void recordTextureRequest(const DeviceContext& ctx, u
 //=============================================================================
 // Main Texture Sampling Functions
 //=============================================================================
+// An id that no texture has is an id at or above ctx.maxTextures, the number of registered
+// textures. With an empty context, each id is such an id. For that id, each lookup of this header
+// (tex2D, tex2DGrad, tex2DLod, tex2DCubic, tex2DGradLinearMip, and their OptiX Toolkit-style
+// templates):
+// - returns zero in each channel, alpha too,
+// - says "resident", so that the caller does not wait for a texture that cannot come,
+// - records no request, and reads nothing through the context.
+// The VMM sampler (VmmTextureSampling.h) has the same rule. This is a deliberate difference from
+// the OptiX Toolkit, which does not compare the id with a limit.
+// The default color of the caller is for a texture that is registered and not resident yet, and
+// for nothing else.
 
 // Main texture sampling function
-// Returns true if texture is resident and sampled successfully
+// Returns true if the texture is resident and sampled, and for an id that no texture has.
 __device__ inline bool tex2D(const DeviceContext& ctx,
                              uint32_t texId,
                              float u, float v,
                              float4& result,
                              float4 defaultColor = make_float4(1.0f, 0.0f, 1.0f, 1.0f)) {
-    // Bounds check first
+    // An id that no texture has: zero and resident, with no request (the rule above).
     if (texId >= ctx.maxTextures) {
-        result = defaultColor;
-        return false;
+        result = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        return true;
     }
     
     // Now we know texId is valid - check residency
@@ -131,9 +142,10 @@ __device__ inline bool tex2DGrad(const DeviceContext& ctx,
                                   float2 ddx, float2 ddy,
                                   float4& result,
                                   float4 defaultColor = make_float4(1.0f, 0.0f, 1.0f, 1.0f)) {
+    // An id that no texture has: zero and resident, with no request (the rule above).
     if (texId >= ctx.maxTextures) {
-        result = defaultColor;
-        return false;
+        result = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        return true;
     }
     
     if (!isTextureResident(ctx, texId)) {
@@ -153,9 +165,10 @@ __device__ inline bool tex2DLod(const DeviceContext& ctx,
                                 float lod,
                                 float4& result,
                                 float4 defaultColor = make_float4(1.0f, 0.0f, 1.0f, 1.0f)) {
+    // An id that no texture has: zero and resident, with no request (the rule above).
     if (texId >= ctx.maxTextures) {
-        result = defaultColor;
-        return false;
+        result = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        return true;
     }
     
     if (!isTextureResident(ctx, texId)) {
@@ -173,8 +186,12 @@ __device__ inline bool tex2DLod(const DeviceContext& ctx,
 //=============================================================================
 // These mirror the demandLoading:: device API used by OptiX Toolkit clients, so renderer code can
 // keep one call shape for both backends. Deliberate differences from the OptiX Toolkit:
-// - Only sampler pages (page < maxTextures) exist. Base-color pages are not published, so a
-//   page at or above maxTextures returns 0 with *valid == false and records no request.
+// - Only sampler pages (page < maxTextures) exist. Base-color pages are not published.
+//   pagingMapOrRequest() has no sample to return, so for a page at or above maxTextures (an id
+//   that no texture has) it returns 0 with *valid == false and records no request. The OptiX
+//   Toolkit does not compare the page with a limit.
+// - A lookup with an id that no texture has returns zero and says "resident". See the rule at
+//   "Main Texture Sampling Functions".
 // - A resident sampler means the whole mip chain is resident (mipTailFirstLevel == 0).
 // - Filtering is the hardware sampler's; no software cubic or anisotropic filtering is applied.
 
@@ -330,9 +347,18 @@ __device__ __forceinline__ float4 sampleCubic(hipTextureObject_t texture, int te
 /// filterMode uses the OptiX Toolkit numbering: 2 is bicubic, 3 is smart bicubic (cubic when
 /// magnified, bilinear when minified) and anything else is plain bilinear.
 /// Sets result and returns true if the texture is resident. Otherwise it records a request.
+/// An id that no texture has gives zero and true, with no request (the rule at "Main Texture
+/// Sampling Functions"). The comparison of the id comes first: pagingMapOrRequest() gives the
+/// same answer for such an id and for a texture that is not resident.
+/// A context with textures and with no sampler table is not a context of the loader. This lookup
+/// needs the sampler record, so it then returns defaultColor and false, and records no request.
 __device__ inline bool tex2DCubic(const DeviceContext& ctx, unsigned int textureId, float s, float t,
                                   float2 ddx, float2 ddy, unsigned int filterMode, float4& result,
                                   float4 defaultColor = make_float4(1.0f, 0.0f, 1.0f, 0.0f)) {
+    if (textureId >= ctx.maxTextures) {
+        result = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        return true;
+    }
     bool resident = false;
     const auto* sampler =
         reinterpret_cast<const TextureSampler*>(pagingMapOrRequest(ctx, textureId, &resident));
@@ -364,9 +390,14 @@ __device__ inline Sample tex2DCubic(const DeviceContext& ctx, unsigned int textu
 /// clamp(0.5 + 1.25 (f - 0.5), 0, 1), which has no mixing within 0.1 of a level.
 /// maxAnisotropy is the anisotropy the footprint is computed for (1 is isotropic). An anisotropic
 /// footprint is filtered with up to maxAnisotropy taps along its major axis, like the hardware.
+/// An id that no texture has, and a context with no sampler table: as for tex2DCubic.
 __device__ inline bool tex2DGradLinearMip(const DeviceContext& ctx, unsigned int textureId, float s, float t,
                                           float2 ddx, float2 ddy, float maxAnisotropy, float4& result,
                                           float4 defaultColor = make_float4(1.0f, 0.0f, 1.0f, 0.0f)) {
+    if (textureId >= ctx.maxTextures) {
+        result = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        return true;
+    }
     bool resident = false;
     const auto* sampler =
         reinterpret_cast<const TextureSampler*>(pagingMapOrRequest(ctx, textureId, &resident));
