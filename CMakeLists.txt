@@ -178,14 +178,6 @@ target_link_libraries(hip_demand_texture
 # because the rule of the code object is then a part of both targets.
 add_dependencies(hip_demand_texture hip_demand_texture_kernels)
 
-add_custom_command(TARGET hip_demand_texture POST_BUILD
-    COMMAND ${CMAKE_COMMAND} -E copy_if_different
-        $<TARGET_PROPERTY:hip_demand_texture_kernels,HIP_CODE_OBJECT>
-        $<TARGET_FILE_DIR:hip_demand_texture>/hip_demand_texture_kernels.co
-    COMMENT "Copying request compaction HIP kernel code object"
-    VERBATIM
-)
-
 target_compile_definitions(hip_demand_texture PRIVATE __HIP_PLATFORM_AMD__)
 
 if(WIN32)
@@ -224,20 +216,6 @@ install(TARGETS hip_demand_texture
     ARCHIVE DESTINATION lib
     RUNTIME DESTINATION bin
 )
-
-if(WIN32)
-    install(FILES
-        $<TARGET_PROPERTY:hip_demand_texture_kernels,HIP_CODE_OBJECT>
-        DESTINATION bin
-        RENAME hip_demand_texture_kernels.co
-    )
-else()
-    install(FILES
-        $<TARGET_PROPERTY:hip_demand_texture_kernels,HIP_CODE_OBJECT>
-        DESTINATION lib
-        RENAME hip_demand_texture_kernels.co
-    )
-endif()
 
 install(DIRECTORY include/
     DESTINATION include
