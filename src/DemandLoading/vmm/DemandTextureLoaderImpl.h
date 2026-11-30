@@ -147,6 +147,8 @@ class DemandTextureLoaderImpl : public DemandTextureLoader, NonCopyble
                                             uint32_t                                         numChannels ) override;
     void   launchPrepare( hipStream_t stream, DeviceContext& deviceContext ) override;
     Ticket processRequests( hipStream_t stream, const DeviceContext& deviceContext ) override;
+    void   launchPrepare( hipStream_t stream, DeviceContextBlock& block ) override;
+    Ticket processRequests( hipStream_t stream, const DeviceContextBlock& block ) override;
     Statistics getStatistics() const override;
     void       unloadTexture( uint32_t textureId ) override;
     void       unloadAll() override;
@@ -165,6 +167,9 @@ class DemandTextureLoaderImpl : public DemandTextureLoader, NonCopyble
     uint32_t pendingUnloadCount() const;
     /// Passes whose ticket is not complete.
     uint32_t passesInWork();
+    /// The ticket of the last pass that processRequests() started, also of a call that threw. Null when the loader
+    /// holds no ticket: before the first pass, after abort(), and after passesInWork() removed a complete ticket.
+    std::shared_ptr<TicketImpl> lastPassTicket();
 
   private:
     struct PageRange
@@ -173,6 +178,14 @@ class DemandTextureLoaderImpl : public DemandTextureLoader, NonCopyble
         uint32_t           level     = 0;
         DemandTextureImpl* texture   = nullptr;
     };
+
+    // The work of launchPrepare(). True when it filled the context. False when the loader is aborted: the context
+    // is then as it was.
+    bool prepareLaunch( hipStream_t stream, DeviceContext& deviceContext );
+    // The work of processRequests(). contextOfCaller() gives the context of the launch. It runs after the ticket of
+    // the pass is in the list of the loader, so a pass that it ends with an exception has a complete ticket.
+    template <class ContextOfCaller>
+    Ticket startPass( hipStream_t stream, ContextOfCaller&& contextOfCaller );
 
     Resource           decodeResource( uint32_t resourceId ) const;
     DemandTextureImpl& getTexture( uint32_t textureId );
@@ -348,6 +361,14 @@ class DemandTextureLoaderOwner final : public DemandTextureLoader, NonCopyble
     Ticket processRequests( hipStream_t stream, const DeviceContext& deviceContext ) override
     {
         return loader_->processRequests( stream, deviceContext );
+    }
+    void launchPrepare( hipStream_t stream, DeviceContextBlock& block ) override
+    {
+        loader_->launchPrepare( stream, block );
+    }
+    Ticket processRequests( hipStream_t stream, const DeviceContextBlock& block ) override
+    {
+        return loader_->processRequests( stream, block );
     }
     Statistics getStatistics() const override { return loader_->getStatistics(); }
     void       unloadTexture( uint32_t textureId ) override { loader_->unloadTexture( textureId ); }
