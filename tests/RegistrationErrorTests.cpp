@@ -442,6 +442,42 @@ TEST_F(RegistrationErrors, FailedHandlesNeverSampleOrRequestTextureZeroOnDevice)
     }
 }
 
+TEST_F(RegistrationErrors, DeviceContextLimitIsTheNumberOfRegisteredTextures) {
+    DemandTextureLoader loader(smallOptions(3));
+    ASSERT_EQ(loader.getLastError(), LoaderError::Success);
+    EXPECT_EQ(loader.getDeviceContext().maxTextures, 0u);
+    DeviceContext prepared{};
+    ASSERT_TRUE(loader.launchPrepare(nullptr, prepared));
+    EXPECT_EQ(prepared.maxTextures, 0u);
+
+    // The limit follows a registration with no launchPrepare().
+    const std::array<unsigned char, 4> pixel{63, 127, 191, 255};
+    const auto source = std::make_shared<RegistrationSource>();
+    ASSERT_TRUE(loader.createTextureFromMemory(pixel.data(), 1, 1, 4, singleLevel()).valid);
+    EXPECT_EQ(loader.getDeviceContext().maxTextures, 1u);
+    ASSERT_TRUE(loader.createTexture(source, singleLevel()).valid);
+    EXPECT_EQ(loader.getDeviceContext().maxTextures, 2u);
+
+    // A registration that failed, and a registration that returns an id of before, add no id.
+    expectFailure(loader.createTextureFromMemory(pixel.data(), 0, 1, 4), LoaderError::InvalidParameter);
+    EXPECT_EQ(loader.createTexture(source, singleLevel()).id, 1u);
+    EXPECT_EQ(loader.getDeviceContext().maxTextures, 2u);
+
+    // The loader does not use an id again, so an unload does not move the limit.
+    request(loader, {0u}, 1);
+    loader.unloadTexture(0);
+    EXPECT_EQ(loader.getDeviceContext().maxTextures, 2u);
+    loader.unloadAll();
+    ASSERT_TRUE(loader.launchPrepare(nullptr, prepared));
+    EXPECT_EQ(prepared.maxTextures, 2u);
+
+    // With each id of the capacity registered, the limit is the capacity.
+    ASSERT_TRUE(loader.createTextureFromMemory(pixel.data(), 1, 1, 4, singleLevel()).valid);
+    expectFailure(loader.createTextureFromMemory(pixel.data(), 1, 1, 4), LoaderError::MaxTexturesExceeded);
+    EXPECT_EQ(loader.getDeviceContext().maxTextures, 3u);
+    EXPECT_EQ(loader.getDeviceContext().maxRequests, 8u);
+}
+
 TEST_F(RegistrationErrors, ConcurrentRegistrationDeduplicatesAndExhaustsExactly) {
     DemandTextureLoader loader(smallOptions(7));
     auto source = std::make_shared<RegistrationSource>();

@@ -124,7 +124,10 @@ public:
         return context.samplers != nullptr;
     }
 
-    // Get device context to pass to kernel
+    // Get device context to pass to kernel.
+    // DeviceContext::maxTextures is the number of textures that are registered at this call, not
+    // LoaderOptions::maxTextures. On the device, an id at or above that number is an id that no
+    // texture has. Get the context again after a registration.
     DeviceContext getDeviceContext() const;
 
     // Process texture requests after kernel launch using the provided device context
