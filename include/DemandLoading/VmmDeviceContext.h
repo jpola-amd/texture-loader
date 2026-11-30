@@ -5,10 +5,13 @@
 /// @note Requires the HIP headers. DeviceContext.h, the context of the hardware-texture loader, does not: an
 /// application may include that one where HIP's vector types cannot be declared.
 
+#include "DeviceContextBlock.h"
+
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <hip/hip_runtime.h>
+#include <type_traits>
 
 #if defined( __HIPCC__ )
 #define HIP_DEMAND_INLINE __device__ __forceinline__
@@ -262,5 +265,23 @@ struct DeviceContext
     size_t                        pageSize          = 0;
     bool                          requestIfResident = false;
 };
+
+// A DeviceContextBlock holds this context at its offset 16. matches() compares with the size of contextBytesOf().
+static_assert( sizeof( DeviceContext ) == contextBytesOf( Backend::Vmm ),
+               "vmm::DeviceContext has another size: correct contextBytesOf() in DeviceContextBlock.h" );
+static_assert( sizeof( DeviceContext ) <= sizeof( DeviceContextBlock::context )
+                   && offsetof( DeviceContextBlock, context ) % alignof( DeviceContext ) == 0
+                   && alignof( DeviceContext ) <= alignof( DeviceContextBlock ),
+               "vmm::DeviceContext must fit into the context bytes of DeviceContextBlock, at its alignment" );
+static_assert( std::is_trivially_copyable<DeviceContext>::value,
+               "A DeviceContextBlock holds vmm::DeviceContext as bytes" );
+
+/// The context of the VMM loader that a block holds: a cast of the bytes at offset 16.
+/// The function does no check. The host makes sure of the block before the launch, with
+/// matches( block, Backend::Vmm ).
+HIP_DEMAND_INLINE const DeviceContext& deviceContext( const DeviceContextBlock& block )
+{
+    return *reinterpret_cast<const DeviceContext*>( block.context );
+}
 
 }  // namespace hip_demand::vmm

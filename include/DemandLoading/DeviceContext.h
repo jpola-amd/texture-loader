@@ -4,8 +4,11 @@
 /// @brief Device context for GPU texture sampling.
 /// @note No HIP headers required. This header uses platform-agnostic types.
 
+#include <cstddef>
 #include <cstdint>
+#include <type_traits>
 
+#include "DemandLoading/DeviceContextBlock.h"
 #include "DemandLoading/TextureSampler.h"
 
 namespace hip_demand {
@@ -28,5 +31,26 @@ struct DeviceContext {
     // Entry N is valid only while the resident flag for texture N is set.
     TextureSampler* samplers;     // Array of maxTextures sampler records
 };
+
+// A DeviceContextBlock holds this context at its offset 16. matches() compares with the size of contextBytesOf().
+static_assert( sizeof( DeviceContext ) == contextBytesOf( Backend::HardwareTextures ),
+               "DeviceContext has another size: correct contextBytesOf() in DeviceContextBlock.h" );
+static_assert( sizeof( DeviceContext ) <= sizeof( DeviceContextBlock::context )
+                   && offsetof( DeviceContextBlock, context ) % alignof( DeviceContext ) == 0
+                   && alignof( DeviceContext ) <= alignof( DeviceContextBlock ),
+               "DeviceContext must fit into the context bytes of DeviceContextBlock, at its alignment" );
+static_assert( std::is_trivially_copyable<DeviceContext>::value, "A DeviceContextBlock holds DeviceContext as bytes" );
+
+/// The context of the hardware-texture loader that a block holds: a cast of the bytes at offset 16.
+/// The function does no check. The host makes sure of the block before the launch, with
+/// matches( block, Backend::HardwareTextures ).
+#if defined( __clang__ ) && defined( __HIP__ )
+// Device code of HIP calls this function. The attributes need no HIP header.
+__attribute__( ( host ) ) __attribute__( ( device ) ) __attribute__( ( always_inline ) )
+#endif
+inline const DeviceContext& deviceContext( const DeviceContextBlock& block )
+{
+    return *reinterpret_cast<const DeviceContext*>( block.context );
+}
 
 } // namespace hip_demand

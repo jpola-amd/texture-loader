@@ -79,6 +79,7 @@ hip_add_executable(
             ${PROJECT_SOURCE_DIR}/include/DemandLoading/VmmTextureSampling.h
             ${PROJECT_SOURCE_DIR}/include/DemandLoading/SrgbDecoding.h
             ${PROJECT_SOURCE_DIR}/include/DemandLoading/DeviceContext.h
+            ${PROJECT_SOURCE_DIR}/include/DemandLoading/DeviceContextBlock.h
             ${PROJECT_SOURCE_DIR}/include/DemandLoading/VmmDeviceContext.h
             ${PROJECT_SOURCE_DIR}/include/DemandLoading/LinearMipFootprint.h
             ${PROJECT_SOURCE_DIR}/include/DemandLoading/CubicFilter.h
@@ -111,6 +112,7 @@ add_custom_command(OUTPUT "${shared_contract_kernel_CODE_OBJECT}" APPEND
     DEPENDS ContractDeviceTestData.h
             "${PROJECT_SOURCE_DIR}/include/DemandLoading/Contracts.h"
             "${PROJECT_SOURCE_DIR}/include/DemandLoading/DeviceContext.h"
+            "${PROJECT_SOURCE_DIR}/include/DemandLoading/DeviceContextBlock.h"
             "${PROJECT_SOURCE_DIR}/include/DemandLoading/TextureSampler.h"
             "${PROJECT_SOURCE_DIR}/include/DemandLoading/TextureSampling.h"
             "${PROJECT_SOURCE_DIR}/include/DemandLoading/CubicFilter.h"
@@ -129,6 +131,7 @@ hip_add_executable(
 add_custom_command(OUTPUT "${texture_sampling_kernel_CODE_OBJECT}" APPEND
     DEPENDS TextureSamplingTestData.h
             "${PROJECT_SOURCE_DIR}/include/DemandLoading/DeviceContext.h"
+            "${PROJECT_SOURCE_DIR}/include/DemandLoading/DeviceContextBlock.h"
             "${PROJECT_SOURCE_DIR}/include/DemandLoading/TextureSampler.h"
             "${PROJECT_SOURCE_DIR}/include/DemandLoading/TextureSampling.h"
             "${PROJECT_SOURCE_DIR}/include/DemandLoading/CubicFilter.h"
