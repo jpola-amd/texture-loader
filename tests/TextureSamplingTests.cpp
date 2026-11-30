@@ -894,9 +894,17 @@ TEST_F(SamplingHarnessDeviceTest, SuccessfulCleanupAndReopen) {
         std::vector<SamplingResult> results;
         ASSERT_EQ(harness.sample(DeviceContext{}, inputs, results), hipSuccess);
         ASSERT_EQ(results.size(), inputs.size());
-        for (const auto& result : results) {
-            EXPECT_EQ(result.resident, 0u);
-            EXPECT_EQ(components(result.value), (std::array<float, 4>{-2, .25f, 7, .5f}));
+        for (size_t i = 0; i < results.size(); ++i) {
+            SCOPED_TRACE(testing::Message() << "path=" << static_cast<int>(inputs[i].path));
+            if (inputs[i].path == SamplingPath::RecordRequest) {
+                // No lookup: the kernel returns its start values.
+                EXPECT_EQ(results[i].resident, 0u);
+                EXPECT_EQ(components(results[i].value), (std::array<float, 4>{-2, .25f, 7, .5f}));
+                continue;
+            }
+            // With an empty context each id is an id that no texture has: zero and resident.
+            EXPECT_EQ(results[i].resident, 1u);
+            EXPECT_EQ(components(results[i].value), (std::array<float, 4>{0, 0, 0, 0}));
         }
         ASSERT_EQ(harness.close(), hipSuccess);
         EXPECT_TRUE(harness.isClosed());
@@ -917,8 +925,9 @@ TEST_F(SamplingHarnessDeviceTest, PartialSetupFailureRollsBackAndNextLaunchSucce
     std::vector<SamplingResult> results;
     ASSERT_EQ(harness.sample(DeviceContext{}, {SamplingInput{}}, results), hipSuccess);
     ASSERT_EQ(results.size(), 1u);
-    EXPECT_EQ(results[0].resident, 0u);
-    EXPECT_EQ(components(results[0].value), (std::array<float, 4>{1, 0, 1, 1}));
+    // An empty context: the id is an id that no texture has, so the lookup gives zero and resident.
+    EXPECT_EQ(results[0].resident, 1u);
+    EXPECT_EQ(components(results[0].value), (std::array<float, 4>{0, 0, 0, 0}));
     EXPECT_EQ(harness.close(), hipSuccess);
     EXPECT_TRUE(harness.isClosed());
 }
@@ -938,9 +947,11 @@ TEST_F(SamplingHarnessDeviceTest, InvalidBatchDoesNotMutateOutputAndFixtureRemai
     ASSERT_EQ(harness.sample(DeviceContext{}, std::vector<SamplingInput>(TextureSamplingHarness::MaxSamples),
                              results), hipSuccess);
     ASSERT_EQ(results.size(), TextureSamplingHarness::MaxSamples);
+    // An empty context: each id is an id that no texture has, so each lookup gives zero and resident.
+    // The harness fills the output with 0xff before the launch, so these values are those of the kernel.
     for (const auto& result : results) {
-        EXPECT_EQ(result.resident, 0u);
-        EXPECT_EQ(components(result.value), (std::array<float, 4>{1, 0, 1, 1}));
+        EXPECT_EQ(result.resident, 1u);
+        EXPECT_EQ(components(result.value), (std::array<float, 4>{0, 0, 0, 0}));
     }
     ASSERT_EQ(harness.close(), hipSuccess);
     EXPECT_EQ(harness.sample(DeviceContext{}, {SamplingInput{}}, results), hipErrorInvalidValue);

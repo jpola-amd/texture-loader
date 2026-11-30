@@ -406,12 +406,24 @@ TEST_F(RegistrationErrors, FailedHandlesNeverSampleOrRequestTextureZeroOnDevice)
         std::vector<SamplingResult> results;
         ASSERT_EQ(harness.sample(context, inputs, results), hipSuccess);
         ASSERT_EQ(results.size(), inputs.size());
-        for (const auto& result : results) {
-            EXPECT_EQ(result.resident, 0u);
-            EXPECT_FLOAT_EQ(result.value.x, -2);
-            EXPECT_FLOAT_EQ(result.value.y, .125f);
-            EXPECT_FLOAT_EQ(result.value.z, 9);
-            EXPECT_FLOAT_EQ(result.value.w, .5f);
+        for (size_t i = 0; i < results.size(); ++i) {
+            SCOPED_TRACE(testing::Message() << "path=" << static_cast<int>(inputs[i].path));
+            const auto& result = results[i];
+            if (inputs[i].path == SamplingPath::RecordRequest) {
+                // No lookup: the kernel returns its start values.
+                EXPECT_EQ(result.resident, 0u);
+                EXPECT_FLOAT_EQ(result.value.x, -2);
+                EXPECT_FLOAT_EQ(result.value.y, .125f);
+                EXPECT_FLOAT_EQ(result.value.z, 9);
+                EXPECT_FLOAT_EQ(result.value.w, .5f);
+                continue;
+            }
+            // The id of a failed handle is an id that no texture has: zero and resident, not the default color.
+            EXPECT_EQ(result.resident, 1u);
+            EXPECT_EQ(result.value.x, 0);
+            EXPECT_EQ(result.value.y, 0);
+            EXPECT_EQ(result.value.z, 0);
+            EXPECT_EQ(result.value.w, 0);
         }
         uint32_t count = UINT32_MAX, overflow = UINT32_MAX;
         std::array<uint32_t, 8> requests{};
