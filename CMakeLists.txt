@@ -95,6 +95,7 @@ set(TEXTURE_LOADER_HEADERS
     src/DemandLoading/Internal/Utils.h
     src/DemandLoading/vmm/DemandTextureLoaderImpl.h
     src/DemandLoading/vmm/HipEventPool.h
+    src/DemandLoading/vmm/KernelsCodeObject.h
     src/DemandLoading/vmm/Lru.h
     src/DemandLoading/vmm/PageSystem.h
     src/DemandLoading/vmm/PinnedUploadPool.h
