@@ -3,6 +3,7 @@
 
 #include "VmmLoaderTestUtils.h"
 #include <stdexcept>
+#include <type_traits>
 
 namespace hip_demand::vmm::test {
 
@@ -16,6 +17,10 @@ std::shared_ptr<TestImage> image1024( uint32_t numChannels = 1, uint32_t numMipL
 {
     return std::make_shared<TestImage>( 1024, 1024, numMipLevels, true, 0xAA, numChannels );
 }
+
+// Names the type that a member function returns. For decltype() only: the function has no body.
+template <typename Result, typename Class, typename... Arguments>
+Result returnTypeOf( Result ( Class::* )( Arguments... ) );
 
 }  // namespace
 
@@ -62,6 +67,37 @@ TEST_F( VmmTextureTest, TexturesGetSequentialIds )
     for( uint32_t i = 0; i < options_.maxTextures; ++i )
         EXPECT_EQ( loader_->createTexture( image1024(), TextureDescriptor{} ), i );
     EXPECT_EQ( loader_->getStatistics().numTextures, options_.maxTextures );
+}
+
+// The two functions return the id, and no object that the caller must ask for the id.
+static_assert( std::is_same_v<decltype( returnTypeOf( &DemandTextureLoader::createTexture ) ), uint32_t> );
+static_assert( std::is_same_v<decltype( returnTypeOf( &DemandTextureLoader::createUdimTexture ) ), uint32_t> );
+
+TEST_F( VmmTextureTest, EachCallThatReturnsUsesTheNextIds )
+{
+    createLoader( defaultOptions() );
+    const auto image = image1024();
+    EXPECT_EQ( loader_->createTexture( image, TextureDescriptor{} ), 0u );
+    // The same image source again gets a new id.
+    EXPECT_EQ( loader_->createTexture( image, TextureDescriptor{} ), 1u );
+    // A call that throws uses no id.
+    EXPECT_THROW( loader_->createTexture( nullptr, TextureDescriptor{} ), std::invalid_argument );
+
+    // A grid returns the id of its first entry. Each entry takes one id, also an empty cell.
+    const std::vector<std::shared_ptr<ImageSource>> cells{ image, nullptr, nullptr, image };
+    const uint32_t grid = loader_->createUdimTexture( cells, std::vector<TextureDescriptor>( 4 ), 2, 2 );
+    EXPECT_EQ( grid, 2u );
+    const uint32_t last = loader_->createTexture( image, TextureDescriptor{} );
+    EXPECT_EQ( last, 6u );
+    // The statistics do not count the two empty cells.
+    EXPECT_EQ( loader_->getStatistics().numTextures, 5u );
+
+    // The device has the same ids: the last entry of the grid, and the texture after the grid.
+    requestResources( { textureInfoResourceId( grid + 3 ), textureInfoResourceId( last ) } );
+    EXPECT_TRUE( readTextureInfo( grid + 3 ).isLoaded() );
+    EXPECT_EQ( readTextureInfo( grid + 3 ).udimStartTexture, grid );
+    EXPECT_TRUE( readTextureInfo( last ).isLoaded() );
+    EXPECT_FALSE( readTextureInfo( last ).isUdim() );
 }
 
 TEST_F( VmmTextureTest, NullImageIsRejected )
