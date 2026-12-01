@@ -36,10 +36,10 @@ public:
     Impl& operator=(const Impl&) = delete;
 
     // Public API implementations
-    TextureHandle createTexture(const std::string& filename, const TextureDesc& desc);
-    TextureHandle createTexture(std::shared_ptr<ImageSource> imageSource, const TextureDesc& desc);
-    TextureHandle createTextureFromMemory(const void* data, int width, int height,
-                                         int channels, const TextureDesc& desc);
+    uint32_t createTexture(const std::string& filename, const TextureDesc& desc);
+    uint32_t createTexture(std::shared_ptr<ImageSource> imageSource, const TextureDesc& desc);
+    uint32_t createTextureFromMemory(const void* data, int width, int height,
+                                     int channels, const TextureDesc& desc);
     void launchPrepare(hipStream_t stream);
     DeviceContext getDeviceContext() const;
     void launchPrepare(hipStream_t stream, DeviceContextBlock& block);
@@ -50,7 +50,6 @@ public:
     size_t getTotalTextureMemory() const;
     size_t getRequestCount() const;
     bool hadRequestOverflow() const;
-    LoaderError getLastError() const;
     void enableEviction(bool enable);
     void setMaxTextureMemory(size_t bytes);
     size_t getMaxTextureMemory() const;
@@ -61,10 +60,11 @@ public:
     bool isAborted() const;
 
 private:
-    LoaderError initialize();
-    TextureHandle registrationFailure(LoaderError error);
-    TextureHandle commitRegistration(internal::TextureMetadata&& info,
-                                     unsigned long long contentHash = 0);
+    void initialize();
+    void releaseResources() noexcept;
+    void requireFreeId() const;
+    uint32_t commitRegistration(internal::TextureMetadata&& info,
+                                unsigned long long contentHash = 0);
     bool cleanupTextureResources(internal::TextureMetadata& info);
     // RAII guard for async operations
     struct AsyncGuard {
@@ -81,12 +81,13 @@ private:
 
     // Core loading/unloading
     bool loadTexture(uint32_t texId);
-    bool loadTextureThreadSafe(uint32_t texId);
-    void destroyTexture(uint32_t texId);
+    bool destroyTexture(uint32_t texId, bool report = true);
     void evictIfNeeded(size_t requiredMemory);
+    void reportLoadFailureOnce(uint32_t texId, const char* message) noexcept;
+    void reportLoadFailureLocked(uint32_t texId, const char* message);
 
     // Request processing
-    size_t processRequestsHost(uint32_t requestCount, const uint32_t* requests);
+    size_t processRequestsHost(uint32_t requestCount, const uint32_t* requests, bool callerThread);
 
     // Mipmap generation
     bool generateMipLevels(hipMipmappedArray_t mipmapArray, const internal::ImageData& baseImage,
@@ -95,7 +96,6 @@ private:
     // Configuration
     LoaderOptions options_;
     internal::HipCalls hipCalls_;
-    LoaderError initializationError_ = LoaderError::HipError;
     int device_;
     bool deviceKnown_ = false;
     mutable std::mutex mutex_;
@@ -153,7 +153,9 @@ private:
     // HIP event pool for async operations
     std::unique_ptr<internal::HipEventPool> hipEventPool_;
 
-    std::atomic<LoaderError> lastError_{LoaderError::Success};
+    // unloadTexture() and updateEvictionPriority() log the first id that no texture has (requires mutex_)
+    bool unknownUnloadIdReported_ = false;
+    bool unknownPriorityIdReported_ = false;
 
     // Mipmap capability detection (requires mutex_)
     bool mipmapsSupportChecked_ = false;

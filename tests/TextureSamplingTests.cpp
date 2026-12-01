@@ -80,15 +80,14 @@ protected:
         LoaderTestFixture::TearDown();
     }
     void requestAndLoad(const std::shared_ptr<TypedImageSource>& source, const TextureDesc& desc,
-                        TextureHandle& handle, hipTextureObject_t& texture) {
+                        uint32_t& handle, hipTextureObject_t& texture) {
         handle = loader_->createTexture(source, desc);
-        ASSERT_TRUE(handle.valid) << static_cast<int>(handle.error);
-        ASSERT_EQ(handle.error, LoaderError::Success);
+        ASSERT_NE(handle, InvalidTextureId);
         loader_->launchPrepare();
         ASSERT_EQ(hipDeviceSynchronize(), hipSuccess);
         const auto context = loader_->getDeviceContext();
         std::vector<SamplingResult> miss;
-        ASSERT_EQ(harness_.sample(context, {inputFor(handle.id, SamplingPath::Implicit, .5f, .5f)}, miss),
+        ASSERT_EQ(harness_.sample(context, {inputFor(handle, SamplingPath::Implicit, .5f, .5f)}, miss),
                   hipSuccess);
         ASSERT_EQ(miss.size(), 1u);
         EXPECT_EQ(miss[0].resident, 0u);
@@ -96,10 +95,10 @@ protected:
         uint32_t requests = 0;
         ASSERT_EQ(hipMemcpy(&requests, context.requestCount, sizeof(requests), hipMemcpyDeviceToHost), hipSuccess);
         ASSERT_EQ(requests, 1u);
-        ASSERT_EQ(loader_->processRequests(nullptr, context), 1u) << static_cast<int>(loader_->getLastError());
+        ASSERT_EQ(loader_->processRequests(nullptr, context), 1u);
         loader_->launchPrepare();
         ASSERT_EQ(hipDeviceSynchronize(), hipSuccess);
-        ASSERT_EQ(hipMemcpy(&texture, context.textures + handle.id, sizeof(texture), hipMemcpyDeviceToHost),
+        ASSERT_EQ(hipMemcpy(&texture, context.textures + handle, sizeof(texture), hipMemcpyDeviceToHost),
                   hipSuccess);
         ASSERT_NE(texture, hipTextureObject_t{});
     }
@@ -169,18 +168,18 @@ TEST_P(LegacyTextureSamplingTest, AuthoredMipExplicitLodAndGradient) {
     desc.generateMipmaps = true;
     desc.filterMode = hipFilterModeLinear;
     desc.mipmapFilterMode = hipFilterModeLinear; // Qualify current linear mode, not item 02.
-    TextureHandle handle;
+    uint32_t handle = InvalidTextureId;
     hipTextureObject_t texture{};
     ASSERT_NO_FATAL_FAILURE(requestAndLoad(source, desc, handle, texture));
     ASSERT_NO_FATAL_FAILURE(verifyStorage(*source, texture, true));
     EXPECT_EQ(source->readLevels, (std::vector<unsigned int>{0, 1, 2, 3}));
     EXPECT_EQ(source->baseColorReads, 0u);
 
-    std::vector<SamplingInput> inputs{inputFor(handle.id, SamplingPath::Implicit, .5f, .5f)};
+    std::vector<SamplingInput> inputs{inputFor(handle, SamplingPath::Implicit, .5f, .5f)};
     for (float lod : {-2.f, 0.f, .25f, .5f, 1.f, 1.5f, 2.f, 2.5f, 3.f, 5.f})
-        inputs.push_back(inputFor(handle.id, SamplingPath::Lod, .5f, .5f, lod));
+        inputs.push_back(inputFor(handle, SamplingPath::Lod, .5f, .5f, lod));
     for (float lod : {0.f, .5f, 1.f, 1.5f, 2.f, 2.5f, 3.f}) {
-        auto input = inputFor(handle.id, SamplingPath::Gradient, .5f, .5f, lod);
+        auto input = inputFor(handle, SamplingPath::Gradient, .5f, .5f, lod);
         input.ddx = {std::exp2(lod) / source->info.width, 0};
         input.ddy = {0, std::exp2(lod) / source->info.height};
         inputs.push_back(input);
@@ -234,7 +233,7 @@ TEST_P(LegacyTextureSamplingTest, SingleLevelPointWrapPreservesSpatialPixels) {
     TextureDesc desc;
     desc.generateMipmaps = false;
     desc.filterMode = hipFilterModePoint;
-    TextureHandle handle;
+    uint32_t handle = InvalidTextureId;
     hipTextureObject_t texture{};
     ASSERT_NO_FATAL_FAILURE(requestAndLoad(source, desc, handle, texture));
     ASSERT_NO_FATAL_FAILURE(verifyStorage(*source, texture, false));
@@ -245,7 +244,7 @@ TEST_P(LegacyTextureSamplingTest, SingleLevelPointWrapPreservesSpatialPixels) {
         for (float offset : {-1.f, 0.f, 1.f}) {
             for (unsigned int y = 0; y < 4; ++y) {
                 for (unsigned int x = 0; x < 4; ++x) {
-                    auto input = inputFor(handle.id, path, (x + .5f) / 4 + offset,
+                    auto input = inputFor(handle, path, (x + .5f) / 4 + offset,
                                           (y + .5f) / 4 - offset, 3);
                     input.ddx = {.5f, 0};
                     input.ddy = {0, .5f};
@@ -267,7 +266,7 @@ TEST_P(LegacyTextureSamplingTest, SingleLevelPointWrapPreservesSpatialPixels) {
 TEST_P(LegacyTextureSamplingTest, NativeExplicitLodMatchesLoaderWrapper) {
     auto source = std::make_shared<TypedImageSource>(makeAuthoredMipSource(GetParam()));
     TextureDesc desc;
-    TextureHandle handle;
+    uint32_t handle = InvalidTextureId;
     hipTextureObject_t texture{};
     ASSERT_NO_FATAL_FAILURE(requestAndLoad(source, desc, handle, texture));
     ASSERT_NO_FATAL_FAILURE(verifyStorage(*source, texture, true));
@@ -299,7 +298,7 @@ TEST_P(LegacyTextureSamplingTest, NativeExplicitLodMatchesLoaderWrapper) {
     context.textures = native.table;
     std::vector<SamplingInput> inputs;
     for (float lod : {0.f, .25f, .5f, .75f, 1.f, 1.25f, 2.25f, 3.f})
-        inputs.push_back(inputFor(handle.id, SamplingPath::Lod, .5f, .5f, lod));
+        inputs.push_back(inputFor(handle, SamplingPath::Lod, .5f, .5f, lod));
     std::vector<SamplingResult> wrapped, direct;
     ASSERT_EQ(harness_.sample(loader_->getDeviceContext(), inputs, wrapped), hipSuccess);
     for (auto& input : inputs) {
@@ -317,7 +316,7 @@ TEST_P(LegacyTextureSamplingTest, NativeExplicitLodMatchesLoaderWrapper) {
 
 TEST_P(LegacyTextureSamplingTest, NativeMipWeightSweepDiagnostics) {
     auto source = std::make_shared<TypedImageSource>(makeAuthoredMipSource(GetParam()));
-    TextureHandle handle;
+    uint32_t handle = InvalidTextureId;
     hipTextureObject_t texture{};
     ASSERT_NO_FATAL_FAILURE(requestAndLoad(source, TextureDesc{}, handle, texture));
     ASSERT_NO_FATAL_FAILURE(verifyStorage(*source, texture, true));
@@ -439,7 +438,7 @@ TEST_P(LegacyTextureSamplingTest, SingleLevelLinearWrapPreservesBoundaryInterpol
     TextureDesc desc;
     desc.generateMipmaps = false;
     desc.filterMode = hipFilterModeLinear;
-    TextureHandle handle;
+    uint32_t handle = InvalidTextureId;
     hipTextureObject_t texture{};
     ASSERT_NO_FATAL_FAILURE(requestAndLoad(source, desc, handle, texture));
     ASSERT_NO_FATAL_FAILURE(verifyStorage(*source, texture, false));
@@ -451,7 +450,7 @@ TEST_P(LegacyTextureSamplingTest, SingleLevelLinearWrapPreservesBoundaryInterpol
     std::vector<SamplingInput> inputs;
     for (SamplingPath path : {SamplingPath::Implicit, SamplingPath::Lod, SamplingPath::Gradient}) {
         for (const auto& uv : coordinates) {
-            auto input = inputFor(handle.id, path, uv[0], uv[1], 2.5f);
+            auto input = inputFor(handle, path, uv[0], uv[1], 2.5f);
             input.ddx = {.5f, 0};
             input.ddy = {0, .5f};
             inputs.push_back(input);
@@ -580,7 +579,7 @@ TEST_P(MipFilteringTest, GeneratedByteRoundingKeepsSpatialAndMipModesIndependent
         reference.mipPixels.push_back(image.bytes);
     }
     const auto desc = descriptor();
-    TextureHandle handle;
+    uint32_t handle = InvalidTextureId;
     hipTextureObject_t texture{};
     ASSERT_NO_FATAL_FAILURE(requestAndLoad(source, desc, handle, texture));
     ASSERT_NO_FATAL_FAILURE(verifyStorage(reference, texture, true));
@@ -594,7 +593,7 @@ TEST_P(MipFilteringTest, GeneratedByteRoundingKeepsSpatialAndMipModesIndependent
     for (float lod : lods) {
         for (float u : {-.125f, .1875f, .5f, .875f, 1.125f}) {
             for (float v : {.25f, .5625f}) {
-                inputs.push_back(inputFor(handle.id, SamplingPath::Lod, u, v, lod));
+                inputs.push_back(inputFor(handle, SamplingPath::Lod, u, v, lod));
                 const auto lower = static_cast<unsigned int>(std::floor(lod + (point ? .5f : 0)));
                 const auto upper = point ? lower : std::min(lower + 1, reference.info.numMipLevels - 1);
                 const float fraction = point ? 0 : lod - lower;
@@ -627,19 +626,19 @@ TEST_P(MipFilteringTest, AuthoredChainSamplerStateAndReload) {
         uint32_t registeredId = InvalidTextureId;
         for (unsigned int pass = 0; pass < 3; ++pass) {
             SCOPED_TRACE(testing::Message() << "limit=" << limit << " pass=" << pass);
-            TextureHandle handle;
+            uint32_t handle = InvalidTextureId;
             hipTextureObject_t texture{};
             ASSERT_NO_FATAL_FAILURE(requestAndLoad(source, desc, handle, texture));
             if (pass == 0)
-                registeredId = handle.id;
-            EXPECT_EQ(handle.id, registeredId);
+                registeredId = handle;
+            EXPECT_EQ(handle, registeredId);
             ASSERT_NO_FATAL_FAILURE(verifyStorage(*source, texture, true, levels));
             ASSERT_NO_FATAL_FAILURE(verifySampler(texture, desc, levels));
             std::vector<SamplingInput> inputs;
             for (unsigned int level = 0; level < levels; ++level)
-                inputs.push_back(inputFor(handle.id, SamplingPath::Lod, .5f, .5f, float(level)));
-            inputs.push_back(inputFor(handle.id, SamplingPath::Lod, .5f, .5f, -2));
-            inputs.push_back(inputFor(handle.id, SamplingPath::Lod, .5f, .5f, 6));
+                inputs.push_back(inputFor(handle, SamplingPath::Lod, .5f, .5f, float(level)));
+            inputs.push_back(inputFor(handle, SamplingPath::Lod, .5f, .5f, -2));
+            inputs.push_back(inputFor(handle, SamplingPath::Lod, .5f, .5f, 6));
             std::vector<SamplingResult> results;
             ASSERT_EQ(harness_.sample(loader_->getDeviceContext(), inputs, results), hipSuccess);
             ASSERT_NO_FATAL_FAILURE(checkSamples(*source, desc, inputs, results, levels));
@@ -649,7 +648,7 @@ TEST_P(MipFilteringTest, AuthoredChainSamplerStateAndReload) {
                     expectedReads.push_back(level);
             EXPECT_EQ(source->readLevels, expectedReads);
             EXPECT_EQ(source->baseColorReads, 0u);
-            loader_->unloadTexture(handle.id);
+            loader_->unloadTexture(handle);
             EXPECT_EQ(loader_->getTotalTextureMemory(), 0u);
             EXPECT_EQ(loader_->getResidentTextureCount(), 0u);
         }
@@ -659,16 +658,16 @@ TEST_P(MipFilteringTest, AuthoredChainSamplerStateAndReload) {
 TEST_P(MipFilteringTest, ExplicitSelectionTransitionsAndClamps) {
     auto source = std::make_shared<TypedImageSource>(makeFilteringMipSource());
     const auto desc = descriptor();
-    TextureHandle handle;
+    uint32_t handle = InvalidTextureId;
     hipTextureObject_t texture{};
     ASSERT_NO_FATAL_FAILURE(requestAndLoad(source, desc, handle, texture));
     ASSERT_NO_FATAL_FAILURE(verifyStorage(*source, texture, true));
     std::vector<SamplingInput> inputs;
     for (float lod : {-2.f, 0.f, 4.f, 6.f})
-        inputs.push_back(inputFor(handle.id, SamplingPath::Lod, .5f, .5f, lod));
+        inputs.push_back(inputFor(handle, SamplingPath::Lod, .5f, .5f, lod));
     for (unsigned int level = 0; level < 4; ++level)
         for (float fraction : {0.f, .25f, .5f - 1.f/64, .5f + 1.f/64, .75f, 1.f - 1.f/64})
-            inputs.push_back(inputFor(handle.id, SamplingPath::Lod, .5f, .5f, level + fraction));
+            inputs.push_back(inputFor(handle, SamplingPath::Lod, .5f, .5f, level + fraction));
     std::vector<SamplingResult> results;
     ASSERT_EQ(harness_.sample(loader_->getDeviceContext(), inputs, results), hipSuccess);
     checkSamples(*source, desc, inputs, results);
@@ -678,13 +677,13 @@ TEST_P(MipFilteringTest, ExplicitSelectionTransitionsAndClamps) {
 TEST_P(MipFilteringTest, HalfwayTiesAreCharacterizedSeparately) {
     auto source = std::make_shared<TypedImageSource>(makeFilteringMipSource());
     const auto desc = descriptor();
-    TextureHandle handle;
+    uint32_t handle = InvalidTextureId;
     hipTextureObject_t texture{};
     ASSERT_NO_FATAL_FAILURE(requestAndLoad(source, desc, handle, texture));
     ASSERT_NO_FATAL_FAILURE(verifyStorage(*source, texture, true));
     std::vector<SamplingInput> inputs;
     for (unsigned int level = 0; level < 4; ++level)
-        inputs.push_back(inputFor(handle.id, SamplingPath::Lod, .5f, .5f, level + .5f));
+        inputs.push_back(inputFor(handle, SamplingPath::Lod, .5f, .5f, level + .5f));
     std::vector<SamplingResult> results;
     ASSERT_EQ(harness_.sample(loader_->getDeviceContext(), inputs, results), hipSuccess);
     if (desc.mipmapFilterMode == hipFilterModeLinear) {
@@ -714,7 +713,7 @@ TEST_P(MipFilteringTest, NonconstantSpatialAndMipModesAreIndependent) {
         auto source = std::make_shared<TypedImageSource>(makeFilteringMipSource(16, 16, true));
         auto desc = descriptor();
         desc.addressMode[0] = desc.addressMode[1] = address;
-        TextureHandle handle;
+        uint32_t handle = InvalidTextureId;
         hipTextureObject_t texture{};
         ASSERT_NO_FATAL_FAILURE(requestAndLoad(source, desc, handle, texture));
         ASSERT_NO_FATAL_FAILURE(verifyStorage(*source, texture, true));
@@ -723,11 +722,11 @@ TEST_P(MipFilteringTest, NonconstantSpatialAndMipModesAreIndependent) {
         for (float lod : {0.f, .25f, .75f, 1.f, 1.25f, 1.75f, 2.f, 2.25f, 2.75f, 3.f, 4.f})
             for (const auto& uv : {std::array<float, 2>{0, 0}, {1, 1}, {-.03125f, .375f},
                                    {1.03125f, .375f}, {.1875f, .375f}, {.375f, .1875f}})
-                inputs.push_back(inputFor(handle.id, SamplingPath::Lod, uv[0], uv[1], lod));
+                inputs.push_back(inputFor(handle, SamplingPath::Lod, uv[0], uv[1], lod));
         std::vector<SamplingResult> results;
         ASSERT_EQ(harness_.sample(loader_->getDeviceContext(), inputs, results), hipSuccess);
         checkSamples(*source, desc, inputs, results);
-        loader_->unloadTexture(handle.id);
+        loader_->unloadTexture(handle);
         EXPECT_EQ(loader_->getTotalTextureMemory(), 0u);
     }
     reportKnownIssue();
@@ -738,7 +737,7 @@ TEST_P(MipFilteringTest, IsotropicGradientsMatchOriginalLodAcrossShapesAndAxes) 
                                    {16, 1}, {1, 16}, {19, 1}, {1, 19}}) {
         auto source = std::make_shared<TypedImageSource>(makeFilteringMipSource(dimensions[0], dimensions[1]));
         const auto desc = descriptor();
-        TextureHandle handle;
+        uint32_t handle = InvalidTextureId;
         hipTextureObject_t texture{};
         ASSERT_NO_FATAL_FAILURE(requestAndLoad(source, desc, handle, texture));
         ASSERT_NO_FATAL_FAILURE(verifyStorage(*source, texture, true));
@@ -748,7 +747,7 @@ TEST_P(MipFilteringTest, IsotropicGradientsMatchOriginalLodAcrossShapesAndAxes) 
             for (float lod : {-2.f, 0.f, .25f, .75f, 1.f, 1.25f, 1.75f, 2.f, 2.25f,
                                2.75f, 3.f, 3.25f, 3.75f, 4.f, 6.f}) {
                 for (const auto& uv : {std::array<float, 2>{0, 0}, {1, 1}, {-.125f, 1.125f}}) {
-                    auto input = inputFor(handle.id, SamplingPath::Gradient, uv[0], uv[1], lod);
+                    auto input = inputFor(handle, SamplingPath::Gradient, uv[0], uv[1], lod);
                     const float rho = std::exp2(lod);
                     input.ddx = {rho / dimensions[0], 0};
                     input.ddy = {0, rho / dimensions[1]};
@@ -782,7 +781,7 @@ TEST_P(MipFilteringTest, IsotropicGradientsMatchOriginalLodAcrossShapesAndAxes) 
                 expectSample(results[i], components(results[i + 1].value), tolerance);
             }
         }
-        loader_->unloadTexture(handle.id);
+        loader_->unloadTexture(handle);
         EXPECT_EQ(loader_->getTotalTextureMemory(), 0u);
     }
     reportKnownIssue();
@@ -797,7 +796,7 @@ TEST_P(MipFilteringTest, IntentionalSingleLevelIsNotMipCapabilityFallback) {
             desc.generateMipmaps = singleton;
             desc.normalizedCoords = normalized;
             desc.addressMode[0] = desc.addressMode[1] = hipAddressModeClamp;
-            TextureHandle handle;
+            uint32_t handle = InvalidTextureId;
             hipTextureObject_t texture{};
             ASSERT_NO_FATAL_FAILURE(requestAndLoad(source, desc, handle, texture));
             ASSERT_NO_FATAL_FAILURE(verifyStorage(*source, texture, false, 1));
@@ -806,7 +805,7 @@ TEST_P(MipFilteringTest, IntentionalSingleLevelIsNotMipCapabilityFallback) {
             std::vector<SamplingInput> inputs;
             for (SamplingPath path : {SamplingPath::Lod, SamplingPath::Gradient})
                 for (float lod : {-2.f, 0.f, .25f, .75f, 4.f, 8.f}) {
-                    auto input = inputFor(handle.id, path, .375f, .1875f, lod);
+                    auto input = inputFor(handle, path, .375f, .1875f, lod);
                     input.ddx = {4, 0};
                     input.ddy = {0, 4};
                     inputs.push_back(input);
@@ -814,7 +813,7 @@ TEST_P(MipFilteringTest, IntentionalSingleLevelIsNotMipCapabilityFallback) {
             std::vector<SamplingResult> results;
             ASSERT_EQ(harness_.sample(loader_->getDeviceContext(), inputs, results), hipSuccess);
             checkSamples(*source, desc, inputs, results, 1);
-            loader_->unloadTexture(handle.id);
+            loader_->unloadTexture(handle);
             EXPECT_EQ(loader_->getTotalTextureMemory(), 0u);
         }
     }
@@ -830,20 +829,21 @@ TEST_P(MipFilteringTest, FailedMultilevelLoadNeverPublishesAndRetryRetainsMode) 
         auto source = std::make_shared<TypedImageSource>(makeFilteringMipSource());
         const auto desc = descriptor();
         auto handle = loader_->createTexture(source, desc);
-        ASSERT_TRUE(handle.valid);
+        ASSERT_NE(handle, InvalidTextureId);
         const auto error = fault.first == HipOperation::AllocateMipmapped ? hipErrorOutOfMemory
                                                                          : hipErrorNotSupported;
         faults_->fail(fault.first, error, fault.second);
         loader_->launchPrepare();
         ASSERT_EQ(hipDeviceSynchronize(), hipSuccess);
         std::vector<SamplingResult> results;
-        const auto miss = inputFor(handle.id, SamplingPath::Gradient, .5f, .5f, 2);
+        const auto miss = inputFor(handle, SamplingPath::Gradient, .5f, .5f, 2);
         ASSERT_EQ(harness_.sample(loader_->getDeviceContext(), {miss}, results), hipSuccess);
         ASSERT_EQ(results.size(), 1u);
         EXPECT_EQ(results[0].resident, 0u);
-        EXPECT_EQ(loader_->processRequests(nullptr, loader_->getDeviceContext()), 0u);
-        EXPECT_EQ(loader_->getLastError(), error == hipErrorOutOfMemory ? LoaderError::OutOfMemory
-                                                                      : LoaderError::HipError);
+        // The pass has one texture, so the HIP error of its load throws. The text has the HIP error.
+        const std::string text = thrownText<std::runtime_error>(
+            [&] { loader_->processRequests(nullptr, loader_->getDeviceContext()); });
+        EXPECT_TRUE(namesHipError(text, error)) << text;
         EXPECT_EQ(loader_->getTotalTextureMemory(), 0u);
         EXPECT_EQ(loader_->getResidentTextureCount(), 0u);
         const auto records = faults_->records();
@@ -853,17 +853,17 @@ TEST_P(MipFilteringTest, FailedMultilevelLoadNeverPublishesAndRetryRetainsMode) 
         loader_->launchPrepare();
         ASSERT_EQ(hipDeviceSynchronize(), hipSuccess);
         hipTextureObject_t texture{};
-        ASSERT_EQ(hipMemcpy(&texture, loader_->getDeviceContext().textures + handle.id, sizeof(texture),
+        ASSERT_EQ(hipMemcpy(&texture, loader_->getDeviceContext().textures + handle, sizeof(texture),
                             hipMemcpyDeviceToHost), hipSuccess);
         EXPECT_EQ(texture, hipTextureObject_t{});
         ASSERT_NO_FATAL_FAILURE(requestAndLoad(source, desc, handle, texture));
         ASSERT_NO_FATAL_FAILURE(verifyStorage(*source, texture, true));
         ASSERT_NO_FATAL_FAILURE(verifySampler(texture, desc, 5));
-        const auto input = inputFor(handle.id, SamplingPath::Lod, .5f, .5f,
+        const auto input = inputFor(handle, SamplingPath::Lod, .5f, .5f,
                                     desc.mipmapFilterMode == hipFilterModePoint ? .75f : 2.f);
         ASSERT_EQ(harness_.sample(loader_->getDeviceContext(), {input}, results), hipSuccess);
         checkSamples(*source, desc, {input}, results);
-        loader_->unloadTexture(handle.id);
+        loader_->unloadTexture(handle);
         EXPECT_EQ(loader_->getTotalTextureMemory(), 0u);
     }
 }
@@ -971,7 +971,7 @@ TEST_F(TextureSamplingTest, OtkStyleEntryPointsMatchLegacySampling) {
     desc.filterMode = hipFilterModePoint;
     desc.mipmapFilterMode = hipFilterModePoint;
     desc.addressMode[0] = desc.addressMode[1] = hipAddressModeClamp;
-    TextureHandle handle;
+    uint32_t handle = InvalidTextureId;
     hipTextureObject_t texture{};
     ASSERT_NO_FATAL_FAILURE(requestAndLoad(source, desc, handle, texture));
     DeviceContext context{};
@@ -986,7 +986,7 @@ TEST_F(TextureSamplingTest, OtkStyleEntryPointsMatchLegacySampling) {
         for (unsigned int level = 0; level < source->info.numMipLevels; ++level) {
             SCOPED_TRACE(::testing::Message() << "path=" << static_cast<int>(otkPath) << " level=" << level);
             const float gradient = std::ldexp(1.f, static_cast<int>(level)) / source->info.width;
-            SamplingInput legacy = inputFor(handle.id, legacyPath, .25f, .75f, static_cast<float>(level));
+            SamplingInput legacy = inputFor(handle, legacyPath, .25f, .75f, static_cast<float>(level));
             legacy.ddx = make_float2(gradient, 0);
             legacy.ddy = make_float2(0, gradient);
             SamplingInput otk = legacy;
@@ -1008,15 +1008,15 @@ TEST_F(TextureSamplingTest, PagingMapOrRequestPublishesSamplerOnlyWhileResident)
     TextureDesc desc;
     desc.addressMode[0] = hipAddressModeClamp;
     desc.mipmapFilterMode = hipFilterModeLinear;
-    TextureHandle handle;
+    uint32_t handle = InvalidTextureId;
     hipTextureObject_t texture{};
     ASSERT_NO_FATAL_FAILURE(requestAndLoad(source, desc, handle, texture));
     DeviceContext context = loader_->getDeviceContext();
     ASSERT_NE(context.samplers, nullptr);
 
     std::vector<SamplingResult> results;
-    ASSERT_EQ(harness_.sample(context, {inputFor(handle.id, SamplingPath::PagingSampler, 0, 0),
-                                        inputFor(handle.id, SamplingPath::PagingSamplerDesc, 0, 0)},
+    ASSERT_EQ(harness_.sample(context, {inputFor(handle, SamplingPath::PagingSampler, 0, 0),
+                                        inputFor(handle, SamplingPath::PagingSamplerDesc, 0, 0)},
                               results), hipSuccess);
     ASSERT_EQ(results.size(), 2u);
     EXPECT_EQ(results[0].resident, 1u);
@@ -1029,11 +1029,11 @@ TEST_F(TextureSamplingTest, PagingMapOrRequestPublishesSamplerOnlyWhileResident)
 
     // A non-resident sampler page records one request; out-of-range pages record none.
     auto other = std::make_shared<TypedImageSource>(makeAuthoredMipSource(false));
-    const TextureHandle pending = loader_->createTexture(other, TextureDesc{});
-    ASSERT_TRUE(pending.valid);
+    const uint32_t pending = loader_->createTexture(other, TextureDesc{});
+    ASSERT_NE(pending, InvalidTextureId);
     ASSERT_TRUE(loader_->launchPrepare(nullptr, context));
     ASSERT_EQ(hipDeviceSynchronize(), hipSuccess);
-    ASSERT_EQ(harness_.sample(context, {inputFor(pending.id, SamplingPath::PagingSampler, 0, 0),
+    ASSERT_EQ(harness_.sample(context, {inputFor(pending, SamplingPath::PagingSampler, 0, 0),
                                         inputFor(context.maxTextures, SamplingPath::PagingSampler, 0, 0)},
                               results), hipSuccess);
     ASSERT_EQ(results.size(), 2u);
@@ -1042,21 +1042,21 @@ TEST_F(TextureSamplingTest, PagingMapOrRequestPublishesSamplerOnlyWhileResident)
     EXPECT_EQ(readRequestCount(context), 1u);
     uint32_t requested = UINT32_MAX;
     ASSERT_EQ(hipMemcpy(&requested, context.requests, sizeof(requested), hipMemcpyDeviceToHost), hipSuccess);
-    EXPECT_EQ(requested, pending.id);
+    EXPECT_EQ(requested, pending);
 
     // Unloading retires the published sampler with the texture.
-    loader_->unloadTextureTiles(handle.id);
+    loader_->unloadTextureTiles(handle);
     ASSERT_TRUE(loader_->launchPrepare(nullptr, context));
     ASSERT_EQ(hipDeviceSynchronize(), hipSuccess);
-    ASSERT_EQ(harness_.sample(context, {inputFor(handle.id, SamplingPath::PagingSampler, 0, 0),
-                                        inputFor(handle.id, SamplingPath::OtkGradient, .5f, .5f)},
+    ASSERT_EQ(harness_.sample(context, {inputFor(handle, SamplingPath::PagingSampler, 0, 0),
+                                        inputFor(handle, SamplingPath::OtkGradient, .5f, .5f)},
                               results), hipSuccess);
     ASSERT_EQ(results.size(), 2u);
     EXPECT_EQ(results[0].resident, 0u);
     EXPECT_EQ(results[1].resident, 0u);
     EXPECT_EQ(components(results[1].value), (std::array<float, 4>{1, 0, 1, 0}));
     TextureSampler cleared{};
-    ASSERT_EQ(hipMemcpy(&cleared, context.samplers + handle.id, sizeof(cleared), hipMemcpyDeviceToHost),
+    ASSERT_EQ(hipMemcpy(&cleared, context.samplers + handle, sizeof(cleared), hipMemcpyDeviceToHost),
               hipSuccess);
     EXPECT_EQ(cleared.texture, 0u);
     EXPECT_EQ(cleared.desc.isInitialized, 0u);
@@ -1180,22 +1180,20 @@ TEST_F(TextureSamplingTest, IdThatNoTextureHasReadsAsZeroAndResident) {
     const auto source = makeUniformSource();
     TextureDesc desc;
     desc.generateMipmaps = false;
-    const TextureHandle pending = loader_->createTexture(source, desc);
-    ASSERT_TRUE(pending.valid);
-    ASSERT_EQ(pending.id, 0u);
+    const uint32_t pending = loader_->createTexture(source, desc);
+    ASSERT_NE(pending, InvalidTextureId);
+    ASSERT_EQ(pending, 0u);
     ASSERT_NO_FATAL_FAILURE(expectZeroAndResident("one texture that is not resident", 1));
 
     // A registration that failed adds no id. The first id that is not registered is still 1.
     const float texel[4]{};
-    const TextureHandle failed = loader_->createTextureFromMemory(texel, 0, 1, 4);
-    ASSERT_FALSE(failed.valid);
-    ASSERT_EQ(failed.id, InvalidTextureId);
+    ASSERT_THROW(loader_->createTextureFromMemory(texel, 0, 1, 4), std::invalid_argument);
     ASSERT_NO_FATAL_FAILURE(expectZeroAndResident("after a registration that failed", 1));
 
-    TextureHandle handle;
+    uint32_t handle = InvalidTextureId;
     hipTextureObject_t texture{};
     ASSERT_NO_FATAL_FAILURE(requestAndLoad(source, desc, handle, texture));
-    ASSERT_EQ(handle.id, pending.id);
+    ASSERT_EQ(handle, pending);
     ASSERT_NO_FATAL_FAILURE(expectZeroAndResident("one resident texture", 1));
 }
 
@@ -1207,11 +1205,11 @@ TEST_F(TextureSamplingTest, ContextOfBeforeARegistrationDoesNotHaveTheNewId) {
     ASSERT_EQ(hipDeviceSynchronize(), hipSuccess);
     TextureDesc desc;
     desc.generateMipmaps = false;
-    const TextureHandle handle = loader_->createTexture(makeUniformSource(), desc);
-    ASSERT_TRUE(handle.valid);
-    ASSERT_EQ(before.maxTextures, handle.id);
+    const uint32_t handle = loader_->createTexture(makeUniformSource(), desc);
+    ASSERT_NE(handle, InvalidTextureId);
+    ASSERT_EQ(before.maxTextures, handle);
     ASSERT_NO_FATAL_FAILURE(writeRequestCanary(before));
-    const std::vector<SamplingInput> inputs{lookupInput(handle.id, SamplingPath::Cubic)};
+    const std::vector<SamplingInput> inputs{lookupInput(handle, SamplingPath::Cubic)};
     std::vector<SamplingResult> results;
     ASSERT_EQ(harness_.sample(before, inputs, results), hipSuccess);
     ASSERT_EQ(results.size(), 1u);
@@ -1220,7 +1218,7 @@ TEST_F(TextureSamplingTest, ContextOfBeforeARegistrationDoesNotHaveTheNewId) {
     ASSERT_NO_FATAL_FAILURE(expectNoRequest(before));
 
     const DeviceContext now = loader_->getDeviceContext();
-    ASSERT_EQ(now.maxTextures, handle.id + 1);
+    ASSERT_EQ(now.maxTextures, handle + 1);
     ASSERT_EQ(harness_.sample(now, inputs, results), hipSuccess);
     ASSERT_EQ(results.size(), 1u);
     EXPECT_EQ(results[0].resident, 0u);
@@ -1228,8 +1226,8 @@ TEST_F(TextureSamplingTest, ContextOfBeforeARegistrationDoesNotHaveTheNewId) {
     RequestState state;
     ASSERT_NO_FATAL_FAILURE(readRequestState(now, state));
     EXPECT_EQ(state.count, 1u);
-    EXPECT_EQ(state.requests[0], handle.id);
-    EXPECT_EQ(loader_->processRequests(nullptr, now), 1u) << static_cast<int>(loader_->getLastError());
+    EXPECT_EQ(state.requests[0], handle);
+    EXPECT_EQ(loader_->processRequests(nullptr, now), 1u);
 }
 
 // A loader that failed, and Arnold with no loader, give an empty context. Each id is then an id that no texture
@@ -1265,8 +1263,8 @@ TEST_F(TextureSamplingTest, RegisteredTextureGivesTheDefaultColorUntilItIsReside
     const auto source = makeUniformSource();
     TextureDesc desc;
     desc.generateMipmaps = false;
-    const TextureHandle handle = loader_->createTexture(source, desc);
-    ASSERT_TRUE(handle.valid);
+    const uint32_t handle = loader_->createTexture(source, desc);
+    ASSERT_NE(handle, InvalidTextureId);
 
     DeviceContext context{};
     std::vector<SamplingResult> results;
@@ -1276,7 +1274,7 @@ TEST_F(TextureSamplingTest, RegisteredTextureGivesTheDefaultColorUntilItIsReside
         ASSERT_TRUE(loader_->launchPrepare(nullptr, context));
         ASSERT_EQ(hipDeviceSynchronize(), hipSuccess);
         ASSERT_NO_FATAL_FAILURE(writeRequestCanary(context));
-        ASSERT_EQ(harness_.sample(context, {lookupInput(handle.id, path)}, results), hipSuccess);
+        ASSERT_EQ(harness_.sample(context, {lookupInput(handle, path)}, results), hipSuccess);
         ASSERT_EQ(results.size(), 1u);
         EXPECT_EQ(results[0].resident, 0u);
         // The templates have no default color of the caller: they return the color of the OptiX Toolkit.
@@ -1287,7 +1285,7 @@ TEST_F(TextureSamplingTest, RegisteredTextureGivesTheDefaultColorUntilItIsReside
         EXPECT_EQ(state.count, 1u);
         EXPECT_EQ(state.overflow, 0u);
         auto expected = RequestCanary;
-        expected[0] = handle.id;
+        expected[0] = handle;
         EXPECT_EQ(state.requests, expected);
     }
 
@@ -1295,8 +1293,8 @@ TEST_F(TextureSamplingTest, RegisteredTextureGivesTheDefaultColorUntilItIsReside
     ASSERT_TRUE(loader_->launchPrepare(nullptr, context));
     ASSERT_EQ(hipDeviceSynchronize(), hipSuccess);
     ASSERT_NO_FATAL_FAILURE(writeRequestCanary(context));
-    ASSERT_EQ(harness_.sample(context, {lookupInput(handle.id, SamplingPath::Cubic),
-                                        lookupInput(handle.id + 1, SamplingPath::Cubic),
+    ASSERT_EQ(harness_.sample(context, {lookupInput(handle, SamplingPath::Cubic),
+                                        lookupInput(handle + 1, SamplingPath::Cubic),
                                         lookupInput(InvalidTextureId, SamplingPath::LinearMip)},
                               results), hipSuccess);
     ASSERT_EQ(results.size(), 3u);
@@ -1309,16 +1307,16 @@ TEST_F(TextureSamplingTest, RegisteredTextureGivesTheDefaultColorUntilItIsReside
     RequestState state;
     ASSERT_NO_FATAL_FAILURE(readRequestState(context, state));
     EXPECT_EQ(state.count, 1u);
-    EXPECT_EQ(state.requests[0], handle.id);
+    EXPECT_EQ(state.requests[0], handle);
     EXPECT_EQ(state.requests[1], RequestCanary[1]);
 
-    ASSERT_EQ(loader_->processRequests(nullptr, context), 1u) << static_cast<int>(loader_->getLastError());
+    ASSERT_EQ(loader_->processRequests(nullptr, context), 1u);
     ASSERT_TRUE(loader_->launchPrepare(nullptr, context));
     ASSERT_EQ(hipDeviceSynchronize(), hipSuccess);
     ASSERT_NO_FATAL_FAILURE(writeRequestCanary(context));
     std::vector<SamplingInput> inputs;
     for (SamplingPath path : LookupPaths)
-        inputs.push_back(lookupInput(handle.id, path));
+        inputs.push_back(lookupInput(handle, path));
     ASSERT_EQ(harness_.sample(context, inputs, results), hipSuccess);
     ASSERT_EQ(results.size(), inputs.size());
     for (size_t i = 0; i < results.size(); ++i) {
@@ -1334,7 +1332,7 @@ TEST_F(TextureSamplingTest, PagingMapOrRequestKeepsItsAnswerForAnIdThatNoTexture
     const auto source = makeUniformSource();
     TextureDesc desc;
     desc.generateMipmaps = false;
-    TextureHandle handle;
+    uint32_t handle = InvalidTextureId;
     hipTextureObject_t texture{};
     ASSERT_NO_FATAL_FAILURE(requestAndLoad(source, desc, handle, texture));
     DeviceContext context{};
@@ -1343,7 +1341,7 @@ TEST_F(TextureSamplingTest, PagingMapOrRequestKeepsItsAnswerForAnIdThatNoTexture
     ASSERT_EQ(context.maxTextures, 1u);
     ASSERT_NO_FATAL_FAILURE(writeRequestCanary(context));
 
-    std::vector<SamplingInput> inputs{lookupInput(handle.id, SamplingPath::PagingAddress)};
+    std::vector<SamplingInput> inputs{lookupInput(handle, SamplingPath::PagingAddress)};
     for (uint32_t id : {1u, 2u, 63u, 64u, InvalidTextureId - 1, InvalidTextureId})
         inputs.push_back(lookupInput(id, SamplingPath::PagingAddress));
     inputs.push_back(lookupInput(1, SamplingPath::PagingSampler));
@@ -1352,7 +1350,7 @@ TEST_F(TextureSamplingTest, PagingMapOrRequestKeepsItsAnswerForAnIdThatNoTexture
     ASSERT_EQ(results.size(), inputs.size());
     // A resident texture: the address of its sampler record.
     EXPECT_EQ(results[0].resident, 1u);
-    EXPECT_EQ(pagingAddress(results[0]), reinterpret_cast<uint64_t>(context.samplers + handle.id));
+    EXPECT_EQ(pagingAddress(results[0]), reinterpret_cast<uint64_t>(context.samplers + handle));
     for (size_t i = 1; i + 1 < results.size(); ++i) {
         SCOPED_TRACE(testing::Message() << "id=" << inputs[i].textureId);
         EXPECT_EQ(results[i].resident, 0u);
@@ -1364,14 +1362,14 @@ TEST_F(TextureSamplingTest, PagingMapOrRequestKeepsItsAnswerForAnIdThatNoTexture
     ASSERT_NO_FATAL_FAILURE(expectNoRequest(context));
 
     // A registered texture that is not resident: 0, not valid, and one request. As before.
-    const TextureHandle pending = loader_->createTexture(makeUniformSource(), desc);
-    ASSERT_TRUE(pending.valid);
-    ASSERT_EQ(pending.id, 1u);
+    const uint32_t pending = loader_->createTexture(makeUniformSource(), desc);
+    ASSERT_NE(pending, InvalidTextureId);
+    ASSERT_EQ(pending, 1u);
     ASSERT_TRUE(loader_->launchPrepare(nullptr, context));
     ASSERT_EQ(hipDeviceSynchronize(), hipSuccess);
     ASSERT_EQ(context.maxTextures, 2u);
     ASSERT_NO_FATAL_FAILURE(writeRequestCanary(context));
-    ASSERT_EQ(harness_.sample(context, {lookupInput(pending.id, SamplingPath::PagingAddress),
+    ASSERT_EQ(harness_.sample(context, {lookupInput(pending, SamplingPath::PagingAddress),
                                         lookupInput(2, SamplingPath::PagingAddress)},
                               results), hipSuccess);
     ASSERT_EQ(results.size(), 2u);
@@ -1383,7 +1381,7 @@ TEST_F(TextureSamplingTest, PagingMapOrRequestKeepsItsAnswerForAnIdThatNoTexture
     ASSERT_NO_FATAL_FAILURE(readRequestState(context, state));
     EXPECT_EQ(state.count, 1u);
     EXPECT_EQ(state.overflow, 0u);
-    EXPECT_EQ(state.requests[0], pending.id);
+    EXPECT_EQ(state.requests[0], pending);
     EXPECT_EQ(state.requests[1], RequestCanary[1]);
 }
 
@@ -1407,17 +1405,17 @@ TEST_F(TextureSamplingTest, LookupsThroughTheBlockMatchTheTypedContext) {
     const auto levels = std::make_shared<TypedImageSource>(makeAuthoredMipSource(false));
     TextureDesc levelsDesc;
     levelsDesc.addressMode[0] = levelsDesc.addressMode[1] = hipAddressModeClamp;
-    const TextureHandle patternHandle = loader_->createTexture(pattern, patternDesc);
-    const TextureHandle levelsHandle = loader_->createTexture(levels, levelsDesc);
-    ASSERT_TRUE(patternHandle.valid);
-    ASSERT_TRUE(levelsHandle.valid);
+    const uint32_t patternHandle = loader_->createTexture(pattern, patternDesc);
+    const uint32_t levelsHandle = loader_->createTexture(levels, levelsDesc);
+    ASSERT_NE(patternHandle, InvalidTextureId);
+    ASSERT_NE(levelsHandle, InvalidTextureId);
 
     // Each lookup of TextureSampling.h, at three texel centers of texture 0, with two footprints.
     const std::array<std::array<unsigned int, 2>, 3> texels{{{0, 0}, {1, 3}, {2, 1}}};
     std::vector<SamplingInput> inputs;
     std::vector<size_t> patternPixel;  // The texel of texture 0 that the input reads, when it is a plain lookup.
     constexpr size_t NoPixel = SIZE_MAX;
-    for (uint32_t id : {patternHandle.id, levelsHandle.id}) {
+    for (uint32_t id : {patternHandle, levelsHandle}) {
         for (SamplingPath path : LookupPaths) {
             for (const auto& texel : texels) {
                 for (float footprint : {.125f, .5f}) {
@@ -1431,7 +1429,7 @@ TEST_F(TextureSamplingTest, LookupsThroughTheBlockMatchTheTypedContext) {
                     inputs.push_back(input);
                     const bool plain = path == SamplingPath::Implicit || path == SamplingPath::Lod ||
                                        path == SamplingPath::Gradient;
-                    patternPixel.push_back(id == patternHandle.id && plain ? texel[1] * 4 + texel[0] : NoPixel);
+                    patternPixel.push_back(id == patternHandle && plain ? texel[1] * 4 + texel[0] : NoPixel);
                 }
             }
         }
@@ -1461,10 +1459,10 @@ TEST_F(TextureSamplingTest, LookupsThroughTheBlockMatchTheTypedContext) {
     ASSERT_EQ(hipMemcpy(requests.data(), blockContext.requests, requests.size() * sizeof(uint32_t),
                         hipMemcpyDeviceToHost), hipSuccess);
     EXPECT_EQ(std::set<uint32_t>(requests.begin(), requests.end()),
-              (std::set<uint32_t>{patternHandle.id, levelsHandle.id}));
+              (std::set<uint32_t>{patternHandle, levelsHandle}));
 
     // The loader reads the requests through the block, and loads both textures.
-    ASSERT_EQ(loader_->processRequests(nullptr, block), 2u) << static_cast<int>(loader_->getLastError());
+    ASSERT_EQ(loader_->processRequests(nullptr, block), 2u);
 
     // The second launch: the block kernel, and the kernel of today with the typed context of the same
     // launchPrepare().
@@ -1493,7 +1491,7 @@ TEST_F(TextureSamplingTest, LookupsThroughTheBlockMatchTheTypedContext) {
     EXPECT_EQ(readRequestCount(hip_demand::deviceContext(block)), 0u);
     // The linear lookups of texture 1 at the first level give its color: the block reads the right texture.
     for (size_t i = 0; i < inputs.size(); ++i) {
-        if (inputs[i].textureId == levelsHandle.id && inputs[i].path == SamplingPath::Lod && inputs[i].lod == 0)
+        if (inputs[i].textureId == levelsHandle && inputs[i].path == SamplingPath::Lod && inputs[i].lod == 0)
             expectSample(results[i], sourcePixel(*levels, 0, 0));
     }
 }
@@ -1518,7 +1516,7 @@ TEST_F(TextureSamplingTest, CubicSamplingMatchesBSplineReference) {
     desc.generateMipmaps = false;
     desc.filterMode = hipFilterModeLinear;
     desc.addressMode[0] = desc.addressMode[1] = hipAddressModeClamp;
-    TextureHandle handle;
+    uint32_t handle = InvalidTextureId;
     hipTextureObject_t texture{};
     ASSERT_NO_FATAL_FAILURE(requestAndLoad(source, desc, handle, texture));
 
@@ -1546,7 +1544,7 @@ TEST_F(TextureSamplingTest, CubicSamplingMatchesBSplineReference) {
     // One texel gradients select level 0 for bicubic, and smart bicubic is fully cubic when magnified
     for (float filterMode : {2.f, 3.f}) {
         for (const auto& uv : coordinates) {
-            auto input = inputFor(handle.id, SamplingPath::Cubic, uv[0], uv[1], filterMode);
+            auto input = inputFor(handle, SamplingPath::Cubic, uv[0], uv[1], filterMode);
             input.ddx = {1.f / size, 0};
             input.ddy = {0, 1.f / size};
             inputs.push_back(input);
@@ -1572,7 +1570,7 @@ TEST_F(TextureSamplingTest, LinearMipBlendIsLinearInTheFractionalLod) {
     TextureDesc desc;
     desc.addressMode[0] = desc.addressMode[1] = hipAddressModeClamp;
     desc.mipmapFilterMode = hipFilterModeLinear;
-    TextureHandle handle;
+    uint32_t handle = InvalidTextureId;
     hipTextureObject_t texture{};
     ASSERT_NO_FATAL_FAILURE(requestAndLoad(source, desc, handle, texture));
 
@@ -1582,7 +1580,7 @@ TEST_F(TextureSamplingTest, LinearMipBlendIsLinearInTheFractionalLod) {
     for (unsigned int level : {0u, 1u, 2u}) {
         for (float fraction : {0.f, .05f, .25f, .5f, .75f, .95f}) {
             const float footprint = std::exp2(level + fraction) / source->info.width;
-            auto input = inputFor(handle.id, SamplingPath::LinearMip, .5f, .5f, 1.f);
+            auto input = inputFor(handle, SamplingPath::LinearMip, .5f, .5f, 1.f);
             input.ddx = {footprint, 0};
             input.ddy = {0, footprint};
             inputs.push_back(input);
@@ -1625,12 +1623,12 @@ TEST_F(TextureSamplingTest, LinearMipAveragesAnisotropicTapsAlongTheMajorAxis) {
     desc.generateMipmaps = true;
     desc.filterMode = hipFilterModeLinear;
     desc.addressMode[0] = desc.addressMode[1] = hipAddressModeClamp;
-    TextureHandle handle;
+    uint32_t handle = InvalidTextureId;
     hipTextureObject_t texture{};
     ASSERT_NO_FATAL_FAILURE(requestAndLoad(source, desc, handle, texture));
     TextureDesc singleLevelDesc = desc;
     singleLevelDesc.generateMipmaps = false;
-    TextureHandle singleLevel;
+    uint32_t singleLevel = InvalidTextureId;
     ASSERT_NO_FATAL_FAILURE(requestAndLoad(std::make_shared<TypedImageSource>(*source), singleLevelDesc,
                                            singleLevel, texture));
 
@@ -1638,7 +1636,7 @@ TEST_F(TextureSamplingTest, LinearMipAveragesAnisotropicTapsAlongTheMajorAxis) {
     const float u = 4.5f / size, v = 4.5f / size;
     std::vector<SamplingInput> inputs;
     // A 4:1 footprint across the stripes: four taps on texels 3 to 6 average to 0.5
-    auto anisotropic = inputFor(handle.id, SamplingPath::LinearMip, u, v, 16.f);
+    auto anisotropic = inputFor(handle, SamplingPath::LinearMip, u, v, 16.f);
     anisotropic.ddx = {4.f / size, 0};
     anisotropic.ddy = {0, 1.f / size};
     inputs.push_back(anisotropic);
@@ -1657,7 +1655,7 @@ TEST_F(TextureSamplingTest, LinearMipAveragesAnisotropicTapsAlongTheMajorAxis) {
     inputs.push_back(mild);
     // Without mips the 4:1 footprint takes one tap
     auto withoutMips = anisotropic;
-    withoutMips.textureId = singleLevel.id;
+    withoutMips.textureId = singleLevel;
     inputs.push_back(withoutMips);
 
     std::vector<SamplingResult> results;

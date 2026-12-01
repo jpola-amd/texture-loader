@@ -3,6 +3,12 @@
 /// @file DemandTextureLoader.h
 /// @brief Demand texture loading API for HIP applications.
 /// @note This header requires HIP types. Include <hip/hip_runtime.h> before this header.
+///
+/// Errors. The constructor, createTexture(), launchPrepare() and processRequests() throw
+/// std::invalid_argument for a wrong option or argument, and std::runtime_error for a HIP error or
+/// a limit. An error on a thread of the loader cannot reach the caller: it goes to the log of the
+/// loader, one time for each texture. The loader has no error code and no "last error".
+/// std::bad_alloc leaves each function as it is: the loader does not change it into another type.
 
 #include "DemandLoading/DeviceContext.h"
 #include "DemandLoading/Ticket.h"
@@ -14,20 +20,6 @@
 namespace hip_demand {
 
 class ImageSource;  // Forward declaration
-
-// Error codes
-enum class LoaderError {
-    Success = 0,
-    InvalidTextureId,
-    MaxTexturesExceeded,
-    FileNotFound,
-    ImageLoadFailed,
-    OutOfMemory,
-    InvalidParameter,
-    HipError
-};
-
-const char* getErrorString(LoaderError error);
 
 // Forward declarations
 class TextureRegistry;
@@ -76,20 +68,15 @@ inline bool operator==(const TextureDesc& a, const TextureDesc& b) {
             a.evictionPriority == b.evictionPriority);
 }
 
-// Texture information returned after creation
+/// The loader gives this id to no texture. createTexture() never returns it.
 inline constexpr uint32_t InvalidTextureId = UINT32_MAX;
-
-struct TextureHandle {
-    uint32_t id = InvalidTextureId;
-    bool valid = false;
-    int width = 0;
-    int height = 0;
-    int channels = 0;
-    LoaderError error = LoaderError::InvalidTextureId;
-};
 
 class DemandTextureLoader {
 public:
+    /// Creates the loader on the HIP device that is current.
+    /// Throws std::invalid_argument for maxTextures or maxRequestsPerLaunch outside 1 to UINT32_MAX.
+    /// Throws std::runtime_error for a HIP error. A constructor that throws leaves no HIP resource
+    /// and no thread.
     explicit DemandTextureLoader(const LoaderOptions& options = LoaderOptions());
     ~DemandTextureLoader();
 
@@ -97,27 +84,41 @@ public:
     DemandTextureLoader(const DemandTextureLoader&) = delete;
     DemandTextureLoader& operator=(const DemandTextureLoader&) = delete;
 
-    // Create a texture from file (not loaded until requested)
-    TextureHandle createTexture(const std::string& filename, 
-                                const TextureDesc& desc = TextureDesc());
+    // The three functions below register a texture and return its id. The first id is 0, and each
+    // new id is the last one plus 1. The pixels are not loaded until a launch requests them.
+    // Each of them throws std::invalid_argument for a wrong argument or a wrong descriptor, and
+    // std::runtime_error when LoaderOptions::maxTextures textures exist. A call that throws
+    // registers nothing and uses no id.
 
-    // Create a texture from an ImageSource (pixels not loaded until requested).
-    // Invalid metadata or an exception while opening/hashing fails registration.
-    // The ImageSource is retained for the lifetime of the texture.
-    TextureHandle createTexture(std::shared_ptr<ImageSource> imageSource,
-                                const TextureDesc& desc = TextureDesc());
-    
-    // Create a texture from memory
-    TextureHandle createTextureFromMemory(const void* data, 
-                                         int width, int height, int channels,
-                                         const TextureDesc& desc = TextureDesc());
+    /// Registers the image of a file. The call does not open the file: a file that cannot be
+    /// read fails later, when a launch requests the texture.
+    /// Throws std::invalid_argument for a file name that is empty or has a NUL character.
+    uint32_t createTexture(const std::string& filename,
+                           const TextureDesc& desc = TextureDesc());
 
-    // Prepare for launch (updates device context)
+    /// Registers an image source. The call opens the image, and it throws std::runtime_error
+    /// when the image does not open or when getHash() of the source throws.
+    /// Throws std::invalid_argument for no image source and for metadata that is not valid.
+    /// The same source object, or a source with the same nonzero getHash(), gets the id of the
+    /// first call.
+    /// The ImageSource is retained for the lifetime of the texture.
+    uint32_t createTexture(std::shared_ptr<ImageSource> imageSource,
+                           const TextureDesc& desc = TextureDesc());
+
+    /// Registers pixels in memory: 8 bits for each channel, 1 to 4 channels. The loader copies them.
+    /// Throws std::invalid_argument for no data and for a width, a height or a channel count
+    /// that is not valid.
+    uint32_t createTextureFromMemory(const void* data,
+                                     int width, int height, int channels,
+                                     const TextureDesc& desc = TextureDesc());
+
+    /// Prepares the next launch: queues the uploads of the device context on the stream.
+    /// Throws std::runtime_error for a HIP error. The next call then queues the uploads again.
     void launchPrepare(hipStream_t stream = 0);
 
     /// OptiX Toolkit-style launchPrepare: uploads pending state on the stream and returns the
-    /// device context to pass to kernels. Returns false when the loader failed to initialize.
-    /// Upload errors are reported through getLastError(), as for launchPrepare(stream).
+    /// device context to pass to kernels. Returns true: a loader always has a device context.
+    /// Throws as launchPrepare(stream) does. The context is then as it was before the call.
     bool launchPrepare(hipStream_t stream, DeviceContext& context) {
         launchPrepare(stream);
         context = getDeviceContext();
@@ -134,25 +135,35 @@ public:
     /// the launch to processRequests(). The block holds device pointers: it is valid for the
     /// launch that follows, and for no other.
     /// The call does the work of launchPrepare(stream), and then stores the context of
-    /// getDeviceContext() in the block. It reports an upload error through getLastError(), as
-    /// launchPrepare(stream) does.
-    /// A loader that failed to initialize gives an empty block: matches() is false for it.
+    /// getDeviceContext() in the block.
+    /// Throws std::runtime_error for a HIP error. The block is then as it was before the call.
     void launchPrepare(hipStream_t stream, DeviceContextBlock& block);
 
     /// Processes the texture requests of the launch that used this block.
-    /// Returns the number of textures loaded, as processRequests(stream, deviceContext) does.
-    /// The loader refuses a block that is empty, that has another layout version or that the
-    /// other backend filled. It then reads no pointer of the block. It returns 0, sets
-    /// getLastError() to LoaderError::InvalidParameter, and logs the reason.
+    /// Returns the number of textures loaded, as processRequests(stream, deviceContext) does, and
+    /// throws as that function does.
+    /// Throws std::invalid_argument for a block that is empty, that has another layout version or
+    /// that the other backend filled. The loader then reads no pointer of the block.
     /// After abort() the call returns 0, and the loader does not examine the block.
     size_t processRequests(hipStream_t stream, const DeviceContextBlock& block);
 
-    // Process texture requests after kernel launch using the provided device context
-    // Returns number of textures loaded
+    /// Processes the texture requests of the launch that used this device context. The pass does
+    /// its work in the call. Returns the number of textures that the pass loaded.
+    /// Throws std::runtime_error for a HIP error on the thread of the caller. The pass evicts on
+    /// that thread, and it loads one texture on that thread: a HIP error of the eviction or of
+    /// that load throws too. The texture of that load is then not resident, and the next launch
+    /// requests it again.
+    /// Two failures do not make the call throw:
+    ///  - A read that the image source failed. The texture is not resident, and the loader logs
+    ///    the failure one time for the texture.
+    ///  - An error on a thread of the loader. The pass loads two or more textures on these
+    ///    threads. The error goes to the log of the loader one time for each texture. The texture
+    ///    is not resident, and the next launch requests it again.
     size_t processRequests(hipStream_t stream, const DeviceContext& deviceContext);
 
-    // Asynchronously process texture requests on a background thread using the provided device context and stream.
-    // Returns a Ticket that can be waited on.
+    /// Processes the texture requests on a background thread, and returns a Ticket for the wait.
+    /// Throws std::runtime_error for a HIP error on the thread of the caller. An error on the
+    /// background thread goes to the log of the loader.
     Ticket processRequestsAsync(hipStream_t stream, const DeviceContext& deviceContext);
 
     // Statistics
@@ -160,7 +171,6 @@ public:
     size_t getTotalTextureMemory() const;
     size_t getRequestCount() const;
     bool hadRequestOverflow() const;
-    LoaderError getLastError() const;
 
     // Eviction control
     void enableEviction(bool enable);
@@ -169,10 +179,14 @@ public:
     
     /// Update the eviction priority for a texture dynamically.
     /// Use this to adjust priorities based on camera distance, LOD importance, etc.
+    /// An id that no texture has is ignored. The loader logs the first one.
     void updateEvictionPriority(uint32_t textureId, EvictionPriority priority);
 
-    // Utility. Invalid/unregistered IDs set InvalidTextureId without mutation.
+    /// Frees the device memory of one texture, in the call. The texture stays registered and
+    /// keeps its id. A launch that samples it requests it again.
+    /// An id that no texture has is ignored, with no HIP call. The loader logs the first one.
     void unloadTexture(uint32_t textureId);
+    /// unloadTexture() for each texture that is registered now.
     void unloadAll();
 
     /// OptiX Toolkit-style name for unloadTexture(). Unlike the OptiX Toolkit, which defers the
