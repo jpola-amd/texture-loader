@@ -18,7 +18,10 @@ enum class HipOperation {
     GetDevice, DeviceAllocation, HostAllocation, Initialize,
     AllocateArray, AllocateMipmapped, Upload, CreateSampler,
     FreeArray, FreeMipmapped, DestroySampler,
-    CacheData, FilenameMap, SourceMap, ContentMap
+    CacheData, FilenameMap, SourceMap, ContentMap,
+    // The HIP calls of launchPrepare(), and those of processRequests() that read the requests
+    // of a launch. New values come last: a log line has the number of the operation.
+    PrepareLaunch, ReadRequests
 };
 
 #ifdef HIP_DEMAND_TEST_HOOKS
@@ -64,8 +67,11 @@ public:
         if (state_)
             state_->record(operation, error, injected);
 #endif
+        // The caller reports the error: an exception, or one line in the log for each texture. This
+        // line is for a trace only, so that a failure that repeats with each launch does not fill
+        // the log.
         if (error != hipSuccess)
-            logMessage(LogLevel::Error, "HIP operation %u failed: %s (%d)",
+            logMessage(LogLevel::Debug, "HIP operation %u failed: %s (%d)",
                        static_cast<unsigned>(operation), hipGetErrorString(error), static_cast<int>(error));
         return error;
     }

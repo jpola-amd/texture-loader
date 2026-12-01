@@ -82,12 +82,13 @@ private:
 
     // Core loading/unloading
     bool loadTexture(uint32_t texId);
-    bool loadTextureThreadSafe(uint32_t texId);
-    void destroyTexture(uint32_t texId);
+    void destroyTexture(uint32_t texId, bool report = true);
     void evictIfNeeded(size_t requiredMemory);
+    void reportLoadFailureOnce(uint32_t texId, const char* message);
+    void reportLoadFailureLocked(uint32_t texId, const char* message);
 
     // Request processing
-    size_t processRequestsHost(uint32_t requestCount, const uint32_t* requests);
+    size_t processRequestsHost(uint32_t requestCount, const uint32_t* requests, bool callerThread);
 
     // Mipmap generation
     bool generateMipLevels(hipMipmappedArray_t mipmapArray, const internal::ImageData& baseImage,

@@ -48,6 +48,8 @@ struct TextureMetadata {
     LoaderError lastError = LoaderError::Success;
     hipError_t primaryHipError = hipSuccess;
     hipError_t cleanupHipError = hipSuccess;
+    // The loader logged a load of this texture that failed. It logs one failure for each texture.
+    bool loadFailureReported = false;
     
     // Cached data for memory-based textures
     std::unique_ptr<uint8_t[]> cachedData;
@@ -77,6 +79,7 @@ struct TextureMetadata {
         , lastError(other.lastError)
         , primaryHipError(other.primaryHipError)
         , cleanupHipError(other.cleanupHipError)
+        , loadFailureReported(other.loadFailureReported)
         , cachedData(std::move(other.cachedData))
     {}
     
@@ -103,6 +106,7 @@ struct TextureMetadata {
             lastError = other.lastError;
             primaryHipError = other.primaryHipError;
             cleanupHipError = other.cleanupHipError;
+            loadFailureReported = other.loadFailureReported;
             cachedData = std::move(other.cachedData);
         }
         return *this;

@@ -120,12 +120,13 @@ public:
                                      int width, int height, int channels,
                                      const TextureDesc& desc = TextureDesc());
 
-    // Prepare for launch (updates device context)
+    /// Prepares the next launch: queues the uploads of the device context on the stream.
+    /// Throws std::runtime_error for a HIP error. The next call then queues the uploads again.
     void launchPrepare(hipStream_t stream = 0);
 
     /// OptiX Toolkit-style launchPrepare: uploads pending state on the stream and returns the
     /// device context to pass to kernels. Returns true: a loader always has a device context.
-    /// Upload errors are reported through getLastError(), as for launchPrepare(stream).
+    /// Throws as launchPrepare(stream) does. The context is then as it was before the call.
     bool launchPrepare(hipStream_t stream, DeviceContext& context) {
         launchPrepare(stream);
         context = getDeviceContext();
@@ -142,24 +143,34 @@ public:
     /// the launch to processRequests(). The block holds device pointers: it is valid for the
     /// launch that follows, and for no other.
     /// The call does the work of launchPrepare(stream), and then stores the context of
-    /// getDeviceContext() in the block. It reports an upload error through getLastError(), as
-    /// launchPrepare(stream) does.
+    /// getDeviceContext() in the block.
+    /// Throws std::runtime_error for a HIP error. The block is then as it was before the call.
     void launchPrepare(hipStream_t stream, DeviceContextBlock& block);
 
     /// Processes the texture requests of the launch that used this block.
-    /// Returns the number of textures loaded, as processRequests(stream, deviceContext) does.
-    /// The loader refuses a block that is empty, that has another layout version or that the
-    /// other backend filled. It then reads no pointer of the block. It returns 0, sets
-    /// getLastError() to LoaderError::InvalidParameter, and logs the reason.
+    /// Returns the number of textures loaded, as processRequests(stream, deviceContext) does, and
+    /// throws as that function does.
+    /// Throws std::invalid_argument for a block that is empty, that has another layout version or
+    /// that the other backend filled. The loader then reads no pointer of the block.
     /// After abort() the call returns 0, and the loader does not examine the block.
     size_t processRequests(hipStream_t stream, const DeviceContextBlock& block);
 
-    // Process texture requests after kernel launch using the provided device context
-    // Returns number of textures loaded
+    /// Processes the texture requests of the launch that used this device context. The pass does
+    /// its work in the call. Returns the number of textures that the pass loaded.
+    /// Throws std::runtime_error for a HIP error on the thread of the caller. The pass loads one
+    /// texture on that thread, so a HIP error of that load throws too. The texture is then not
+    /// resident, and the next launch requests it again.
+    /// Two failures do not make the call throw:
+    ///  - A read that the image source failed. The texture is not resident, and the loader logs
+    ///    the failure one time for the texture.
+    ///  - An error on a thread of the loader. The pass loads two or more textures on these
+    ///    threads. The error goes to the log of the loader one time for each texture. The texture
+    ///    is not resident, and the next launch requests it again.
     size_t processRequests(hipStream_t stream, const DeviceContext& deviceContext);
 
-    // Asynchronously process texture requests on a background thread using the provided device context and stream.
-    // Returns a Ticket that can be waited on.
+    /// Processes the texture requests on a background thread, and returns a Ticket for the wait.
+    /// Throws std::runtime_error for a HIP error on the thread of the caller. An error on the
+    /// background thread goes to the log of the loader.
     Ticket processRequestsAsync(hipStream_t stream, const DeviceContext& deviceContext);
 
     // Statistics

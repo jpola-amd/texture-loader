@@ -84,14 +84,29 @@ TextureDesc singleLevel() {
     return desc;
 }
 
-void request(DemandTextureLoader& loader, const std::vector<uint32_t>& ids, size_t expected) {
+// Writes the requests on the device, as the lookups of a launch record them, and returns the context of that launch.
+void recordRequests(DemandTextureLoader& loader, const std::vector<uint32_t>& ids, DeviceContext& context) {
     loader.launchPrepare();
-    const auto context = loader.getDeviceContext();
+    context = loader.getDeviceContext();
     const uint32_t count = static_cast<uint32_t>(ids.size());
     ASSERT_LE(count, context.maxRequests);
     ASSERT_EQ(hipMemcpy(context.requests, ids.data(), ids.size() * sizeof(uint32_t), hipMemcpyHostToDevice), hipSuccess);
     ASSERT_EQ(hipMemcpy(context.requestCount, &count, sizeof(count), hipMemcpyHostToDevice), hipSuccess);
+}
+
+void request(DemandTextureLoader& loader, const std::vector<uint32_t>& ids, size_t expected) {
+    DeviceContext context{};
+    ASSERT_NO_FATAL_FAILURE(recordRequests(loader, ids, context));
     ASSERT_EQ(loader.processRequests(nullptr, context), expected);
+    loader.launchPrepare();
+    ASSERT_EQ(hipDeviceSynchronize(), hipSuccess);
+}
+
+// A request pass that must throw std::runtime_error. Gives the text of the exception.
+void requestThrows(DemandTextureLoader& loader, const std::vector<uint32_t>& ids, std::string& text) {
+    DeviceContext context{};
+    ASSERT_NO_FATAL_FAILURE(recordRequests(loader, ids, context));
+    text = thrownText<std::runtime_error>([&] { loader.processRequests(nullptr, context); });
     loader.launchPrepare();
     ASSERT_EQ(hipDeviceSynchronize(), hipSuccess);
 }
@@ -273,7 +288,13 @@ TEST_F(RegistrationErrors, LazyFilenameFailureIsNotRegistrationFailure) {
     uint32_t id = InvalidTextureId;
     ASSERT_NO_THROW(id = loader.createTexture("registration-deliberately-missing-file.exr"));
     EXPECT_EQ(id, 0u);
+    // The file cannot be read. That is no exception of the pass: the texture stays not resident, and
+    // the loader logs the read that failed one time, also when the next launch requests it again.
+    LoaderLogCapture log;
     request(loader, {id}, 0);
+    request(loader, {id}, 0);
+    const std::string text = log.stop();
+    EXPECT_EQ(countLines(text, "texture 0 did not load"), 1u) << text;
     EXPECT_EQ(loader.getLastError(), LoaderError::ImageLoadFailed);
     EXPECT_EQ(loader.getResidentTextureCount(), 0u);
     EXPECT_EQ(loader.createTexture("registration-deliberately-missing-file.exr"), id);
@@ -286,7 +307,12 @@ TEST_F(RegistrationErrors, LaterSourceReadFailurePreservesRegistrationAndRetry) 
     const uint32_t id = loader.createTexture(source, singleLevel());
     ASSERT_EQ(id, 0u);
     EXPECT_EQ(source->reads, 0u);
+    LoaderLogCapture log;
     request(loader, {id}, 0);
+    request(loader, {id}, 0);
+    const std::string text = log.stop();
+    EXPECT_EQ(countLines(text, "texture 0 did not load"), 1u) << text;
+    EXPECT_EQ(source->reads, 2u);
     EXPECT_EQ(loader.getLastError(), LoaderError::ImageLoadFailed);
     EXPECT_EQ(loader.getResidentTextureCount(), 0u);
     source->failRead = false;
@@ -651,8 +677,13 @@ TEST_F(RegistrationErrors, FaultStateIsIsolatedResetAndRetainsRawErrors) {
     auto a = first->createTexture(std::make_shared<RegistrationSource>(), singleLevel());
     auto b = second.createTexture(std::make_shared<RegistrationSource>(), singleLevel());
     request(second, {b}, 1);
-    request(*first, {a}, 0);
-    EXPECT_EQ(first->getLastError(), LoaderError::HipError);
+    // The pass has one texture. It loads on the thread of the caller, so its HIP error throws.
+    DeviceContext context{};
+    ASSERT_NO_FATAL_FAILURE(recordRequests(*first, {a}, context));
+    const std::string text = thrownText<std::runtime_error>([&] { first->processRequests(nullptr, context); });
+    EXPECT_TRUE(namesHipError(text, hipErrorInvalidValue)) << text;
+    EXPECT_EQ(first->getResidentTextureCount(), 0u);
+    // The load stopped at the call that failed: that call is the last one of the fault state.
     const auto records = state->records();
     ASSERT_FALSE(records.empty());
     EXPECT_EQ(records.back().operation, HipOperation::AllocateArray);
@@ -668,8 +699,8 @@ TEST_F(RegistrationErrors, FaultStateFollowsParallelWorkerLoads) {
     const auto a = loader.createTexture(std::make_shared<RegistrationSource>(), singleLevel());
     const auto b = loader.createTexture(std::make_shared<RegistrationSource>(), singleLevel());
     faults.state->fail(HipOperation::Upload, hipErrorOutOfMemory);
+    // Two textures load on the threads of the loader. The error of one load does not throw.
     request(loader, {a, b}, 1);
-    EXPECT_EQ(loader.getLastError(), LoaderError::OutOfMemory);
     EXPECT_EQ(loader.getResidentTextureCount(), 1u);
     size_t injected = 0;
     for (const auto& record : faults.state->records())
@@ -677,6 +708,155 @@ TEST_F(RegistrationErrors, FaultStateFollowsParallelWorkerLoads) {
     EXPECT_EQ(injected, 1u);
     request(loader, {a, b}, 1);
     EXPECT_EQ(loader.getResidentTextureCount(), 2u);
+}
+
+// The error rule of a request pass, case 1: the pass has one texture. It loads on the thread of the
+// caller, so a HIP error of the load throws std::runtime_error.
+TEST_F(RegistrationErrors, APassWithOneTextureThrowsTheHipErrorOfItsLoad) {
+    ScopedFaults faults;
+    DemandTextureLoader loader(smallOptions());
+    const uint32_t id = loader.createTexture(std::make_shared<RegistrationSource>(), singleLevel());
+    faults.state->fail(HipOperation::AllocateArray, hipErrorOutOfMemory);
+
+    LoaderLogCapture log;
+    std::string text;
+    ASSERT_NO_FATAL_FAILURE(requestThrows(loader, {id}, text));
+    const std::string logged = log.stop();
+    EXPECT_TRUE(namesHipError(text, hipErrorOutOfMemory)) << text;
+    EXPECT_NE(text.find("texture 0"), std::string::npos) << text;
+    // The caller has the exception. The log of the loader has no line for it.
+    EXPECT_EQ(countLines(logged, "did not load"), 0u) << logged;
+    EXPECT_EQ(loader.getResidentTextureCount(), 0u);
+    EXPECT_EQ(loader.getTotalTextureMemory(), 0u);
+    EXPECT_EQ(textureObject(loader, id), hipTextureObject_t{});
+
+    // The texture is not resident, so the next launch requests it again. With no fault it loads.
+    request(loader, {id}, 1);
+    EXPECT_NE(textureObject(loader, id), hipTextureObject_t{});
+}
+
+// The error rule of a request pass, case 2: the pass has two textures or more. They load on the
+// threads of the loader. A HIP error there cannot reach the caller: the pass returns, the process
+// lives, and the log of the loader has the error one time for each texture.
+TEST_F(RegistrationErrors, APassWithTwoTexturesLogsTheHipErrorOfAPoolThreadOneTime) {
+    ScopedFaults faults;
+    DemandTextureLoader loader(smallOptions());
+    const uint32_t a = loader.createTexture(std::make_shared<RegistrationSource>(), singleLevel());
+    const uint32_t b = loader.createTexture(std::make_shared<RegistrationSource>(), singleLevel());
+    const uint32_t c = loader.createTexture(std::make_shared<RegistrationSource>(), singleLevel());
+    const auto line = [](uint32_t id) { return "texture " + std::to_string(id) + " did not load"; };
+
+    // Pass 1: the first allocation fails. One of the two loads fails, and the other one loads.
+    faults.state->fail(HipOperation::AllocateArray, hipErrorOutOfMemory);
+    LoaderLogCapture log;
+    request(loader, {a, b}, 1);
+    EXPECT_EQ(loader.getResidentTextureCount(), 1u);
+    const uint32_t failed = textureObject(loader, a) == hipTextureObject_t{} ? a : b;
+    const uint32_t loaded = failed == a ? b : a;
+    EXPECT_NE(textureObject(loader, loaded), hipTextureObject_t{});
+    EXPECT_EQ(textureObject(loader, failed), hipTextureObject_t{});
+
+    // Pass 2: the texture that failed and a new one. Both allocations fail.
+    faults.state->fail(HipOperation::AllocateArray, hipErrorOutOfMemory, 1);
+    faults.state->fail(HipOperation::AllocateArray, hipErrorOutOfMemory, 2);
+    request(loader, {failed, c}, 0);
+    EXPECT_EQ(loader.getResidentTextureCount(), 1u);
+
+    // Pass 3: the same two textures, and both allocations fail again.
+    faults.state->fail(HipOperation::AllocateArray, hipErrorOutOfMemory, 1);
+    faults.state->fail(HipOperation::AllocateArray, hipErrorOutOfMemory, 2);
+    request(loader, {failed, c}, 0);
+    EXPECT_EQ(loader.getResidentTextureCount(), 1u);
+    const std::string logged = log.stop();
+
+    // Five loads failed. The log has one line for each of the two textures, with the HIP error.
+    size_t injected = 0;
+    for (const auto& record : faults.state->records())
+        if (record.operation == HipOperation::AllocateArray && record.injected) ++injected;
+    EXPECT_EQ(injected, 5u);
+    EXPECT_EQ(countLines(logged, line(failed)), 1u) << logged;
+    EXPECT_EQ(countLines(logged, line(c)), 1u) << logged;
+    EXPECT_EQ(countLines(logged, line(loaded)), 0u) << logged;
+    EXPECT_EQ(countLines(logged, "did not load"), 2u) << logged;
+    EXPECT_EQ(countLines(logged, hipGetErrorString(hipErrorOutOfMemory)), 2u) << logged;
+
+    // The textures are not resident, so the next launch requests them again. With no fault they load.
+    request(loader, {failed, c}, 2);
+    EXPECT_EQ(loader.getResidentTextureCount(), 3u);
+}
+
+// A HIP call of launchPrepare() that fails throws std::runtime_error. The next call uploads what
+// the call that threw did not.
+TEST_F(RegistrationErrors, LaunchPrepareThrowsTheHipErrorOfItsUploads) {
+    // The four HIP calls of a launchPrepare() that has state to upload: the resident flags, the
+    // texture objects, the sampler records, and the reset of the request count.
+    for (size_t invocation = 1; invocation <= 4; ++invocation) {
+        SCOPED_TRACE(testing::Message() << "HIP call " << invocation);
+        ScopedFaults faults;
+        DemandTextureLoader loader(smallOptions());
+        const uint32_t id = loader.createTexture(std::make_shared<RegistrationSource>(), singleLevel());
+        DeviceContext context{};
+        ASSERT_NO_FATAL_FAILURE(recordRequests(loader, {id}, context));
+        ASSERT_EQ(loader.processRequests(nullptr, context), 1u);
+        // The texture is resident on the host. The device does not have it yet.
+        ASSERT_EQ(textureObject(loader, id), hipTextureObject_t{});
+
+        const size_t callsBefore = faults.state->records().size();
+        faults.state->fail(HipOperation::PrepareLaunch, hipErrorInvalidValue, invocation);
+        const std::string text = thrownText<std::runtime_error>([&] { loader.launchPrepare(); });
+        EXPECT_TRUE(namesHipError(text, hipErrorInvalidValue)) << text;
+        // The call stopped at the HIP call that failed.
+        const auto records = faults.state->records();
+        ASSERT_EQ(records.size(), callsBefore + invocation);
+        EXPECT_EQ(records.back().operation, HipOperation::PrepareLaunch);
+        EXPECT_TRUE(records.back().injected);
+
+        // The form with a typed context throws too, and leaves the context of the caller.
+        faults.state->fail(HipOperation::PrepareLaunch, hipErrorInvalidValue, 1);
+        DeviceContext typed{};
+        typed.maxRequests = 77;
+        EXPECT_THROW(loader.launchPrepare(nullptr, typed), std::runtime_error);
+        EXPECT_EQ(typed.maxRequests, 77u);
+        EXPECT_EQ(typed.textures, nullptr);
+
+        // With no fault the next call uploads the state: the device has the texture and no request.
+        ASSERT_NO_THROW(loader.launchPrepare());
+        ASSERT_EQ(hipDeviceSynchronize(), hipSuccess);
+        EXPECT_NE(textureObject(loader, id), hipTextureObject_t{});
+        uint32_t resident = 0, count = UINT32_MAX;
+        ASSERT_EQ(hipMemcpy(&resident, context.residentFlags, sizeof(resident), hipMemcpyDeviceToHost), hipSuccess);
+        ASSERT_EQ(hipMemcpy(&count, context.requestCount, sizeof(count), hipMemcpyDeviceToHost), hipSuccess);
+        EXPECT_EQ(resident, 1u);
+        EXPECT_EQ(count, 0u);
+    }
+}
+
+// A HIP call of processRequests() that reads the requests of the launch and fails throws
+// std::runtime_error. The pass loads nothing, and the next pass reads the same requests.
+TEST_F(RegistrationErrors, ProcessRequestsThrowsTheHipErrorOfItsReadback) {
+    // The four HIP calls: three copies from the device, and the wait for the stream.
+    for (size_t invocation = 1; invocation <= 4; ++invocation) {
+        SCOPED_TRACE(testing::Message() << "HIP call " << invocation);
+        ScopedFaults faults;
+        DemandTextureLoader loader(smallOptions());
+        auto source = std::make_shared<RegistrationSource>();
+        const uint32_t id = loader.createTexture(source, singleLevel());
+        DeviceContext context{};
+        ASSERT_NO_FATAL_FAILURE(recordRequests(loader, {id}, context));
+
+        faults.state->fail(HipOperation::ReadRequests, hipErrorInvalidValue, invocation);
+        const std::string text = thrownText<std::runtime_error>([&] { loader.processRequests(nullptr, context); });
+        EXPECT_TRUE(namesHipError(text, hipErrorInvalidValue)) << text;
+        ASSERT_EQ(hipDeviceSynchronize(), hipSuccess);
+        EXPECT_EQ(source->reads, 0u);
+        EXPECT_EQ(loader.getResidentTextureCount(), 0u);
+        EXPECT_EQ(loader.getRequestCount(), 0u);
+
+        // The requests are still on the device. With no fault the pass loads the texture.
+        EXPECT_EQ(loader.processRequests(nullptr, context), 1u);
+        EXPECT_EQ(loader.getRequestCount(), 1u);
+        EXPECT_EQ(loader.getResidentTextureCount(), 1u);
+    }
 }
 
 class RegistrationUploadFailure : public HipTestFixture,
@@ -696,8 +876,12 @@ TEST_P(RegistrationUploadFailure, FailureRollbackCleanupAndRetry) {
     faults.state->fail(failureOperation, hipErrorInvalidValue);
     if (failureOperation != allocation)
         faults.state->fail(cleanup, hipErrorUnknown);
-    request(loader, {texture}, 0);
-    EXPECT_EQ(loader.getLastError(), LoaderError::HipError);
+    // One texture: the load is on the thread of the caller, and its HIP error throws. The text has
+    // the HIP error of the load, and that of the cleanup when the cleanup failed too.
+    std::string text;
+    ASSERT_NO_FATAL_FAILURE(requestThrows(loader, {texture}, text));
+    EXPECT_TRUE(namesHipError(text, hipErrorInvalidValue)) << text;
+    EXPECT_EQ(namesHipError(text, hipErrorUnknown), failureOperation != allocation) << text;
     EXPECT_EQ(loader.getResidentTextureCount(), 0u);
     EXPECT_EQ(loader.getTotalTextureMemory(), 0u);
     EXPECT_EQ(textureObject(loader, texture), hipTextureObject_t{});

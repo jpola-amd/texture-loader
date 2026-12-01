@@ -840,9 +840,10 @@ TEST_P(MipFilteringTest, FailedMultilevelLoadNeverPublishesAndRetryRetainsMode) 
         ASSERT_EQ(harness_.sample(loader_->getDeviceContext(), {miss}, results), hipSuccess);
         ASSERT_EQ(results.size(), 1u);
         EXPECT_EQ(results[0].resident, 0u);
-        EXPECT_EQ(loader_->processRequests(nullptr, loader_->getDeviceContext()), 0u);
-        EXPECT_EQ(loader_->getLastError(), error == hipErrorOutOfMemory ? LoaderError::OutOfMemory
-                                                                      : LoaderError::HipError);
+        // The pass has one texture, so the HIP error of its load throws. The text has the HIP error.
+        const std::string text = thrownText<std::runtime_error>(
+            [&] { loader_->processRequests(nullptr, loader_->getDeviceContext()); });
+        EXPECT_TRUE(namesHipError(text, error)) << text;
         EXPECT_EQ(loader_->getTotalTextureMemory(), 0u);
         EXPECT_EQ(loader_->getResidentTextureCount(), 0u);
         const auto records = faults_->records();

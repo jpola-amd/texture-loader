@@ -377,9 +377,8 @@ TEST_F( VmmBlockTest, EachLoaderRefusesTheBlockOfTheOther )
     // The VMM loader refuses the block of the hardware loader.
     ASSERT_NO_FATAL_FAILURE( expectRefused( "the block of the hardware loader", hardwareBlock, vmmBlock ) );
 
-    // The hardware loader refuses the block of the VMM loader, with its error code.
-    EXPECT_EQ( hardware.processRequests( stream_, vmmBlock ), 0u );
-    EXPECT_EQ( hardware.getLastError(), LoaderError::InvalidParameter );
+    // The hardware loader refuses the block of the VMM loader, with the same exception.
+    EXPECT_THROW( hardware.processRequests( stream_, vmmBlock ), std::invalid_argument );
     EXPECT_EQ( hardware.getRequestCount(), 0u );
     EXPECT_EQ( hardware.getResidentTextureCount(), 0u );
     ASSERT_EQ( hipStreamSynchronize( stream_ ), hipSuccess );

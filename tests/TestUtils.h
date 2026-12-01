@@ -6,6 +6,7 @@
 #include <gtest/gtest.h>
 #include <hip/hip_runtime.h>
 #include <DemandLoading/DemandTextureLoader.h>
+#include <DemandLoading/Logging.h>
 #include "SamplingTestSupport.h"
 
 #include <cstdint>
@@ -102,6 +103,49 @@ std::string thrownText(Call&& call) {
 /// True when the text has the name that HIP gives to the error.
 inline bool namesHipError(const std::string& text, hipError_t error) {
     return text.find(hipGetErrorString(error)) != std::string::npos;
+}
+
+/// Takes what the loader writes to its log while the object lives. The log of the loader goes to
+/// stderr. The object sets the log level to Error, and stop() sets the level of before again.
+class LoaderLogCapture {
+public:
+    LoaderLogCapture() : level_(getLogLevel()) {
+        setLogLevel(LogLevel::Error);
+        testing::internal::CaptureStderr();
+    }
+    ~LoaderLogCapture() {
+        if (active_)
+            stop();
+    }
+    LoaderLogCapture(const LoaderLogCapture&) = delete;
+    LoaderLogCapture& operator=(const LoaderLogCapture&) = delete;
+
+    /// Ends the capture and returns the text.
+    std::string stop() {
+        active_ = false;
+        std::string text = testing::internal::GetCapturedStderr();
+        setLogLevel(level_);
+        return text;
+    }
+
+private:
+    LogLevel level_;
+    bool active_ = true;
+};
+
+/// The number of lines of the text that have the part.
+inline size_t countLines(const std::string& text, const std::string& part) {
+    size_t count = 0;
+    size_t begin = 0;
+    while (begin < text.size()) {
+        size_t end = text.find('\n', begin);
+        if (end == std::string::npos)
+            end = text.size();
+        if (text.substr(begin, end - begin).find(part) != std::string::npos)
+            ++count;
+        begin = end + 1;
+    }
+    return count;
 }
 
 /// Generate test image data (solid color or gradient)
