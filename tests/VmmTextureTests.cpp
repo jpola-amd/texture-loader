@@ -3,6 +3,7 @@
 
 #include "VmmLoaderTestUtils.h"
 #include <stdexcept>
+#include <type_traits>
 
 namespace hip_demand::vmm::test {
 
@@ -16,6 +17,10 @@ std::shared_ptr<TestImage> image1024( uint32_t numChannels = 1, uint32_t numMipL
 {
     return std::make_shared<TestImage>( 1024, 1024, numMipLevels, true, 0xAA, numChannels );
 }
+
+// Names the type that a member function returns. For decltype() only: the function has no body.
+template <typename Result, typename Class, typename... Arguments>
+Result returnTypeOf( Result ( Class::* )( Arguments... ) );
 
 }  // namespace
 
@@ -60,8 +65,39 @@ TEST_F( VmmTextureTest, TexturesGetSequentialIds )
 {
     createLoader( defaultOptions() );
     for( uint32_t i = 0; i < options_.maxTextures; ++i )
-        EXPECT_EQ( loader_->createTexture( image1024(), TextureDescriptor{} ).getId(), i );
+        EXPECT_EQ( loader_->createTexture( image1024(), TextureDescriptor{} ), i );
     EXPECT_EQ( loader_->getStatistics().numTextures, options_.maxTextures );
+}
+
+// The two functions return the id, and no object that the caller must ask for the id.
+static_assert( std::is_same_v<decltype( returnTypeOf( &DemandTextureLoader::createTexture ) ), uint32_t> );
+static_assert( std::is_same_v<decltype( returnTypeOf( &DemandTextureLoader::createUdimTexture ) ), uint32_t> );
+
+TEST_F( VmmTextureTest, EachCallThatReturnsUsesTheNextIds )
+{
+    createLoader( defaultOptions() );
+    const auto image = image1024();
+    EXPECT_EQ( loader_->createTexture( image, TextureDescriptor{} ), 0u );
+    // The same image source again gets a new id.
+    EXPECT_EQ( loader_->createTexture( image, TextureDescriptor{} ), 1u );
+    // A call that throws uses no id.
+    EXPECT_THROW( loader_->createTexture( nullptr, TextureDescriptor{} ), std::invalid_argument );
+
+    // A grid returns the id of its first entry. Each entry takes one id, also an empty cell.
+    const std::vector<std::shared_ptr<ImageSource>> cells{ image, nullptr, nullptr, image };
+    const uint32_t grid = loader_->createUdimTexture( cells, std::vector<TextureDescriptor>( 4 ), 2, 2 );
+    EXPECT_EQ( grid, 2u );
+    const uint32_t last = loader_->createTexture( image, TextureDescriptor{} );
+    EXPECT_EQ( last, 6u );
+    // The statistics do not count the two empty cells.
+    EXPECT_EQ( loader_->getStatistics().numTextures, 5u );
+
+    // The device has the same ids: the last entry of the grid, and the texture after the grid.
+    requestResources( { textureInfoResourceId( grid + 3 ), textureInfoResourceId( last ) } );
+    EXPECT_TRUE( readTextureInfo( grid + 3 ).isLoaded() );
+    EXPECT_EQ( readTextureInfo( grid + 3 ).udimStartTexture, grid );
+    EXPECT_TRUE( readTextureInfo( last ).isLoaded() );
+    EXPECT_FALSE( readTextureInfo( last ).isUdim() );
 }
 
 TEST_F( VmmTextureTest, NullImageIsRejected )
@@ -110,7 +146,7 @@ TEST_F( VmmTextureTest, UdimGridIsValidated )
     EXPECT_NO_THROW( loader_->createUdimTexture( withEmptyCell, unnormalized, 2, 2 ) );
 
     // Nothing was created by the rejected calls.
-    EXPECT_EQ( loader_->createTexture( image1024(), TextureDescriptor{} ).getId(), 4u );
+    EXPECT_EQ( loader_->createTexture( image1024(), TextureDescriptor{} ), 4u );
 }
 
 TEST_F( VmmTextureTest, UdimCellsCarryTheGrid )
@@ -120,8 +156,8 @@ TEST_F( VmmTextureTest, UdimCellsCarryTheGrid )
 
     // A 2x1 grid of 2 channels: cell 1's second channel is empty.
     const std::vector<std::shared_ptr<ImageSource>> images{ image1024(), image1024( 4 ), image1024(), nullptr };
-    const DemandTexture& entry = loader_->createUdimTexture( images, std::vector<TextureDescriptor>( 4 ), 2, 1, 2 );
-    EXPECT_EQ( entry.getId(), 1u );
+    const uint32_t entry = loader_->createUdimTexture( images, std::vector<TextureDescriptor>( 4 ), 2, 1, 2 );
+    EXPECT_EQ( entry, 1u );
     EXPECT_EQ( loader_->getStatistics().numTextures, 4u );
 
     for( uint32_t id = 1; id <= 4; ++id )
@@ -151,10 +187,10 @@ TEST_F( VmmTextureTest, UdimCellsCarryTheGrid )
 TEST_F( VmmTextureTest, AllEmptyUdimGridIsValid )
 {
     createLoader( defaultOptions() );
-    const DemandTexture& entry = loader_->createUdimTexture( { nullptr, nullptr }, std::vector<TextureDescriptor>( 2 ), 2, 1 );
+    const uint32_t entry = loader_->createUdimTexture( { nullptr, nullptr }, std::vector<TextureDescriptor>( 2 ), 2, 1 );
     EXPECT_EQ( loader_->getStatistics().numTextures, 0u );
-    requestResources( { textureInfoResourceId( entry.getId() ) } );
-    const DeviceTextureInfo info = readTextureInfo( entry.getId() );
+    requestResources( { textureInfoResourceId( entry ) } );
+    const DeviceTextureInfo info = readTextureInfo( entry );
     EXPECT_TRUE( info.isLoaded() );
     EXPECT_TRUE( info.isEmpty() );
     EXPECT_TRUE( info.isUdim() );
@@ -182,14 +218,14 @@ TEST_F( VmmTextureTest, InvalidImagesDoNotLoad )
     };
     for( const auto& image : images )
     {
-        const DemandTexture& texture = loader_->createTexture( image, TextureDescriptor{} );
-        requestResources( { textureInfoResourceId( texture.getId() ) } );
-        EXPECT_FALSE( isResourceResident( textureInfoResourceId( texture.getId() ) ) ) << "texture " << texture.getId();
-        EXPECT_FALSE( readTextureInfo( texture.getId() ).isLoaded() ) << "texture " << texture.getId();
+        const uint32_t texture = loader_->createTexture( image, TextureDescriptor{} );
+        requestResources( { textureInfoResourceId( texture ) } );
+        EXPECT_FALSE( isResourceResident( textureInfoResourceId( texture ) ) ) << "texture " << texture;
+        EXPECT_FALSE( readTextureInfo( texture ).isLoaded() ) << "texture " << texture;
     }
 
     // The loader goes on serving valid textures, from the first page: the failed ones got none.
-    const DemandTexture&    texture = loader_->createTexture( image1024(), TextureDescriptor{} );
+    const uint32_t          texture = loader_->createTexture( image1024(), TextureDescriptor{} );
     const DeviceTextureInfo info    = loadTextureInfo( texture );
     EXPECT_EQ( info.getMipLevel( 0 ).startPage, 0u );
     EXPECT_EQ( loadLevel0( info ).size(), 16u );
@@ -202,23 +238,23 @@ TEST_F( VmmTextureTest, TextureBeyondTheVirtualPagesDoesNotLoad )
     createLoader( options );
 
     // 16 pages do not fit; after the failure, a texture of 4 pages and one of 1 do, and the next 4 do not.
-    const DemandTexture& large = loader_->createTexture( std::make_shared<TestImage>( 1024, 1024, 1, true, 0xAA ), TextureDescriptor{} );
-    requestResources( { textureInfoResourceId( large.getId() ) } );
-    EXPECT_FALSE( isResourceResident( textureInfoResourceId( large.getId() ) ) );
-    EXPECT_FALSE( readTextureInfo( large.getId() ).isLoaded() );
+    const uint32_t large = loader_->createTexture( std::make_shared<TestImage>( 1024, 1024, 1, true, 0xAA ), TextureDescriptor{} );
+    requestResources( { textureInfoResourceId( large ) } );
+    EXPECT_FALSE( isResourceResident( textureInfoResourceId( large ) ) );
+    EXPECT_FALSE( readTextureInfo( large ).isLoaded() );
 
-    const DemandTexture&    medium     = loader_->createTexture( std::make_shared<TestImage>( 512, 512, 1, true, 0xAA ), TextureDescriptor{} );
+    const uint32_t          medium     = loader_->createTexture( std::make_shared<TestImage>( 512, 512, 1, true, 0xAA ), TextureDescriptor{} );
     const DeviceTextureInfo mediumInfo = loadTextureInfo( medium );
     EXPECT_EQ( mediumInfo.getMipLevel( 0 ).startPage, 0u );
     EXPECT_EQ( loadLevel0( mediumInfo ).size(), 4u );
 
-    const DemandTexture&    small     = loader_->createTexture( std::make_shared<TestImage>( 256, 256, 1, true, 0xAA ), TextureDescriptor{} );
+    const uint32_t          small     = loader_->createTexture( std::make_shared<TestImage>( 256, 256, 1, true, 0xAA ), TextureDescriptor{} );
     const DeviceTextureInfo smallInfo = loadTextureInfo( small );
     EXPECT_EQ( smallInfo.mipTailPage, 4u );
 
-    const DemandTexture& last = loader_->createTexture( std::make_shared<TestImage>( 512, 512, 1, true, 0xAA ), TextureDescriptor{} );
-    requestResources( { textureInfoResourceId( last.getId() ) } );
-    EXPECT_FALSE( readTextureInfo( last.getId() ).isLoaded() );
+    const uint32_t last = loader_->createTexture( std::make_shared<TestImage>( 512, 512, 1, true, 0xAA ), TextureDescriptor{} );
+    requestResources( { textureInfoResourceId( last ) } );
+    EXPECT_FALSE( readTextureInfo( last ).isLoaded() );
 }
 
 // --- layout ---
@@ -378,7 +414,7 @@ TEST_F( VmmTextureTest, MoreTiledLevelsThanWordsAreClamped )
 
     // 131072x131072 8-bit: levels 0..9 would be tiled (level 9 is one 256x256 tile), so the texture keeps its first
     // nine levels and loses the tail. Its finest level spans 16 GiB, more than 32-bit offsets reach.
-    const DemandTexture&    texture = loader_->createTexture( std::make_shared<TestImage>( 131072, 131072, 18, true, 0 ), TextureDescriptor{} );
+    const uint32_t          texture = loader_->createTexture( std::make_shared<TestImage>( 131072, 131072, 18, true, 0 ), TextureDescriptor{} );
     const DeviceTextureInfo info    = loadTextureInfo( texture );
     EXPECT_EQ( info.mipCount(), MAX_TILED_MIP_LEVELS );
     EXPECT_EQ( info.mipTailFirstLevel(), MAX_TILED_MIP_LEVELS );

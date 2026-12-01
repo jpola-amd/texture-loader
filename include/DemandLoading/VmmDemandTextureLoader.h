@@ -132,25 +132,28 @@ struct Statistics
     size_t numUnloadedPages = 0;
 };
 
-class DemandTexture
-{
-  public:
-    virtual ~DemandTexture()       = default;
-    virtual uint32_t getId() const = 0;
-};
-
 class DemandTextureLoader
 {
   public:
     virtual ~DemandTextureLoader() = default;
 
-    virtual const DemandTexture& createTexture( std::shared_ptr<ImageSource> imageSource, const TextureDescriptor& textureDesc ) = 0;
+    /// Registers an image and returns the id of its texture. The first id is 0, and each texture takes the next id.
+    /// Each call returns a new id, also for the same image source. The call does not open the image.
+    /// Throws std::invalid_argument for no image source, and std::runtime_error when Options::maxTextures ids are
+    /// in use. A call that throws one of them registers nothing and uses no id.
+    virtual uint32_t createTexture( std::shared_ptr<ImageSource> imageSource, const TextureDescriptor& textureDesc ) = 0;
 
-    virtual const DemandTexture& createUdimTexture( const std::vector<std::shared_ptr<ImageSource>>& imageSources,
-                                                    const std::vector<TextureDescriptor>&            textureDescs,
-                                                    uint32_t                                         udim,
-                                                    uint32_t                                         vdim,
-                                                    uint32_t numChannels = 1 ) = 0;
+    /// Registers the textures of a UDIM grid and returns the id of the first one. The shaders sample the grid with
+    /// that id. Each entry of imageSources takes one id, also a null entry, which is an empty cell. The entry of
+    /// cell ( u, v ) and channel c is at ( v * udim + u ) * numChannels + c, and its id is the returned id plus
+    /// that number.
+    /// Throws std::invalid_argument for a wrong argument, and std::runtime_error when the ids do not fit in
+    /// Options::maxTextures. A call that throws one of them registers nothing and uses no id.
+    virtual uint32_t createUdimTexture( const std::vector<std::shared_ptr<ImageSource>>& imageSources,
+                                        const std::vector<TextureDescriptor>&            textureDescs,
+                                        uint32_t                                         udim,
+                                        uint32_t                                         vdim,
+                                        uint32_t numChannels = 1 ) = 0;
     virtual void   launchPrepare( hipStream_t stream, DeviceContext& deviceContext )         = 0;
     virtual Ticket processRequests( hipStream_t stream, const DeviceContext& deviceContext ) = 0;
 

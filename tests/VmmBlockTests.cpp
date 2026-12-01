@@ -197,7 +197,7 @@ TEST_F( VmmBlockTest, LaunchPrepareFillsTheBlock )
 TEST_F( VmmBlockTest, LaunchPrepareWithABlockPreparesTheLaunch )
 {
     createLoader( defaultOptions() );
-    const DemandTexture&    texture = loader_->createTexture( tilesImage(), TextureDescriptor{} );
+    const uint32_t          texture = loader_->createTexture( tilesImage(), TextureDescriptor{} );
     const DeviceTextureInfo info    = loadTextureInfo( texture );
     const uint32_t          page    = tilePageId( info, 0, 0, 0 );
     requestResources( { pageResourceId( page ) } );
@@ -206,7 +206,7 @@ TEST_F( VmmBlockTest, LaunchPrepareWithABlockPreparesTheLaunch )
     DeviceContextBlock block;
     ASSERT_NO_FATAL_FAILURE( prepare( block ) );
     ASSERT_NO_FATAL_FAILURE( writeWord( vmm::deviceContext( block ).referenceBits, 0xC0FFEE11u ) );
-    loader_->unloadTexture( texture.getId() );
+    loader_->unloadTexture( texture );
     ASSERT_EQ( impl_->pendingUnloadCount(), 1u );
 
     ASSERT_NO_FATAL_FAILURE( prepare( block ) );
@@ -218,13 +218,13 @@ TEST_F( VmmBlockTest, LaunchPrepareWithABlockPreparesTheLaunch )
 TEST_F( VmmBlockTest, ProcessRequestsLoadsTheRequestsOfTheBlock )
 {
     createLoader( defaultOptions() );
-    const DemandTexture& texture = loader_->createTexture( tilesImage(), TextureDescriptor{} );
+    const uint32_t texture = loader_->createTexture( tilesImage(), TextureDescriptor{} );
 
     // The metadata of the texture, then two tiles of its finest level.
-    Ticket ticket = requestThroughBlock( { textureInfoResourceId( texture.getId() ) } );
+    Ticket ticket = requestThroughBlock( { textureInfoResourceId( texture ) } );
     EXPECT_EQ( ticket.numTasksTotal(), 1 );
     EXPECT_EQ( ticket.numTasksRemaining(), 0 );
-    const DeviceTextureInfo info = readTextureInfo( texture.getId() );
+    const DeviceTextureInfo info = readTextureInfo( texture );
     ASSERT_TRUE( info.isLoaded() );
 
     const uint32_t first  = tilePageId( info, 0, 0, 0 );

@@ -98,8 +98,8 @@ TEST_F( VmmRequestTest, MipTailIsReadPackedIntoOnePage )
 TEST_F( VmmRequestTest, RequestsOutsideAnyTextureAreDropped )
 {
     createLoader( defaultOptions() );
-    const auto           image   = tilesImage();
-    const DemandTexture& texture = loader_->createTexture( image, TextureDescriptor{} );
+    const auto     image   = tilesImage();
+    const uint32_t texture = loader_->createTexture( image, TextureDescriptor{} );
 
     // A page before its texture's metadata is loaded belongs to no level yet.
     requestResources( { pageResourceId( 0 ) } );

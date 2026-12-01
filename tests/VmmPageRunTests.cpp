@@ -25,7 +25,7 @@ class VmmPageRunTest : public VmmLoaderTest
     // A 1024x1024 8-bit texture of noise. Its tiles are 256x256, so the finest level has 4 by 4 of them.
     DeviceTextureInfo createNoiseTexture( uint32_t numMipLevels = 1 )
     {
-        const DemandTexture& texture =
+        const uint32_t texture =
             loader_->createTexture( std::make_shared<TestImage>( 1024, 1024, numMipLevels, TestImage::Pattern::Noise ),
                                     TextureDescriptor{} );
         return loadTextureInfo( texture );
@@ -135,7 +135,7 @@ TEST_F( VmmPageRunTest, WhiteTilesShareOnePageWithoutABudget )
     Options options                 = unlimitedOptions();
     options.coalesceWhiteBlackTiles = true;
     createLoader( options );
-    const DemandTexture& texture =
+    const uint32_t texture =
         loader_->createTexture( std::make_shared<TestImage>( 1024, 1024, 1, true, 255 ), TextureDescriptor{} );
     const DeviceTextureInfo     info  = loadTextureInfo( texture );
     const std::vector<uint32_t> pages = loadLevel0( info );

@@ -151,7 +151,7 @@ TEST_F( VmmWhiteBlackTileTest, WhiteTilesShareOnePhysicalPage )
 {
     createLoader( true );
     // 1024x1024 8-bit tiles are 256x256: 16 tiles on the finest level.
-    const DemandTexture&        texture = loader_->createTexture( std::make_shared<TestImage>( 1024, 1024, 1, true, 255 ), TextureDescriptor{} );
+    const uint32_t              texture = loader_->createTexture( std::make_shared<TestImage>( 1024, 1024, 1, true, 255 ), TextureDescriptor{} );
     const DeviceTextureInfo     info    = loadTextureInfo( texture );
     const std::vector<uint32_t> pages   = loadLevel0( info );
     ASSERT_EQ( pages.size(), 16u );
@@ -169,7 +169,7 @@ TEST_F( VmmWhiteBlackTileTest, RgbWhiteTilesShareOnePhysicalPage )
 {
     createLoader( true );
     // 1024x1024 rgb8 tiles are 128x128 and fill 48 KiB of their 64 KiB page: 64 tiles on the finest level.
-    const DemandTexture&        texture = loader_->createTexture( std::make_shared<TestImage>( 1024, 1024, 1, true, 255, 3 ), TextureDescriptor{} );
+    const uint32_t              texture = loader_->createTexture( std::make_shared<TestImage>( 1024, 1024, 1, true, 255, 3 ), TextureDescriptor{} );
     const DeviceTextureInfo     info    = loadTextureInfo( texture );
     const std::vector<uint32_t> pages   = loadLevel0( info );
     ASSERT_EQ( pages.size(), 64u );
@@ -195,7 +195,7 @@ bool insideLevel1000( uint32_t x, uint32_t y )
 TEST_F( VmmWhiteBlackTileTest, EdgeTilesJoinThePageOfAnInsideTile )
 {
     createLoader( true );
-    const DemandTexture&        texture = loader_->createTexture( std::make_shared<TestImage>( 1000, 1000, 1, true, 255 ), TextureDescriptor{} );
+    const uint32_t              texture = loader_->createTexture( std::make_shared<TestImage>( 1000, 1000, 1, true, 255 ), TextureDescriptor{} );
     const DeviceTextureInfo     info    = loadTextureInfo( texture );
     const std::vector<uint32_t> inside  = loadLevel0Tiles( info, insideLevel1000 );
     ASSERT_EQ( inside.size(), 9u );
@@ -215,7 +215,7 @@ TEST_F( VmmWhiteBlackTileTest, EdgeTilesJoinThePageOfAnInsideTile )
 TEST_F( VmmWhiteBlackTileTest, EdgeTilesStartNoSharedPage )
 {
     createLoader( true );
-    const DemandTexture&        texture = loader_->createTexture( std::make_shared<TestImage>( 1000, 1000, 1, true, 255 ), TextureDescriptor{} );
+    const uint32_t              texture = loader_->createTexture( std::make_shared<TestImage>( 1000, 1000, 1, true, 255 ), TextureDescriptor{} );
     const DeviceTextureInfo     info    = loadTextureInfo( texture );
     const std::vector<uint32_t> edge    = loadLevel0Tiles( info, []( uint32_t x, uint32_t y ) { return !insideLevel1000( x, y ); } );
     ASSERT_EQ( edge.size(), 7u );
@@ -234,12 +234,12 @@ TEST_F( VmmWhiteBlackTileTest, EdgeTilesStartNoSharedPage )
 TEST_F( VmmWhiteBlackTileTest, TexturesShareThePageOfATexel )
 {
     createLoader( true );
-    const DemandTexture& white         = loader_->createTexture( std::make_shared<TestImage>( 1024, 512, 1, true, 255 ), TextureDescriptor{} );
-    const DemandTexture& whiteToo      = loader_->createTexture( std::make_shared<TestImage>( 512, 512, 1, true, 255 ), TextureDescriptor{} );
-    const DemandTexture& black         = loader_->createTexture( std::make_shared<TestImage>( 512, 512, 1, true, 0 ), TextureDescriptor{} );
-    const auto           whitePages    = loadLevel0( loadTextureInfo( white ) );
-    const auto           whiteTooPages = loadLevel0( loadTextureInfo( whiteToo ) );
-    const auto           blackPages    = loadLevel0( loadTextureInfo( black ) );
+    const uint32_t white         = loader_->createTexture( std::make_shared<TestImage>( 1024, 512, 1, true, 255 ), TextureDescriptor{} );
+    const uint32_t whiteToo      = loader_->createTexture( std::make_shared<TestImage>( 512, 512, 1, true, 255 ), TextureDescriptor{} );
+    const uint32_t black         = loader_->createTexture( std::make_shared<TestImage>( 512, 512, 1, true, 0 ), TextureDescriptor{} );
+    const auto     whitePages    = loadLevel0( loadTextureInfo( white ) );
+    const auto     whiteTooPages = loadLevel0( loadTextureInfo( whiteToo ) );
+    const auto     blackPages    = loadLevel0( loadTextureInfo( black ) );
     ASSERT_EQ( whitePages.size(), 8u );
     ASSERT_EQ( whiteTooPages.size(), 4u );
     ASSERT_EQ( blackPages.size(), 4u );
@@ -255,7 +255,7 @@ TEST_F( VmmWhiteBlackTileTest, TexturesShareThePageOfATexel )
 TEST_F( VmmWhiteBlackTileTest, GreyTilesGetTheirOwnPages )
 {
     createLoader( true );
-    const DemandTexture&        texture = loader_->createTexture( std::make_shared<TestImage>( 1024, 1024, 1, true, 128 ), TextureDescriptor{} );
+    const uint32_t              texture = loader_->createTexture( std::make_shared<TestImage>( 1024, 1024, 1, true, 128 ), TextureDescriptor{} );
     const std::vector<uint32_t> pages   = loadLevel0( loadTextureInfo( texture ) );
     ASSERT_EQ( pages.size(), 16u );
 
@@ -268,7 +268,7 @@ TEST_F( VmmWhiteBlackTileTest, GreyTilesGetTheirOwnPages )
 TEST_F( VmmWhiteBlackTileTest, OtherTilesGetTheirOwnPages )
 {
     createLoader( true );
-    const DemandTexture&        texture = loader_->createTexture( std::make_shared<TestImage>( 1024, 1024, 1, false, 0 ), TextureDescriptor{} );
+    const uint32_t              texture = loader_->createTexture( std::make_shared<TestImage>( 1024, 1024, 1, false, 0 ), TextureDescriptor{} );
     const std::vector<uint32_t> pages   = loadLevel0( loadTextureInfo( texture ) );
     ASSERT_EQ( pages.size(), 16u );
 
@@ -281,7 +281,7 @@ TEST_F( VmmWhiteBlackTileTest, OtherTilesGetTheirOwnPages )
 TEST_F( VmmWhiteBlackTileTest, SharingIsOffByDefault )
 {
     createLoader( false );
-    const DemandTexture&        texture = loader_->createTexture( std::make_shared<TestImage>( 1024, 1024, 1, true, 255 ), TextureDescriptor{} );
+    const uint32_t              texture = loader_->createTexture( std::make_shared<TestImage>( 1024, 1024, 1, true, 255 ), TextureDescriptor{} );
     const std::vector<uint32_t> pages   = loadLevel0( loadTextureInfo( texture ) );
 
     EXPECT_EQ( impl_->physicalPageCount(), pages.size() );

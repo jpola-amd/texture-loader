@@ -54,14 +54,14 @@ class VmmPreloadTest : public VmmLoaderTest
 TEST_F( VmmPreloadTest, MetadataAndMipTailAreResidentAfterLaunchPrepare )
 {
     createLoader( preloadOptions() );
-    const auto           image   = tilesImage();
-    const DemandTexture& texture = loader_->createTexture( image, TextureDescriptor{} );
+    const auto     image   = tilesImage();
+    const uint32_t texture = loader_->createTexture( image, TextureDescriptor{} );
     EXPECT_FALSE( image->isOpen() ) << "nothing is loaded before the launch is prepared";
 
     prepareLaunch();
     EXPECT_TRUE( image->isOpen() );
-    ASSERT_TRUE( isTextureLoaded( texture.getId() ) );
-    const DeviceTextureInfo info = readTextureInfo( texture.getId() );
+    ASSERT_TRUE( isTextureLoaded( texture ) );
+    const DeviceTextureInfo info = readTextureInfo( texture );
     ASSERT_EQ( info.mipTailFirstLevel(), 3u );
     ASSERT_TRUE( isResident( info.mipTailPage ) );
 
@@ -84,7 +84,7 @@ TEST_F( VmmPreloadTest, MetadataAndMipTailAreResidentAfterLaunchPrepare )
     EXPECT_EQ( stats.bytesTransferredToDevice, pageBytes );
 
     // A launch that reads both finds nothing missing, and one that reads a tile gets it in its own pass.
-    EXPECT_EQ( requestResources( { textureInfoResourceId( texture.getId() ), pageResourceId( info.mipTailPage ) } ).numTasksTotal(), 0 );
+    EXPECT_EQ( requestResources( { textureInfoResourceId( texture ), pageResourceId( info.mipTailPage ) } ).numTasksTotal(), 0 );
     EXPECT_EQ( requestResources( { pageResourceId( tilePageId( info, 0, 1, 2 ) ) } ).numTasksTotal(), 1 );
     EXPECT_EQ( readPage( tilePageId( info, 0, 1, 2 ), 4 ), TestImage::tileMarker( 0, 1, 2 ) );
     EXPECT_EQ( image->mipTailReads().size(), 1u );
@@ -93,23 +93,23 @@ TEST_F( VmmPreloadTest, MetadataAndMipTailAreResidentAfterLaunchPrepare )
 TEST_F( VmmPreloadTest, TexturesCreatedLaterAreLoadedByTheNextLaunchPrepare )
 {
     createLoader( preloadOptions() );
-    const auto           firstImage = tilesImage();
-    const DemandTexture& first      = loader_->createTexture( firstImage, TextureDescriptor{} );
+    const auto     firstImage = tilesImage();
+    const uint32_t first      = loader_->createTexture( firstImage, TextureDescriptor{} );
     prepareLaunch();
-    ASSERT_TRUE( isTextureLoaded( first.getId() ) );
+    ASSERT_TRUE( isTextureLoaded( first ) );
 
-    const auto           secondImage = tilesImage();
-    const DemandTexture& second      = loader_->createTexture( secondImage, TextureDescriptor{} );
-    EXPECT_FALSE( isTextureLoaded( second.getId() ) );
+    const auto     secondImage = tilesImage();
+    const uint32_t second      = loader_->createTexture( secondImage, TextureDescriptor{} );
+    EXPECT_FALSE( isTextureLoaded( second ) );
     runPass();
-    ASSERT_TRUE( isTextureLoaded( second.getId() ) );
-    EXPECT_TRUE( isResident( readTextureInfo( second.getId() ).mipTailPage ) );
+    ASSERT_TRUE( isTextureLoaded( second ) );
+    EXPECT_TRUE( isResident( readTextureInfo( second ).mipTailPage ) );
 
     // The first texture was loaded once, and its pages are where they were.
     EXPECT_EQ( firstImage->mipTailReads().size(), 1u );
     EXPECT_EQ( secondImage->mipTailReads().size(), 1u );
-    EXPECT_EQ( readTextureInfo( first.getId() ).mipTailPage, 21u );
-    EXPECT_EQ( readTextureInfo( second.getId() ).mipTailPage, 43u );
+    EXPECT_EQ( readTextureInfo( first ).mipTailPage, 21u );
+    EXPECT_EQ( readTextureInfo( second ).mipTailPage, 43u );
     EXPECT_EQ( loader_->getStatistics().residentTileBytes, 2 * pageBytes );
 }
 
@@ -135,18 +135,17 @@ TEST_F( VmmPreloadTest, UdimCellsAreLoaded )
 {
     createLoader( preloadOptions() );
     // A 2x1 grid whose second cell is empty.
-    const DemandTexture& entry =
-        loader_->createUdimTexture( { tilesImage(), nullptr }, std::vector<TextureDescriptor>( 2 ), 2, 1 );
+    const uint32_t entry = loader_->createUdimTexture( { tilesImage(), nullptr }, std::vector<TextureDescriptor>( 2 ), 2, 1 );
     prepareLaunch();
 
-    ASSERT_TRUE( isTextureLoaded( entry.getId() ) );
-    const DeviceTextureInfo cell = readTextureInfo( entry.getId() );
+    ASSERT_TRUE( isTextureLoaded( entry ) );
+    const DeviceTextureInfo cell = readTextureInfo( entry );
     EXPECT_TRUE( cell.isUdim() );
     EXPECT_FALSE( cell.isEmpty() );
     EXPECT_TRUE( isResident( cell.mipTailPage ) );
 
-    ASSERT_TRUE( isTextureLoaded( entry.getId() + 1 ) );
-    const DeviceTextureInfo empty = readTextureInfo( entry.getId() + 1 );
+    ASSERT_TRUE( isTextureLoaded( entry + 1 ) );
+    const DeviceTextureInfo empty = readTextureInfo( entry + 1 );
     EXPECT_TRUE( empty.isUdim() );
     EXPECT_TRUE( empty.isEmpty() );
     EXPECT_EQ( loader_->getStatistics().residentTileBytes, pageBytes ) << "an empty cell has no mip tail";
@@ -157,19 +156,19 @@ TEST_F( VmmPreloadTest, AnImageThatDoesNotLoadIsLeftToTheRequests )
     createLoader( preloadOptions() );
     const auto invalid             = tilesImage();
     invalid->mutableInfo().isValid = false;
-    const DemandTexture& broken    = loader_->createTexture( invalid, TextureDescriptor{} );
-    const DemandTexture& valid     = loader_->createTexture( tilesImage(), TextureDescriptor{} );
+    const uint32_t broken          = loader_->createTexture( invalid, TextureDescriptor{} );
+    const uint32_t valid           = loader_->createTexture( tilesImage(), TextureDescriptor{} );
     prepareLaunch();
 
-    EXPECT_FALSE( isTextureLoaded( broken.getId() ) );
-    ASSERT_TRUE( isTextureLoaded( valid.getId() ) );
-    const DeviceTextureInfo info = readTextureInfo( valid.getId() );
+    EXPECT_FALSE( isTextureLoaded( broken ) );
+    ASSERT_TRUE( isTextureLoaded( valid ) );
+    const DeviceTextureInfo info = readTextureInfo( valid );
     EXPECT_EQ( info.getMipLevel( 0 ).startPage, 0u ) << "the texture that failed got no pages";
     EXPECT_TRUE( isResident( info.mipTailPage ) );
 
     // A launch that samples the texture requests its metadata, as without preloading.
-    EXPECT_EQ( requestResources( { textureInfoResourceId( broken.getId() ) } ).numTasksTotal(), 1 );
-    EXPECT_FALSE( isTextureLoaded( broken.getId() ) );
+    EXPECT_EQ( requestResources( { textureInfoResourceId( broken ) } ).numTasksTotal(), 1 );
+    EXPECT_FALSE( isTextureLoaded( broken ) );
 }
 
 TEST_F( VmmPreloadTest, MipTailsBeyondTheBudgetAreLoadedOnRequest )
@@ -203,10 +202,10 @@ TEST_F( VmmPreloadTest, MipTailsBeyondTheBudgetAreLoadedOnRequest )
     EXPECT_EQ( stats.peakResidentTileBytes, 2 * pageBytes );
 
     // A texture created now finds the budget full: its metadata is loaded, its mip tail is not.
-    const DemandTexture& fourth = loader_->createTexture( tilesImage(), TextureDescriptor{} );
+    const uint32_t fourth = loader_->createTexture( tilesImage(), TextureDescriptor{} );
     runPass();
-    ASSERT_TRUE( isTextureLoaded( fourth.getId() ) );
-    EXPECT_FALSE( isResident( readTextureInfo( fourth.getId() ).mipTailPage ) );
+    ASSERT_TRUE( isTextureLoaded( fourth ) );
+    EXPECT_FALSE( isResident( readTextureInfo( fourth ).mipTailPage ) );
     EXPECT_EQ( loader_->getStatistics().peakResidentTileBytes, 2 * pageBytes );
 }
 

@@ -101,7 +101,7 @@ struct ResourceBits
     uint32_t bitCount() const { return residence.bitCount(); }
 };
 
-class DemandTextureImpl : public DemandTexture, NonCopyble
+class DemandTextureImpl : NonCopyble
 {
   public:
     // The UDIM grid a texture is an entry point to; see DeviceTextureInfo::udimStartTexture.
@@ -121,8 +121,7 @@ class DemandTextureImpl : public DemandTexture, NonCopyble
         , descriptor( textureDescriptor )
     {
     }
-    uint32_t getId() const override { return id; }
-    bool     isEmpty() const { return image == nullptr; }
+    bool isEmpty() const { return image == nullptr; }
 
     uint32_t                     id = INVALID_TEXTURE;
     std::shared_ptr<ImageSource> image{};
@@ -139,12 +138,12 @@ class DemandTextureLoaderImpl : public DemandTextureLoader, NonCopyble
 
     void init();
 
-    const DemandTexture& createTexture( std::shared_ptr<ImageSource> imageSource, const TextureDescriptor& textureDesc ) override;
-    const DemandTexture& createUdimTexture( const std::vector<std::shared_ptr<ImageSource>>& imageSources,
-                                            const std::vector<TextureDescriptor>&            textureDescs,
-                                            uint32_t                                         udim,
-                                            uint32_t                                         vdim,
-                                            uint32_t                                         numChannels ) override;
+    uint32_t createTexture( std::shared_ptr<ImageSource> imageSource, const TextureDescriptor& textureDesc ) override;
+    uint32_t createUdimTexture( const std::vector<std::shared_ptr<ImageSource>>& imageSources,
+                                const std::vector<TextureDescriptor>&            textureDescs,
+                                uint32_t                                         udim,
+                                uint32_t                                         vdim,
+                                uint32_t                                         numChannels ) override;
     void   launchPrepare( hipStream_t stream, DeviceContext& deviceContext ) override;
     Ticket processRequests( hipStream_t stream, const DeviceContext& deviceContext ) override;
     void   launchPrepare( hipStream_t stream, DeviceContextBlock& block ) override;
@@ -342,15 +341,15 @@ class DemandTextureLoaderOwner final : public DemandTextureLoader, NonCopyble
             (void)loader_.release();
     }
 
-    const DemandTexture& createTexture( std::shared_ptr<ImageSource> imageSource, const TextureDescriptor& textureDesc ) override
+    uint32_t createTexture( std::shared_ptr<ImageSource> imageSource, const TextureDescriptor& textureDesc ) override
     {
         return loader_->createTexture( std::move( imageSource ), textureDesc );
     }
-    const DemandTexture& createUdimTexture( const std::vector<std::shared_ptr<ImageSource>>& imageSources,
-                                            const std::vector<TextureDescriptor>&            textureDescs,
-                                            uint32_t                                         udim,
-                                            uint32_t                                         vdim,
-                                            uint32_t                                         numChannels ) override
+    uint32_t createUdimTexture( const std::vector<std::shared_ptr<ImageSource>>& imageSources,
+                                const std::vector<TextureDescriptor>&            textureDescs,
+                                uint32_t                                         udim,
+                                uint32_t                                         vdim,
+                                uint32_t                                         numChannels ) override
     {
         return loader_->createUdimTexture( imageSources, textureDescs, udim, vdim, numChannels );
     }
