@@ -76,17 +76,8 @@ inline bool operator==(const TextureDesc& a, const TextureDesc& b) {
             a.evictionPriority == b.evictionPriority);
 }
 
-// Texture information returned after creation
+/// The loader gives this id to no texture. createTexture() never returns it.
 inline constexpr uint32_t InvalidTextureId = UINT32_MAX;
-
-struct TextureHandle {
-    uint32_t id = InvalidTextureId;
-    bool valid = false;
-    int width = 0;
-    int height = 0;
-    int channels = 0;
-    LoaderError error = LoaderError::InvalidTextureId;
-};
 
 class DemandTextureLoader {
 public:
@@ -101,20 +92,33 @@ public:
     DemandTextureLoader(const DemandTextureLoader&) = delete;
     DemandTextureLoader& operator=(const DemandTextureLoader&) = delete;
 
-    // Create a texture from file (not loaded until requested)
-    TextureHandle createTexture(const std::string& filename, 
-                                const TextureDesc& desc = TextureDesc());
+    // The three functions below register a texture and return its id. The first id is 0, and each
+    // new id is the last one plus 1. The pixels are not loaded until a launch requests them.
+    // Each of them throws std::invalid_argument for a wrong argument or a wrong descriptor, and
+    // std::runtime_error when LoaderOptions::maxTextures textures exist. A call that throws
+    // registers nothing and uses no id.
 
-    // Create a texture from an ImageSource (pixels not loaded until requested).
-    // Invalid metadata or an exception while opening/hashing fails registration.
-    // The ImageSource is retained for the lifetime of the texture.
-    TextureHandle createTexture(std::shared_ptr<ImageSource> imageSource,
-                                const TextureDesc& desc = TextureDesc());
-    
-    // Create a texture from memory
-    TextureHandle createTextureFromMemory(const void* data, 
-                                         int width, int height, int channels,
-                                         const TextureDesc& desc = TextureDesc());
+    /// Registers the image of a file. The call does not open the file: a file that cannot be
+    /// read fails later, when a launch requests the texture.
+    /// Throws std::invalid_argument for a file name that is empty or has a NUL character.
+    uint32_t createTexture(const std::string& filename,
+                           const TextureDesc& desc = TextureDesc());
+
+    /// Registers an image source. The call opens the image, and it throws std::runtime_error
+    /// when the image does not open or when getHash() of the source throws.
+    /// Throws std::invalid_argument for no image source and for metadata that is not valid.
+    /// The same source object, or a source with the same nonzero getHash(), gets the id of the
+    /// first call.
+    /// The ImageSource is retained for the lifetime of the texture.
+    uint32_t createTexture(std::shared_ptr<ImageSource> imageSource,
+                           const TextureDesc& desc = TextureDesc());
+
+    /// Registers pixels in memory: 8 bits for each channel, 1 to 4 channels. The loader copies them.
+    /// Throws std::invalid_argument for no data and for a width, a height or a channel count
+    /// that is not valid.
+    uint32_t createTextureFromMemory(const void* data,
+                                     int width, int height, int channels,
+                                     const TextureDesc& desc = TextureDesc());
 
     // Prepare for launch (updates device context)
     void launchPrepare(hipStream_t stream = 0);

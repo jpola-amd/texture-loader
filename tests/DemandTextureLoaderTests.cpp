@@ -42,7 +42,7 @@ public:
             info->height = height_;
             info->format = HIP_AD_FORMAT_UNSIGNED_INT8;
             info->numChannels = channels_;
-            info->numMipLevels = calculateNumMipLevels(width_, height_);
+            info->numMipLevels = 1;  // readMipLevel() serves level 0 only
             info->isValid = true;
             info->isTiled = false;
         }
@@ -57,7 +57,7 @@ public:
         info.height = height_;
         info.format = HIP_AD_FORMAT_UNSIGNED_INT8;
         info.numChannels = channels_;
-        info.numMipLevels = calculateNumMipLevels(width_, height_);
+        info.numMipLevels = 1;
         info.isValid = true;
         info.isTiled = false;
         return info;
@@ -151,31 +151,46 @@ TEST_F(HipTestFixture, CustomOptions) {
 // Texture Creation Tests
 // ============================================================================
 
+// createTexture() returns the id alone. The size of a texture is in the sampler record that the
+// loader publishes on the device when the texture is resident. This helper loads the texture
+// and reads that record.
+static TextureSampler loadedSampler(DemandTextureLoader& loader, uint32_t id) {
+    TextureSampler sampler{};
+    loader.launchPrepare();
+    const DeviceContext context = loader.getDeviceContext();
+    const uint32_t count = 1;
+    EXPECT_EQ(hipMemcpy(context.requests, &id, sizeof(id), hipMemcpyHostToDevice), hipSuccess);
+    EXPECT_EQ(hipMemcpy(context.requestCount, &count, sizeof(count), hipMemcpyHostToDevice), hipSuccess);
+    EXPECT_EQ(loader.processRequests(nullptr, context), 1u);
+    loader.launchPrepare();
+    EXPECT_EQ(hipDeviceSynchronize(), hipSuccess);
+    EXPECT_EQ(hipMemcpy(&sampler, context.samplers + id, sizeof(sampler), hipMemcpyDeviceToHost), hipSuccess);
+    return sampler;
+}
+
 TEST_F(LoaderTestFixture, CreateTextureFromMemory) {
     auto imageData = generateTestImage(64, 64, 4);
     
-    TextureHandle handle = loader_->createTextureFromMemory(
+    uint32_t handle = loader_->createTextureFromMemory(
         imageData.data(), 64, 64, 4);
     
-    EXPECT_TRUE(handle.valid);
-    EXPECT_EQ(handle.error, LoaderError::Success);
-    EXPECT_EQ(handle.width, 64);
-    EXPECT_EQ(handle.height, 64);
-    EXPECT_EQ(handle.channels, 4);
-    EXPECT_EQ(handle.id, 0u);  // First texture
+    EXPECT_EQ(handle, 0u);  // First texture
+    const TextureSampler sampler = loadedSampler(*loader_, handle);
+    EXPECT_EQ(sampler.width, 64u);
+    EXPECT_EQ(sampler.height, 64u);
 }
 
 TEST_F(LoaderTestFixture, CreateTextureFromImageSource) {
     auto imgSource = std::make_shared<MockImageSource>(128, 128, 4);
     
-    TextureHandle handle = loader_->createTexture(imgSource);
+    uint32_t handle = loader_->createTexture(imgSource);
     
-    EXPECT_TRUE(handle.valid);
-    EXPECT_EQ(handle.error, LoaderError::Success);
-    EXPECT_EQ(handle.width, 128);
-    EXPECT_EQ(handle.height, 128);
-    EXPECT_EQ(handle.channels, 4);
-    EXPECT_EQ(handle.id, 0u);
+    EXPECT_EQ(handle, 0u);
+    // The call opened the image.
+    EXPECT_TRUE(imgSource->isOpen());
+    const TextureSampler sampler = loadedSampler(*loader_, handle);
+    EXPECT_EQ(sampler.width, 128u);
+    EXPECT_EQ(sampler.height, 128u);
 }
 
 TEST_F(LoaderTestFixture, CreateTextureFromImageSourceWithDesc) {
@@ -186,34 +201,34 @@ TEST_F(LoaderTestFixture, CreateTextureFromImageSourceWithDesc) {
     desc.addressMode[1] = hipAddressModeClamp;
     desc.filterMode = hipFilterModePoint;
     
-    TextureHandle handle = loader_->createTexture(imgSource, desc);
+    uint32_t handle = loader_->createTexture(imgSource, desc);
     
-    EXPECT_TRUE(handle.valid);
-    EXPECT_EQ(handle.error, LoaderError::Success);
-    EXPECT_EQ(handle.width, 64);
-    EXPECT_EQ(handle.height, 64);
-    EXPECT_EQ(handle.channels, 3);
+    EXPECT_EQ(handle, 0u);
+    const TextureSampler sampler = loadedSampler(*loader_, handle);
+    EXPECT_EQ(sampler.width, 64u);
+    EXPECT_EQ(sampler.height, 64u);
+    EXPECT_EQ(sampler.desc.wrapMode0, static_cast<unsigned int>(hipAddressModeClamp));
+    EXPECT_EQ(sampler.desc.wrapMode1, static_cast<unsigned int>(hipAddressModeClamp));
+    EXPECT_EQ(sampler.filterMode, static_cast<unsigned int>(hipFilterModePoint));
 }
 
 TEST_F(LoaderTestFixture, CreateTextureFromNullImageSource) {
     std::shared_ptr<ImageSource> nullSource = nullptr;
     
-    TextureHandle handle = loader_->createTexture(nullSource);
-    
-    EXPECT_FALSE(handle.valid);
-    EXPECT_EQ(handle.error, LoaderError::InvalidParameter);
+    EXPECT_THROW(loader_->createTexture(nullSource), std::invalid_argument);
+    // The call that threw used no id.
+    EXPECT_EQ(loader_->getDeviceContext().maxTextures, 0u);
 }
 
 TEST_F(LoaderTestFixture, CreateMultipleTextures) {
-    std::vector<TextureHandle> handles;
+    std::vector<uint32_t> handles;
     
     for (int i = 0; i < 10; ++i) {
         auto imageData = generateTestImage(32, 32, 4, i * 25, 128, 255 - i * 25);
-        TextureHandle handle = loader_->createTextureFromMemory(
+        uint32_t handle = loader_->createTextureFromMemory(
             imageData.data(), 32, 32, 4);
         
-        EXPECT_TRUE(handle.valid);
-        EXPECT_EQ(handle.id, static_cast<uint32_t>(i));
+        EXPECT_EQ(handle, static_cast<uint32_t>(i));
         handles.push_back(handle);
     }
     
@@ -222,25 +237,20 @@ TEST_F(LoaderTestFixture, CreateMultipleTextures) {
 
 TEST_F(LoaderTestFixture, CreateTextureInvalidParams) {
     // Null data
-    TextureHandle handle = loader_->createTextureFromMemory(nullptr, 64, 64, 4);
-    EXPECT_FALSE(handle.valid);
-    EXPECT_EQ(handle.error, LoaderError::InvalidParameter);
+    EXPECT_THROW(loader_->createTextureFromMemory(nullptr, 64, 64, 4), std::invalid_argument);
     
     // Zero width
     auto imageData = generateTestImage(64, 64, 4);
-    handle = loader_->createTextureFromMemory(imageData.data(), 0, 64, 4);
-    EXPECT_FALSE(handle.valid);
-    EXPECT_EQ(handle.error, LoaderError::InvalidParameter);
+    EXPECT_THROW(loader_->createTextureFromMemory(imageData.data(), 0, 64, 4), std::invalid_argument);
     
     // Zero height
-    handle = loader_->createTextureFromMemory(imageData.data(), 64, 0, 4);
-    EXPECT_FALSE(handle.valid);
-    EXPECT_EQ(handle.error, LoaderError::InvalidParameter);
+    EXPECT_THROW(loader_->createTextureFromMemory(imageData.data(), 64, 0, 4), std::invalid_argument);
     
     // Zero channels
-    handle = loader_->createTextureFromMemory(imageData.data(), 64, 64, 0);
-    EXPECT_FALSE(handle.valid);
-    EXPECT_EQ(handle.error, LoaderError::InvalidParameter);
+    EXPECT_THROW(loader_->createTextureFromMemory(imageData.data(), 64, 64, 0), std::invalid_argument);
+
+    // No call above used an id.
+    EXPECT_EQ(loader_->getDeviceContext().maxTextures, 0u);
 }
 
 TEST_F(LoaderTestFixture, CreateTextureWithDescriptor) {
@@ -252,11 +262,10 @@ TEST_F(LoaderTestFixture, CreateTextureWithDescriptor) {
     desc.filterMode = hipFilterModePoint;
     desc.sRGB = true;
     
-    TextureHandle handle = loader_->createTextureFromMemory(
+    uint32_t handle = loader_->createTextureFromMemory(
         imageData.data(), 64, 64, 4, desc);
     
-    EXPECT_TRUE(handle.valid);
-    EXPECT_EQ(handle.error, LoaderError::Success);
+    EXPECT_NE(handle, InvalidTextureId);
 }
 
 // ============================================================================
@@ -322,16 +331,16 @@ TEST_F(LoaderTestFixture, EnableDisableEviction) {
 
 TEST_F(LoaderTestFixture, UpdateEvictionPriority) {
     auto imageData = generateTestImage(64, 64, 4);
-    TextureHandle handle = loader_->createTextureFromMemory(
+    uint32_t handle = loader_->createTextureFromMemory(
         imageData.data(), 64, 64, 4);
     
-    ASSERT_TRUE(handle.valid);
+    ASSERT_NE(handle, InvalidTextureId);
     
     // These should not throw
-    loader_->updateEvictionPriority(handle.id, EvictionPriority::Low);
-    loader_->updateEvictionPriority(handle.id, EvictionPriority::High);
-    loader_->updateEvictionPriority(handle.id, EvictionPriority::KeepResident);
-    loader_->updateEvictionPriority(handle.id, EvictionPriority::Normal);
+    loader_->updateEvictionPriority(handle, EvictionPriority::Low);
+    loader_->updateEvictionPriority(handle, EvictionPriority::High);
+    loader_->updateEvictionPriority(handle, EvictionPriority::KeepResident);
+    loader_->updateEvictionPriority(handle, EvictionPriority::Normal);
 }
 
 // ============================================================================
@@ -340,13 +349,13 @@ TEST_F(LoaderTestFixture, UpdateEvictionPriority) {
 
 TEST_F(LoaderTestFixture, UnloadTexture) {
     auto imageData = generateTestImage(64, 64, 4);
-    TextureHandle handle = loader_->createTextureFromMemory(
+    uint32_t handle = loader_->createTextureFromMemory(
         imageData.data(), 64, 64, 4);
     
-    ASSERT_TRUE(handle.valid);
+    ASSERT_NE(handle, InvalidTextureId);
     
     // Should not throw
-    loader_->unloadTexture(handle.id);
+    loader_->unloadTexture(handle);
 }
 
 TEST_F(LoaderTestFixture, UnloadAll) {
@@ -376,10 +385,10 @@ TEST_F(LoaderTestFixture, AbortLoader) {
 
 TEST_F(LoaderTestFixture, AbortPreventsNewRequests) {
     auto imageData = generateTestImage(64, 64, 4);
-    TextureHandle handle = loader_->createTextureFromMemory(
+    uint32_t handle = loader_->createTextureFromMemory(
         imageData.data(), 64, 64, 4);
     
-    ASSERT_TRUE(handle.valid);
+    ASSERT_NE(handle, InvalidTextureId);
     
     loader_->abort();
     
@@ -413,10 +422,10 @@ protected:
         return block;
     }
 
-    TextureHandle createTexture() {
+    uint32_t createTexture() {
         const auto imageData = generateTestImage(8, 8, 4);
-        const TextureHandle handle = loader_->createTextureFromMemory(imageData.data(), 8, 8, 4);
-        EXPECT_TRUE(handle.valid);
+        const uint32_t handle = loader_->createTextureFromMemory(imageData.data(), 8, 8, 4);
+        EXPECT_NE(handle, InvalidTextureId);
         return handle;
     }
 
@@ -447,10 +456,10 @@ protected:
     void expectRefused(const char* name, const DeviceContextBlock& refused, const DeviceContextBlock& own) {
         SCOPED_TRACE(name);
         ASSERT_FALSE(matches(refused, Backend::HardwareTextures));
-        const TextureHandle handle = createTexture();
-        ASSERT_TRUE(handle.valid);
+        const uint32_t handle = createTexture();
+        ASSERT_NE(handle, InvalidTextureId);
         ASSERT_EQ(loader_->getLastError(), LoaderError::Success);
-        ASSERT_NO_FATAL_FAILURE(writeRequests(own, {handle.id}));
+        ASSERT_NO_FATAL_FAILURE(writeRequests(own, {handle}));
 
         EXPECT_EQ(loader_->processRequests(nullptr, refused), 0u);
         EXPECT_EQ(loader_->getLastError(), LoaderError::InvalidParameter);
@@ -500,10 +509,10 @@ TEST_F(HardwareBlockTest, LaunchPrepareFillsTheBlock) {
 // launchPrepare( stream, block ) does the work of launchPrepare( stream ): it sets the request count
 // on the device to zero for the next launch.
 TEST_F(HardwareBlockTest, LaunchPrepareWithABlockPreparesTheLaunch) {
-    const TextureHandle handle = createTexture();
+    const uint32_t handle = createTexture();
     DeviceContextBlock block;
     ASSERT_NO_FATAL_FAILURE(prepare(*loader_, block));
-    ASSERT_NO_FATAL_FAILURE(writeRequests(block, {handle.id}));
+    ASSERT_NO_FATAL_FAILURE(writeRequests(block, {handle}));
     ASSERT_EQ(deviceRequestCount(block), 1u);
 
     ASSERT_NO_FATAL_FAILURE(prepare(*loader_, block));
@@ -511,11 +520,11 @@ TEST_F(HardwareBlockTest, LaunchPrepareWithABlockPreparesTheLaunch) {
 }
 
 TEST_F(HardwareBlockTest, ProcessRequestsLoadsTheRequestsOfTheBlock) {
-    const TextureHandle first = createTexture();
-    const TextureHandle second = createTexture();
+    const uint32_t first = createTexture();
+    const uint32_t second = createTexture();
     DeviceContextBlock block;
     ASSERT_NO_FATAL_FAILURE(prepare(*loader_, block));
-    ASSERT_NO_FATAL_FAILURE(writeRequests(block, {first.id, second.id}));
+    ASSERT_NO_FATAL_FAILURE(writeRequests(block, {first, second}));
 
     EXPECT_EQ(loader_->processRequests(nullptr, block), 2u);
     EXPECT_EQ(loader_->getLastError(), LoaderError::Success);
@@ -592,10 +601,10 @@ TEST_F(HardwareBlockTest, ProcessRequestsRefusesAnotherLayoutVersion) {
 
 // The field reserved is free for a later flag: the loader does not refuse a block for it.
 TEST_F(HardwareBlockTest, ProcessRequestsDoesNotReadTheReservedField) {
-    const TextureHandle handle = createTexture();
+    const uint32_t handle = createTexture();
     DeviceContextBlock block;
     ASSERT_NO_FATAL_FAILURE(prepare(*loader_, block));
-    ASSERT_NO_FATAL_FAILURE(writeRequests(block, {handle.id}));
+    ASSERT_NO_FATAL_FAILURE(writeRequests(block, {handle}));
     block.reserved = 0xFFFFFFFFu;
     EXPECT_EQ(loader_->processRequests(nullptr, block), 1u);
     EXPECT_EQ(loader_->getLastError(), LoaderError::Success);
@@ -603,10 +612,10 @@ TEST_F(HardwareBlockTest, ProcessRequestsDoesNotReadTheReservedField) {
 
 // After abort() the loader returns 0 and does not examine the block: an empty block is no error.
 TEST_F(HardwareBlockTest, AfterAbortProcessRequestsDoesNotExamineTheBlock) {
-    const TextureHandle handle = createTexture();
+    const uint32_t handle = createTexture();
     DeviceContextBlock block;
     ASSERT_NO_FATAL_FAILURE(prepare(*loader_, block));
-    ASSERT_NO_FATAL_FAILURE(writeRequests(block, {handle.id}));
+    ASSERT_NO_FATAL_FAILURE(writeRequests(block, {handle}));
 
     loader_->abort();
     EXPECT_EQ(loader_->processRequests(nullptr, block), 0u);
@@ -624,12 +633,12 @@ TEST_F(LoaderTestFixture, DeduplicateSameImageSourcePointer) {
     // Same ImageSource pointer should return the same texture ID
     auto imgSource = std::make_shared<MockImageSource>(64, 64, 4);
     
-    TextureHandle handle1 = loader_->createTexture(imgSource);
-    TextureHandle handle2 = loader_->createTexture(imgSource);
+    uint32_t handle1 = loader_->createTexture(imgSource);
+    uint32_t handle2 = loader_->createTexture(imgSource);
     
-    EXPECT_TRUE(handle1.valid);
-    EXPECT_TRUE(handle2.valid);
-    EXPECT_EQ(handle1.id, handle2.id);  // Same texture ID
+    EXPECT_NE(handle1, InvalidTextureId);
+    EXPECT_NE(handle2, InvalidTextureId);
+    EXPECT_EQ(handle1, handle2);  // Same texture ID
 }
 
 TEST_F(LoaderTestFixture, DeduplicateSameContentHash) {
@@ -645,12 +654,12 @@ TEST_F(LoaderTestFixture, DeduplicateSameContentHash) {
     // But same hash
     EXPECT_EQ(imgSource1->getHash(), imgSource2->getHash());
     
-    TextureHandle handle1 = loader_->createTexture(imgSource1);
-    TextureHandle handle2 = loader_->createTexture(imgSource2);
+    uint32_t handle1 = loader_->createTexture(imgSource1);
+    uint32_t handle2 = loader_->createTexture(imgSource2);
     
-    EXPECT_TRUE(handle1.valid);
-    EXPECT_TRUE(handle2.valid);
-    EXPECT_EQ(handle1.id, handle2.id);  // Same texture ID due to content hash match
+    EXPECT_NE(handle1, InvalidTextureId);
+    EXPECT_NE(handle2, InvalidTextureId);
+    EXPECT_EQ(handle1, handle2);  // Same texture ID due to content hash match
 }
 
 TEST_F(LoaderTestFixture, NoDuplicateForDifferentContentHash) {
@@ -658,12 +667,12 @@ TEST_F(LoaderTestFixture, NoDuplicateForDifferentContentHash) {
     auto imgSource1 = std::make_shared<MockImageSource>(64, 64, 4, 0x1111111111111111ULL);
     auto imgSource2 = std::make_shared<MockImageSource>(64, 64, 4, 0x2222222222222222ULL);
     
-    TextureHandle handle1 = loader_->createTexture(imgSource1);
-    TextureHandle handle2 = loader_->createTexture(imgSource2);
+    uint32_t handle1 = loader_->createTexture(imgSource1);
+    uint32_t handle2 = loader_->createTexture(imgSource2);
     
-    EXPECT_TRUE(handle1.valid);
-    EXPECT_TRUE(handle2.valid);
-    EXPECT_NE(handle1.id, handle2.id);  // Different texture IDs
+    EXPECT_NE(handle1, InvalidTextureId);
+    EXPECT_NE(handle2, InvalidTextureId);
+    EXPECT_NE(handle1, handle2);  // Different texture IDs
 }
 
 TEST_F(LoaderTestFixture, NoDuplicateForZeroHash) {
@@ -671,12 +680,12 @@ TEST_F(LoaderTestFixture, NoDuplicateForZeroHash) {
     auto imgSource1 = std::make_shared<MockImageSource>(64, 64, 4, 0);  // Zero hash
     auto imgSource2 = std::make_shared<MockImageSource>(64, 64, 4, 0);  // Zero hash
     
-    TextureHandle handle1 = loader_->createTexture(imgSource1);
-    TextureHandle handle2 = loader_->createTexture(imgSource2);
+    uint32_t handle1 = loader_->createTexture(imgSource1);
+    uint32_t handle2 = loader_->createTexture(imgSource2);
     
-    EXPECT_TRUE(handle1.valid);
-    EXPECT_TRUE(handle2.valid);
-    EXPECT_NE(handle1.id, handle2.id);  // Different texture IDs (no dedup for zero hash)
+    EXPECT_NE(handle1, InvalidTextureId);
+    EXPECT_NE(handle2, InvalidTextureId);
+    EXPECT_NE(handle1, handle2);  // Different texture IDs (no dedup for zero hash)
 }
 
 TEST_F(LoaderTestFixture, DeduplicateAfterPointerCheckFails) {
@@ -684,22 +693,22 @@ TEST_F(LoaderTestFixture, DeduplicateAfterPointerCheckFails) {
     const unsigned long long sharedHash = 0xCAFEBABE00000001ULL;
     
     auto imgSource1 = std::make_shared<MockImageSource>(128, 128, 4, sharedHash);
-    TextureHandle handle1 = loader_->createTexture(imgSource1);
-    EXPECT_TRUE(handle1.valid);
-    EXPECT_EQ(handle1.id, 0u);
+    uint32_t handle1 = loader_->createTexture(imgSource1);
+    EXPECT_NE(handle1, InvalidTextureId);
+    EXPECT_EQ(handle1, 0u);
     
     // Create a different ImageSource with the same hash
     auto imgSource2 = std::make_shared<MockImageSource>(128, 128, 4, sharedHash);
-    TextureHandle handle2 = loader_->createTexture(imgSource2);
+    uint32_t handle2 = loader_->createTexture(imgSource2);
     
     // Should reuse the first texture via content hash
-    EXPECT_TRUE(handle2.valid);
-    EXPECT_EQ(handle2.id, handle1.id);
+    EXPECT_NE(handle2, InvalidTextureId);
+    EXPECT_EQ(handle2, handle1);
     
     // Now use the same pointer again - should also work (via pointer check)
-    TextureHandle handle3 = loader_->createTexture(imgSource2);
-    EXPECT_TRUE(handle3.valid);
-    EXPECT_EQ(handle3.id, handle1.id);
+    uint32_t handle3 = loader_->createTexture(imgSource2);
+    EXPECT_NE(handle3, InvalidTextureId);
+    EXPECT_EQ(handle3, handle1);
 }
 
 TEST_F(LoaderTestFixture, DeduplicateMixedImageSources) {
@@ -714,35 +723,35 @@ TEST_F(LoaderTestFixture, DeduplicateMixedImageSources) {
     auto srcC = std::make_shared<MockImageSource>(32, 32, 4, 0);       // Zero hash
     auto srcD = std::make_shared<MockImageSource>(32, 32, 4, 0);       // Zero hash (different)
     
-    TextureHandle hA1 = loader_->createTexture(srcA1);
-    TextureHandle hB1 = loader_->createTexture(srcB1);
-    TextureHandle hC = loader_->createTexture(srcC);
-    TextureHandle hD = loader_->createTexture(srcD);
-    TextureHandle hA2 = loader_->createTexture(srcA2);  // Should match A1
-    TextureHandle hB2 = loader_->createTexture(srcB2);  // Should match B1
+    uint32_t hA1 = loader_->createTexture(srcA1);
+    uint32_t hB1 = loader_->createTexture(srcB1);
+    uint32_t hC = loader_->createTexture(srcC);
+    uint32_t hD = loader_->createTexture(srcD);
+    uint32_t hA2 = loader_->createTexture(srcA2);  // Should match A1
+    uint32_t hB2 = loader_->createTexture(srcB2);  // Should match B1
     
     // All valid
-    EXPECT_TRUE(hA1.valid);
-    EXPECT_TRUE(hA2.valid);
-    EXPECT_TRUE(hB1.valid);
-    EXPECT_TRUE(hB2.valid);
-    EXPECT_TRUE(hC.valid);
-    EXPECT_TRUE(hD.valid);
+    EXPECT_NE(hA1, InvalidTextureId);
+    EXPECT_NE(hA2, InvalidTextureId);
+    EXPECT_NE(hB1, InvalidTextureId);
+    EXPECT_NE(hB2, InvalidTextureId);
+    EXPECT_NE(hC, InvalidTextureId);
+    EXPECT_NE(hD, InvalidTextureId);
     
     // A1 and A2 should match (same hash)
-    EXPECT_EQ(hA1.id, hA2.id);
+    EXPECT_EQ(hA1, hA2);
     
     // B1 and B2 should match (same hash)
-    EXPECT_EQ(hB1.id, hB2.id);
+    EXPECT_EQ(hB1, hB2);
     
     // A and B should be different
-    EXPECT_NE(hA1.id, hB1.id);
+    EXPECT_NE(hA1, hB1);
     
     // C and D should be different (zero hash = no content dedup)
-    EXPECT_NE(hC.id, hD.id);
+    EXPECT_NE(hC, hD);
     
     // We should have 4 unique texture IDs: A, B, C, D
-    std::set<uint32_t> uniqueIds = {hA1.id, hB1.id, hC.id, hD.id};
+    std::set<uint32_t> uniqueIds = {hA1, hB1, hC, hD};
     EXPECT_EQ(uniqueIds.size(), 4u);
 }
 

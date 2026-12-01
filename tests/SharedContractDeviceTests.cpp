@@ -178,12 +178,10 @@ TEST_F(SharedContractDevice, RequiredMipPolicyRejectsUndeclaredBaseOnlyFallback)
 
 TEST_F(SharedContractDevice, LegacyEntryPointAndTextureZeroAreUnchanged) {
     static_assert(sizeof(hip_demand::TextureDesc) == 28);
-    static_assert(sizeof(hip_demand::TextureHandle) == 24);
     static_assert(sizeof(hip_demand::DeviceContext) == 56);
     static_assert(offsetof(hip_demand::DeviceContext, maxTextures) == 40);
     static_assert(offsetof(hip_demand::DeviceContext, samplers) == 48);
     static_assert(offsetof(hip_demand::TextureDesc, evictionPriority) == 24);
-    static_assert(offsetof(hip_demand::TextureHandle, error) == 20);
     hip_demand::LoaderOptions options;
     options.maxTextures = 2;
     options.maxThreads = 1;
@@ -192,12 +190,11 @@ TEST_F(SharedContractDevice, LegacyEntryPointAndTextureZeroAreUnchanged) {
     descriptor.generateMipmaps = false;
     descriptor.filterMode = hipFilterModePoint;
     const uint8_t pixel[]{64, 128, 192, 255};
-    auto handle = loader.createTextureFromMemory(pixel, 1, 1, 4, descriptor);
-    ASSERT_TRUE(handle.valid);
-    ASSERT_EQ(handle.id, 0);
+    const uint32_t id = loader.createTextureFromMemory(pixel, 1, 1, 4, descriptor);
+    ASSERT_EQ(id, 0u);
     auto context = loader.getDeviceContext();
     const uint32_t count = 1;
-    ASSERT_EQ(hipMemcpy(context.requests, &handle.id, sizeof(handle.id), hipMemcpyHostToDevice), hipSuccess);
+    ASSERT_EQ(hipMemcpy(context.requests, &id, sizeof(id), hipMemcpyHostToDevice), hipSuccess);
     ASSERT_EQ(hipMemcpy(context.requestCount, &count, sizeof(count), hipMemcpyHostToDevice), hipSuccess);
     ASSERT_EQ(loader.processRequests(nullptr, context), 1);
     loader.launchPrepare(nullptr);
@@ -212,7 +209,7 @@ TEST_F(SharedContractDevice, LegacyEntryPointAndTextureZeroAreUnchanged) {
     EXPECT_NEAR(color.y, 128.0f / 255.0f, tolerance);
     EXPECT_NEAR(color.z, 192.0f / 255.0f, tolerance);
     EXPECT_NEAR(color.w, 1, tolerance);
-    loader.unloadTexture(handle.id);
+    loader.unloadTexture(id);
     EXPECT_EQ(loader.getResidentTextureCount(), 0);
 }
 

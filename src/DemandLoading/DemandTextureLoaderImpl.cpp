@@ -62,6 +62,12 @@ bool validDescriptor(const TextureDesc& desc) {
             desc.evictionPriority == EvictionPriority::High || desc.evictionPriority == EvictionPriority::KeepResident);
 }
 
+void requireValidDescriptor(const TextureDesc& desc) {
+    if (!validDescriptor(desc))
+        throw std::invalid_argument("hip_demand: createTexture: the descriptor has an address mode, a filter mode "
+                                    "or an eviction priority that is not valid");
+}
+
 // The text of an exception for a HIP call that failed.
 std::string hipFailureText(const char* where, const char* step, hipError_t error) {
     return std::string("hip_demand: ") + where + ": " + step + " failed: " + hipGetErrorString(error) +
@@ -341,117 +347,109 @@ void DemandTextureLoader::Impl::markResidentWordDirtyLocked(uint32_t wordIdx) {
 // Texture Creation
 // -----------------------------------------------------------------------------
 
-TextureHandle DemandTextureLoader::Impl::createTexture(const std::string& filename, const TextureDesc& desc) {
+uint32_t DemandTextureLoader::Impl::createTexture(const std::string& filename, const TextureDesc& desc) {
     std::lock_guard<std::mutex> lock(mutex_);
-    if (filename.empty() || filename.find('\0') != std::string::npos || !validDescriptor(desc))
-        return registrationFailure(LoaderError::InvalidParameter);
+    if (filename.empty() || filename.find('\0') != std::string::npos)
+        throw std::invalid_argument("hip_demand: createTexture: the file name is empty or has a NUL character");
+    requireValidDescriptor(desc);
 
     auto it = filenameToTextureId_.find(filename);
-    if (it != filenameToTextureId_.end()) {
-        const auto& existing = textures_[it->second];
-        return {it->second, true, existing.width, existing.height, existing.channels, LoaderError::Success};
-    }
-    if (nextTextureId_ >= options_.maxTextures)
-        return registrationFailure(LoaderError::MaxTexturesExceeded);
+    if (it != filenameToTextureId_.end())
+        return it->second;
+    requireFreeId();
 
-    try {
-        TextureMetadata info;
-        info.filename = filename;
-        info.desc = desc;
-        info.uploadBytesPerPixel = stbi_is_hdr(filename.c_str()) || stbi_is_16_bit(filename.c_str()) ? 16 : 4;
+    TextureMetadata info;
+    info.filename = filename;
+    info.desc = desc;
+    info.uploadBytesPerPixel = stbi_is_hdr(filename.c_str()) || stbi_is_16_bit(filename.c_str()) ? 16 : 4;
 #ifdef USE_OIIO
-        try {
-            auto source = createImageSource(filename);
-            if (source) {
-                TextureInfo texInfo;
-                source->open(&texInfo);
-                if (source->isOpen()) {
-                    validateRegistrationImage(texInfo);
-                    info.width = static_cast<int>(texInfo.width);
-                    info.height = static_cast<int>(texInfo.height);
-                    info.channels = static_cast<int>(texInfo.numChannels);
-                    info.uploadBytesPerPixel = texInfo.format == HIP_AD_FORMAT_UNSIGNED_INT8 ? 4 : 16;
-                    info.imageSource = std::move(source);
-                }
-            }
-        } catch (const std::bad_alloc&) {
-            throw;
-        } catch (const std::exception& e) {
-            // Filename registration remains lazy even when metadata probing fails.
-            logMessage(LogLevel::Warn, "createTexture: metadata probe for '%s' failed: %s", filename.c_str(), e.what());
-        }
-#endif
-        if (!info.imageSource) {
-            int w, h, c;
-            if (stbi_info(filename.c_str(), &w, &h, &c)) {
-                info.width = w;
-                info.height = h;
-                info.channels = c;
-            } else {
-                info.lastError = LoaderError::FileNotFound;
-                logMessage(LogLevel::Warn, "createTexture: deferred file read for '%s'", filename.c_str());
+    try {
+        auto source = createImageSource(filename);
+        if (source) {
+            TextureInfo texInfo;
+            source->open(&texInfo);
+            if (source->isOpen()) {
+                validateRegistrationImage(texInfo);
+                info.width = static_cast<int>(texInfo.width);
+                info.height = static_cast<int>(texInfo.height);
+                info.channels = static_cast<int>(texInfo.numChannels);
+                info.uploadBytesPerPixel = texInfo.format == HIP_AD_FORMAT_UNSIGNED_INT8 ? 4 : 16;
+                info.imageSource = std::move(source);
             }
         }
-        return commitRegistration(std::move(info));
     } catch (const std::bad_alloc&) {
-        return registrationFailure(LoaderError::OutOfMemory);
+        throw;
+    } catch (const std::exception& e) {
+        // Filename registration remains lazy even when metadata probing fails.
+        logMessage(LogLevel::Warn, "createTexture: metadata probe for '%s' failed: %s", filename.c_str(), e.what());
     }
+#endif
+    if (!info.imageSource) {
+        int w, h, c;
+        if (stbi_info(filename.c_str(), &w, &h, &c)) {
+            info.width = w;
+            info.height = h;
+            info.channels = c;
+        } else {
+            info.lastError = LoaderError::FileNotFound;
+            logMessage(LogLevel::Warn, "createTexture: deferred file read for '%s'", filename.c_str());
+        }
+    }
+    return commitRegistration(std::move(info));
 }
 
-TextureHandle DemandTextureLoader::Impl::createTexture(std::shared_ptr<ImageSource> imageSource, const TextureDesc& desc) {
+uint32_t DemandTextureLoader::Impl::createTexture(std::shared_ptr<ImageSource> imageSource, const TextureDesc& desc) {
     std::lock_guard<std::mutex> lock(mutex_);
-    if (!imageSource || !validDescriptor(desc))
-        return registrationFailure(LoaderError::InvalidParameter);
+    if (!imageSource)
+        throw std::invalid_argument("hip_demand: createTexture: no image source");
+    requireValidDescriptor(desc);
 
     // First check: same ImageSource pointer already registered
     ImageSource* rawPtr = imageSource.get();
     auto ptrIt = imageSourceToTextureId_.find(rawPtr);
     if (ptrIt != imageSourceToTextureId_.end()) {
         uint32_t existingId = ptrIt->second;
-        TextureMetadata& existing = textures_[existingId];
         logMessage(LogLevel::Debug, "createTexture: reusing existing texture id=%u for ImageSource %p", existingId, rawPtr);
-        return TextureHandle{existingId, true, existing.width, existing.height, existing.channels, LoaderError::Success};
+        return existingId;
     }
 
+    // A source that throws std::exception gives std::runtime_error with its text. std::bad_alloc
+    // and an exception of another type leave the call as they are.
     unsigned long long contentHash;
     TextureInfo texInfo;
     try {
         contentHash = imageSource->getHash(0);
     } catch (const std::bad_alloc&) {
-        return registrationFailure(LoaderError::OutOfMemory);
+        throw;
     } catch (const std::exception& e) {
-        logMessage(LogLevel::Error, "createTexture: ImageSource hash failed: %s", e.what());
-        return registrationFailure(LoaderError::ImageLoadFailed);
+        throw std::runtime_error(std::string("hip_demand: createTexture: getHash() of the image source failed: ") + e.what());
     }
     if (contentHash != 0) {
         auto hashIt = contentHashToTextureId_.find(contentHash);
         if (hashIt != contentHashToTextureId_.end()) {
             uint32_t existingId = hashIt->second;
-            TextureMetadata& existing = textures_[existingId];
             // Do not cache an unretained incoming pointer as an identity alias.
             logMessage(LogLevel::Debug, "createTexture: reusing existing texture id=%u via content hash", existingId);
-            return TextureHandle{existingId, true, existing.width, existing.height, existing.channels, LoaderError::Success};
+            return existingId;
         }
     }
 
-    if (nextTextureId_ >= options_.maxTextures)
-        return registrationFailure(LoaderError::MaxTexturesExceeded);
+    requireFreeId();
     try {
         imageSource->open(&texInfo);
-        if (!imageSource->isOpen())
-            return registrationFailure(LoaderError::ImageLoadFailed);
     } catch (const std::bad_alloc&) {
-        return registrationFailure(LoaderError::OutOfMemory);
+        throw;
     } catch (const std::exception& e) {
-        logMessage(LogLevel::Error, "createTexture: ImageSource exception: %s", e.what());
-        return registrationFailure(LoaderError::ImageLoadFailed);
+        throw std::runtime_error(std::string("hip_demand: createTexture: the image did not open: ") + e.what());
     }
+    if (!imageSource->isOpen())
+        throw std::runtime_error("hip_demand: createTexture: the image did not open");
     try {
         validateRegistrationImage(texInfo);
-    } catch (const std::invalid_argument&) {
-        return registrationFailure(LoaderError::InvalidParameter);
-    } catch (const std::overflow_error&) {
-        return registrationFailure(LoaderError::InvalidParameter);
+    } catch (const std::invalid_argument& e) {
+        throw std::invalid_argument(std::string("hip_demand: createTexture: ") + e.what());
+    } catch (const std::overflow_error& e) {
+        throw std::invalid_argument(std::string("hip_demand: createTexture: ") + e.what());
     }
     TextureMetadata info;
     info.imageSource = std::move(imageSource);
@@ -463,13 +461,14 @@ TextureHandle DemandTextureLoader::Impl::createTexture(std::shared_ptr<ImageSour
     return commitRegistration(std::move(info), contentHash);
 }
 
-TextureHandle DemandTextureLoader::Impl::createTextureFromMemory(const void* data, int width, int height,
-                                                                  int channels, const TextureDesc& desc) {
+uint32_t DemandTextureLoader::Impl::createTextureFromMemory(const void* data, int width, int height,
+                                                             int channels, const TextureDesc& desc) {
     std::lock_guard<std::mutex> lock(mutex_);
 
-    if (!data || width <= 0 || height <= 0 || channels <= 0 || channels > 4 || !validDescriptor(desc)) {
-        return registrationFailure(LoaderError::InvalidParameter);
-    }
+    if (!data || width <= 0 || height <= 0 || channels <= 0 || channels > 4)
+        throw std::invalid_argument("hip_demand: createTextureFromMemory: no data, or a width, a height or a "
+                                    "channel count that is not valid");
+    requireValidDescriptor(desc);
 
     size_t dataSize;
     try {
@@ -480,14 +479,13 @@ TextureHandle DemandTextureLoader::Impl::createTextureFromMemory(const void* dat
         sourceInfo.isValid = true;
         validateRegistrationImage(sourceInfo);
         dataSize = internal::imageByteSize(width, height, channels, 1);
-    } catch (const std::invalid_argument&) {
-        return registrationFailure(LoaderError::InvalidParameter);
-    } catch (const std::overflow_error&) {
-        return registrationFailure(LoaderError::InvalidParameter);
+    } catch (const std::invalid_argument& e) {
+        throw std::invalid_argument(std::string("hip_demand: createTextureFromMemory: ") + e.what());
+    } catch (const std::overflow_error& e) {
+        throw std::invalid_argument(std::string("hip_demand: createTextureFromMemory: ") + e.what());
     }
 
-    if (nextTextureId_ >= options_.maxTextures)
-        return registrationFailure(LoaderError::MaxTexturesExceeded);
+    requireFreeId();
     TextureMetadata info;
     info.desc = desc;
     info.width = width;
@@ -496,24 +494,23 @@ TextureHandle DemandTextureLoader::Impl::createTextureFromMemory(const void* dat
     info.resident.store(false, std::memory_order_relaxed);
     info.loading.store(false, std::memory_order_relaxed);
 
-    try {
-        hipCalls_.registrationCheckpoint(HipOperation::CacheData);
-        info.cachedData = std::make_unique<uint8_t[]>(dataSize);
-        std::memcpy(info.cachedData.get(), data, dataSize);
-    } catch (const std::bad_alloc&) {
-        return registrationFailure(LoaderError::OutOfMemory);
-    }
+    hipCalls_.registrationCheckpoint(HipOperation::CacheData);
+    info.cachedData = std::make_unique<uint8_t[]>(dataSize);
+    std::memcpy(info.cachedData.get(), data, dataSize);
     return commitRegistration(std::move(info));
 }
 
-TextureHandle DemandTextureLoader::Impl::registrationFailure(LoaderError error) {
-    lastError_ = error;
-    logMessage(LogLevel::Error, "Texture registration failed: %s", getErrorString(error));
-    return {InvalidTextureId, false, 0, 0, 0, error};
+// Throws when each id of the loader is in use.
+void DemandTextureLoader::Impl::requireFreeId() const {
+    if (nextTextureId_ >= options_.maxTextures)
+        throw std::runtime_error("hip_demand: createTexture: the loader has LoaderOptions::maxTextures textures (" +
+                                 std::to_string(options_.maxTextures) + ")");
 }
 
-TextureHandle DemandTextureLoader::Impl::commitRegistration(TextureMetadata&& info,
-                                                            unsigned long long contentHash) {
+// Stores the texture and returns its id. An allocation that fails leaves the call as
+// std::bad_alloc: the maps and the next id are then as before the call.
+uint32_t DemandTextureLoader::Impl::commitRegistration(TextureMetadata&& info,
+                                                       unsigned long long contentHash) {
     const uint32_t id = nextTextureId_;
     struct Rollback {
         Impl& self;
@@ -527,28 +524,23 @@ TextureHandle DemandTextureLoader::Impl::commitRegistration(TextureMetadata&& in
             if (content) self.contentHashToTextureId_.erase(hash);
         }
     } rollback{*this, info, contentHash};
-    try {
-        if (!info.filename.empty()) {
-            hipCalls_.registrationCheckpoint(HipOperation::FilenameMap);
-            rollback.filename = filenameToTextureId_.emplace(info.filename, id).second;
-        }
-        if (info.imageSource) {
-            hipCalls_.registrationCheckpoint(HipOperation::SourceMap);
-            rollback.source = imageSourceToTextureId_.emplace(info.imageSource.get(), id).second;
-        }
-        if (contentHash) {
-            hipCalls_.registrationCheckpoint(HipOperation::ContentMap);
-            rollback.content = contentHashToTextureId_.emplace(contentHash, id).second;
-        }
-    } catch (const std::bad_alloc&) {
-        return registrationFailure(LoaderError::OutOfMemory);
+    if (!info.filename.empty()) {
+        hipCalls_.registrationCheckpoint(HipOperation::FilenameMap);
+        rollback.filename = filenameToTextureId_.emplace(info.filename, id).second;
+    }
+    if (info.imageSource) {
+        hipCalls_.registrationCheckpoint(HipOperation::SourceMap);
+        rollback.source = imageSourceToTextureId_.emplace(info.imageSource.get(), id).second;
+    }
+    if (contentHash) {
+        hipCalls_.registrationCheckpoint(HipOperation::ContentMap);
+        rollback.content = contentHashToTextureId_.emplace(contentHash, id).second;
     }
     rollback.committed = true;
     textures_[id] = std::move(info);
     ++nextTextureId_;
     lastError_ = LoaderError::Success;
-    const auto& stored = textures_[id];
-    return {id, true, stored.width, stored.height, stored.channels, LoaderError::Success};
+    return id;
 }
 
 // -----------------------------------------------------------------------------

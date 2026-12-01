@@ -11,16 +11,16 @@ namespace hip_demand {
 namespace test {
 namespace {
 
-void loadRequestedTexture(DemandTextureLoader& loader, const TextureHandle& handle,
+void loadRequestedTexture(DemandTextureLoader& loader, uint32_t handle,
                             hipTextureObject_t& texture) {
-    ASSERT_TRUE(handle.valid);
+    ASSERT_NE(handle, InvalidTextureId);
     auto context = loader.getDeviceContext();
     const uint32_t count = 1;
-    ASSERT_EQ(hipMemcpy(context.requests, &handle.id, sizeof(handle.id), hipMemcpyHostToDevice), hipSuccess);
+    ASSERT_EQ(hipMemcpy(context.requests, &handle, sizeof(handle), hipMemcpyHostToDevice), hipSuccess);
     ASSERT_EQ(hipMemcpy(context.requestCount, &count, sizeof(count), hipMemcpyHostToDevice), hipSuccess);
     ASSERT_EQ(loader.processRequests(nullptr, context), 1u);
     loader.launchPrepare(nullptr);
-    ASSERT_EQ(hipMemcpy(&texture, context.textures + handle.id, sizeof(texture), hipMemcpyDeviceToHost), hipSuccess);
+    ASSERT_EQ(hipMemcpy(&texture, context.textures + handle, sizeof(texture), hipMemcpyDeviceToHost), hipSuccess);
     ASSERT_NE(texture, hipTextureObject_t{});
 }
 
@@ -127,7 +127,7 @@ TEST_F(LoaderTestFixture, NativeChannelMemoryTextureCanReloadAfterUnload) {
                 for (size_t c = 0; c < 4; ++c)
                     EXPECT_EQ(pixels[i * 4 + c], c < channels ? source.pixels[i * channels + c]
                                                              : (c == 3 ? 255 : 0));
-            loader_->unloadTexture(handle.id);
+            loader_->unloadTexture(handle);
             EXPECT_EQ(loader_->getTotalTextureMemory(), 0u);
         }
     }
@@ -259,7 +259,7 @@ protected:
         return desc;
     }
     void verifyChain(const std::vector<internal::ImageData>& chain, const TextureDesc& desc,
-                     const TextureHandle& handle, hipTextureObject_t texture) {
+                     uint32_t handle, hipTextureObject_t texture) {
         ASSERT_EQ(hipDeviceSynchronize(), hipSuccess);
         hipResourceDesc resource{};
         hipTextureDesc sampler{};
@@ -303,7 +303,7 @@ protected:
             for (unsigned int y = 0; y < expected.height; ++y) {
                 for (unsigned int x = 0; x < expected.width; ++x) {
                     SamplingInput input;
-                    input.textureId = handle.id;
+                    input.textureId = handle;
                     input.path = SamplingPath::Lod;
                     input.lod = static_cast<float>(level);
                     input.u = (x + .5f) / expected.width;
@@ -340,7 +340,7 @@ protected:
         const auto desc = descriptor(srgb);
         const auto chain = expectedMipChain(*source, srgb);
         const auto handle = loader_->createTexture(source, desc);
-        ASSERT_TRUE(handle.valid);
+        ASSERT_NE(handle, InvalidTextureId);
         std::vector<unsigned int> reads;
         for (unsigned int pass = 0; pass < 3; ++pass) {
             SCOPED_TRACE(pass);
@@ -351,7 +351,7 @@ protected:
                 reads.push_back(level);
             EXPECT_EQ(source->readLevels, reads);
             EXPECT_EQ(source->baseColorReads, 0u);
-            loader_->unloadTexture(handle.id);
+            loader_->unloadTexture(handle);
             EXPECT_EQ(loader_->getResidentTextureCount(), 0u);
             EXPECT_EQ(loader_->getTotalTextureMemory(), 0u);
         }
@@ -419,12 +419,12 @@ TEST_P(MipRoundingUploadTest, FailedSourceLevelNeverPublishesGeneratedMipsAndCan
         const auto desc = descriptor();
         source->failReadLevel = failedLevel;
         const auto handle = loader_->createTexture(source, desc);
-        ASSERT_TRUE(handle.valid);
+        ASSERT_NE(handle, InvalidTextureId);
         loader_->launchPrepare();
         ASSERT_EQ(hipDeviceSynchronize(), hipSuccess);
         const auto context = loader_->getDeviceContext();
         const uint32_t count = 1;
-        ASSERT_EQ(hipMemcpy(context.requests, &handle.id, sizeof(handle.id), hipMemcpyHostToDevice), hipSuccess);
+        ASSERT_EQ(hipMemcpy(context.requests, &handle, sizeof(handle), hipMemcpyHostToDevice), hipSuccess);
         ASSERT_EQ(hipMemcpy(context.requestCount, &count, sizeof(count), hipMemcpyHostToDevice), hipSuccess);
         EXPECT_EQ(loader_->processRequests(nullptr, context), 0u);
         EXPECT_EQ(loader_->getLastError(), LoaderError::ImageLoadFailed);
@@ -433,10 +433,10 @@ TEST_P(MipRoundingUploadTest, FailedSourceLevelNeverPublishesGeneratedMipsAndCan
         loader_->launchPrepare();
         ASSERT_EQ(hipDeviceSynchronize(), hipSuccess);
         hipTextureObject_t texture{};
-        ASSERT_EQ(hipMemcpy(&texture, context.textures + handle.id, sizeof(texture), hipMemcpyDeviceToHost), hipSuccess);
+        ASSERT_EQ(hipMemcpy(&texture, context.textures + handle, sizeof(texture), hipMemcpyDeviceToHost), hipSuccess);
         EXPECT_EQ(texture, hipTextureObject_t{});
         SamplingInput input;
-        input.textureId = handle.id;
+        input.textureId = handle;
         input.path = SamplingPath::Lod;
         input.lod = 3;
         std::vector<SamplingResult> results;
@@ -456,7 +456,7 @@ TEST_P(MipRoundingUploadTest, FailedSourceLevelNeverPublishesGeneratedMipsAndCan
         ASSERT_NO_FATAL_FAILURE(verifyChain(chain, desc, handle, texture));
         reads.insert(reads.end(), {0, 1, 2});
         EXPECT_EQ(source->readLevels, reads);
-        loader_->unloadTexture(handle.id);
+        loader_->unloadTexture(handle);
         EXPECT_EQ(loader_->getTotalTextureMemory(), 0u);
     }
 }

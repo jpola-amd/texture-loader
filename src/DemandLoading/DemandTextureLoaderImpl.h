@@ -36,10 +36,10 @@ public:
     Impl& operator=(const Impl&) = delete;
 
     // Public API implementations
-    TextureHandle createTexture(const std::string& filename, const TextureDesc& desc);
-    TextureHandle createTexture(std::shared_ptr<ImageSource> imageSource, const TextureDesc& desc);
-    TextureHandle createTextureFromMemory(const void* data, int width, int height,
-                                         int channels, const TextureDesc& desc);
+    uint32_t createTexture(const std::string& filename, const TextureDesc& desc);
+    uint32_t createTexture(std::shared_ptr<ImageSource> imageSource, const TextureDesc& desc);
+    uint32_t createTextureFromMemory(const void* data, int width, int height,
+                                     int channels, const TextureDesc& desc);
     void launchPrepare(hipStream_t stream);
     DeviceContext getDeviceContext() const;
     void launchPrepare(hipStream_t stream, DeviceContextBlock& block);
@@ -63,9 +63,9 @@ public:
 private:
     void initialize();
     void releaseResources() noexcept;
-    TextureHandle registrationFailure(LoaderError error);
-    TextureHandle commitRegistration(internal::TextureMetadata&& info,
-                                     unsigned long long contentHash = 0);
+    void requireFreeId() const;
+    uint32_t commitRegistration(internal::TextureMetadata&& info,
+                                unsigned long long contentHash = 0);
     bool cleanupTextureResources(internal::TextureMetadata& info);
     // RAII guard for async operations
     struct AsyncGuard {

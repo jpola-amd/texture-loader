@@ -5,11 +5,14 @@
 #include <ImageSource/ImageSource.h>
 #include <ImageSource/TextureInfo.h>
 #include <array>
+#include <atomic>
 #include <cstring>
 #include <limits>
 #include <set>
 #include <stdexcept>
 #include <thread>
+#include <type_traits>
+#include <utility>
 
 namespace hip_demand {
 namespace test {
@@ -81,15 +84,6 @@ TextureDesc singleLevel() {
     return desc;
 }
 
-void expectFailure(const TextureHandle& handle, LoaderError error) {
-    EXPECT_FALSE(handle.valid);
-    EXPECT_EQ(handle.id, InvalidTextureId);
-    EXPECT_EQ(handle.error, error);
-    EXPECT_EQ(handle.width, 0);
-    EXPECT_EQ(handle.height, 0);
-    EXPECT_EQ(handle.channels, 0);
-}
-
 void request(DemandTextureLoader& loader, const std::vector<uint32_t>& ids, size_t expected) {
     loader.launchPrepare();
     const auto context = loader.getDeviceContext();
@@ -108,11 +102,14 @@ hipTextureObject_t textureObject(DemandTextureLoader& loader, uint32_t id) {
     return object;
 }
 
-TEST(RegistrationResult, DefaultAndLegacyLayout) {
-    expectFailure(TextureHandle{}, LoaderError::InvalidTextureId);
-    static_assert(sizeof(TextureHandle) == 24);
-    static_assert(offsetof(TextureHandle, id) == 0);
-    static_assert(offsetof(TextureHandle, error) == 20);
+// createTexture() returns the id alone. No struct with a "valid" field and an error code exists.
+TEST(RegistrationResult, CreateTextureReturnsTheId) {
+    static_assert(std::is_same_v<decltype(std::declval<DemandTextureLoader&>().createTexture(std::string{})),
+                                 uint32_t>);
+    static_assert(std::is_same_v<
+        decltype(std::declval<DemandTextureLoader&>().createTexture(std::shared_ptr<ImageSource>{})), uint32_t>);
+    static_assert(std::is_same_v<
+        decltype(std::declval<DemandTextureLoader&>().createTextureFromMemory(nullptr, 0, 0, 0)), uint32_t>);
     EXPECT_EQ(InvalidTextureId, UINT32_MAX);
 }
 
@@ -134,40 +131,38 @@ class RegistrationCapacity : public HipTestFixture,
 TEST_P(RegistrationCapacity, ExhaustionAndDeduplicationPreserveZero) {
     const auto [kind, capacity] = GetParam();
     DemandTextureLoader loader(smallOptions(capacity));
-    ASSERT_EQ(loader.getLastError(), LoaderError::Success);
     std::vector<std::shared_ptr<RegistrationSource>> sources;
     std::array<unsigned char, 4> pixel{63, 127, 191, 255};
     for (size_t i = 0; i < capacity; ++i) {
         SCOPED_TRACE(i + 1);
-        TextureHandle handle;
+        uint32_t id = InvalidTextureId;
         if (kind == 0) {
-            handle = loader.createTexture("registration-missing-" + std::to_string(i), singleLevel());
+            id = loader.createTexture("registration-missing-" + std::to_string(i), singleLevel());
         } else if (kind == 1) {
             sources.push_back(std::make_shared<RegistrationSource>());
-            handle = loader.createTexture(sources.back(), singleLevel());
+            id = loader.createTexture(sources.back(), singleLevel());
         } else {
-            handle = loader.createTextureFromMemory(pixel.data(), 1, 1, 4, singleLevel());
+            id = loader.createTextureFromMemory(pixel.data(), 1, 1, 4, singleLevel());
         }
-        ASSERT_TRUE(handle.valid);
-        EXPECT_EQ(handle.error, LoaderError::Success);
-        EXPECT_EQ(handle.id, i);
+        ASSERT_EQ(id, i);
     }
+    // The limit is std::runtime_error, and a call that throws uses no id: each next call throws too.
     for (int repeat = 0; repeat < 3; ++repeat) {
         if (kind == 0)
-            expectFailure(loader.createTexture("one-too-many"), LoaderError::MaxTexturesExceeded);
+            EXPECT_THROW(loader.createTexture("one-too-many"), std::runtime_error);
         else if (kind == 1)
-            expectFailure(loader.createTexture(std::make_shared<RegistrationSource>()), LoaderError::MaxTexturesExceeded);
+            EXPECT_THROW(loader.createTexture(std::make_shared<RegistrationSource>()), std::runtime_error);
         else
-            expectFailure(loader.createTextureFromMemory(pixel.data(), 1, 1, 4), LoaderError::MaxTexturesExceeded);
+            EXPECT_THROW(loader.createTextureFromMemory(pixel.data(), 1, 1, 4), std::runtime_error);
     }
+    // A full loader still gives the id of a file name or of a source that it has.
     if (kind != 2) {
-        const auto reused = kind == 0 ? loader.createTexture("registration-missing-0", singleLevel()) :
-                                       loader.createTexture(sources.front(), singleLevel());
-        EXPECT_TRUE(reused.valid);
-        EXPECT_EQ(reused.id, 0u);
-        EXPECT_EQ(reused.error, LoaderError::Success);
-        EXPECT_EQ(loader.getLastError(), LoaderError::MaxTexturesExceeded);
+        uint32_t reused = InvalidTextureId;
+        EXPECT_NO_THROW(reused = kind == 0 ? loader.createTexture("registration-missing-0", singleLevel()) :
+                                             loader.createTexture(sources.front(), singleLevel()));
+        EXPECT_EQ(reused, 0u);
     }
+    EXPECT_EQ(loader.getDeviceContext().maxTextures, capacity);
     EXPECT_EQ(loader.getResidentTextureCount(), 0u);
     EXPECT_EQ(loader.getTotalTextureMemory(), 0u);
 }
@@ -203,16 +198,18 @@ TEST_F(RegistrationErrors, InitializationHipErrorThrowsRuntimeErrorWithTheHipErr
 TEST_F(RegistrationErrors, InvalidDataMetadataAndDescriptorsDoNotConsumeCapacity) {
     DemandTextureLoader loader(smallOptions(1));
     unsigned char pixel[4]{};
-    expectFailure(loader.createTexture(std::shared_ptr<ImageSource>{}), LoaderError::InvalidParameter);
-    expectFailure(loader.createTexture(""), LoaderError::InvalidParameter);
-    expectFailure(loader.createTexture(std::string("bad\0name", 8)), LoaderError::InvalidParameter);
-    expectFailure(loader.createTextureFromMemory(nullptr, 1, 1, 4), LoaderError::InvalidParameter);
+    EXPECT_THROW(loader.createTexture(std::shared_ptr<ImageSource>{}), std::invalid_argument);
+    EXPECT_THROW(loader.createTexture(""), std::invalid_argument);
+    EXPECT_THROW(loader.createTexture(std::string("bad\0name", 8)), std::invalid_argument);
+    EXPECT_THROW(loader.createTextureFromMemory(nullptr, 1, 1, 4), std::invalid_argument);
     for (const auto& dimensions : {std::array<int, 3>{0, 1, 1}, {-1, 1, 1}, {1, 0, 1},
                                   {1, -1, 1}, {1, 1, 0}, {1, 1, 5}, {INT32_MAX, INT32_MAX, 4}}) {
-        expectFailure(loader.createTextureFromMemory(pixel, dimensions[0], dimensions[1], dimensions[2]),
-                      LoaderError::InvalidParameter);
+        SCOPED_TRACE(testing::Message() << dimensions[0] << "x" << dimensions[1] << "x" << dimensions[2]);
+        EXPECT_THROW(loader.createTextureFromMemory(pixel, dimensions[0], dimensions[1], dimensions[2]),
+                     std::invalid_argument);
     }
     for (int invalid = 0; invalid < 7; ++invalid) {
+        SCOPED_TRACE(testing::Message() << "metadata " << invalid);
         auto source = std::make_shared<RegistrationSource>();
         switch (invalid) {
         case 0: source->info.width = 0; break;
@@ -226,21 +223,22 @@ TEST_F(RegistrationErrors, InvalidDataMetadataAndDescriptorsDoNotConsumeCapacity
             source->info.format = HIP_AD_FORMAT_FLOAT;
             break;
         }
-        expectFailure(loader.createTexture(source), LoaderError::InvalidParameter);
+        EXPECT_THROW(loader.createTexture(source), std::invalid_argument);
     }
     for (int invalid = 0; invalid < 4; ++invalid) {
+        SCOPED_TRACE(testing::Message() << "descriptor " << invalid);
         TextureDesc desc;
         if (invalid == 0) desc.filterMode = static_cast<hipTextureFilterMode>(-1);
         if (invalid == 1) desc.mipmapFilterMode = static_cast<hipTextureFilterMode>(-1);
         if (invalid == 2) desc.addressMode[1] = static_cast<hipTextureAddressMode>(-1);
         if (invalid == 3) desc.evictionPriority = static_cast<EvictionPriority>(-1);
-        expectFailure(loader.createTexture("lazy", desc), LoaderError::InvalidParameter);
-        expectFailure(loader.createTexture(std::make_shared<RegistrationSource>(), desc), LoaderError::InvalidParameter);
-        expectFailure(loader.createTextureFromMemory(pixel, 1, 1, 4, desc), LoaderError::InvalidParameter);
+        EXPECT_THROW(loader.createTexture("lazy", desc), std::invalid_argument);
+        EXPECT_THROW(loader.createTexture(std::make_shared<RegistrationSource>(), desc), std::invalid_argument);
+        EXPECT_THROW(loader.createTextureFromMemory(pixel, 1, 1, 4, desc), std::invalid_argument);
     }
-    const auto zero = loader.createTextureFromMemory(pixel, 1, 1, 4);
-    ASSERT_TRUE(zero.valid);
-    EXPECT_EQ(zero.id, 0u);
+    // No call above used the one id of this loader.
+    EXPECT_EQ(loader.getDeviceContext().maxTextures, 0u);
+    EXPECT_EQ(loader.createTextureFromMemory(pixel, 1, 1, 4), 0u);
 }
 
 TEST_F(RegistrationErrors, SourceExceptionsAndClosedSourcesRollBack) {
@@ -248,76 +246,71 @@ TEST_F(RegistrationErrors, SourceExceptionsAndClosedSourcesRollBack) {
     auto source = std::make_shared<RegistrationSource>();
     source->hash = 123;
     source->throwHash = true;
-    expectFailure(loader.createTexture(source), LoaderError::ImageLoadFailed);
+    std::string text = thrownText<std::runtime_error>([&] { loader.createTexture(source); });
+    EXPECT_NE(text.find("Injected source hash failure"), std::string::npos) << text;
     source->throwHash = false;
     source->throwOpen = true;
-    expectFailure(loader.createTexture(source), LoaderError::ImageLoadFailed);
+    text = thrownText<std::runtime_error>([&] { loader.createTexture(source); });
+    EXPECT_NE(text.find("Injected source open failure"), std::string::npos) << text;
     source->throwOpen = false;
     source->throwAllocation = true;
-    expectFailure(loader.createTexture(source), LoaderError::OutOfMemory);
+    EXPECT_THROW(loader.createTexture(source), std::bad_alloc);
     source->throwAllocation = false;
     source->throwNonstandard = true;
     EXPECT_THROW(loader.createTexture(source), int);
     source->throwNonstandard = false;
     source->failOpen = true;
-    expectFailure(loader.createTexture(source), LoaderError::ImageLoadFailed);
+    EXPECT_THROW(loader.createTexture(source), std::runtime_error);
     source->failOpen = false;
-    const auto result = loader.createTexture(source);
-    ASSERT_TRUE(result.valid);
-    EXPECT_EQ(result.id, 0u);
+    // No call above used the one id of this loader, and none left the source or its hash in a map.
+    EXPECT_EQ(loader.getDeviceContext().maxTextures, 0u);
+    EXPECT_EQ(loader.createTexture(source), 0u);
     EXPECT_EQ(source->reads, 0u);
 }
 
 TEST_F(RegistrationErrors, LazyFilenameFailureIsNotRegistrationFailure) {
     DemandTextureLoader loader(smallOptions(1));
-    const auto handle = loader.createTexture("registration-deliberately-missing-file.exr");
-    ASSERT_TRUE(handle.valid);
-    EXPECT_EQ(handle.error, LoaderError::Success);
-    EXPECT_EQ(handle.id, 0u);
-    request(loader, {handle.id}, 0);
+    uint32_t id = InvalidTextureId;
+    ASSERT_NO_THROW(id = loader.createTexture("registration-deliberately-missing-file.exr"));
+    EXPECT_EQ(id, 0u);
+    request(loader, {id}, 0);
     EXPECT_EQ(loader.getLastError(), LoaderError::ImageLoadFailed);
     EXPECT_EQ(loader.getResidentTextureCount(), 0u);
-    const auto reused = loader.createTexture("registration-deliberately-missing-file.exr");
-    EXPECT_TRUE(reused.valid);
-    EXPECT_EQ(reused.id, handle.id);
-    EXPECT_EQ(reused.error, LoaderError::Success);
+    EXPECT_EQ(loader.createTexture("registration-deliberately-missing-file.exr"), id);
 }
 
 TEST_F(RegistrationErrors, LaterSourceReadFailurePreservesRegistrationAndRetry) {
     DemandTextureLoader loader(smallOptions(1));
     auto source = std::make_shared<RegistrationSource>();
     source->failRead = true;
-    const auto handle = loader.createTexture(source, singleLevel());
-    ASSERT_TRUE(handle.valid);
+    const uint32_t id = loader.createTexture(source, singleLevel());
+    ASSERT_EQ(id, 0u);
     EXPECT_EQ(source->reads, 0u);
-    request(loader, {handle.id}, 0);
+    request(loader, {id}, 0);
     EXPECT_EQ(loader.getLastError(), LoaderError::ImageLoadFailed);
     EXPECT_EQ(loader.getResidentTextureCount(), 0u);
     source->failRead = false;
-    const auto reused = loader.createTexture(source, singleLevel());
-    EXPECT_EQ(reused.id, handle.id);
-    EXPECT_EQ(reused.error, LoaderError::Success);
-    request(loader, {handle.id}, 1);
+    EXPECT_EQ(loader.createTexture(source, singleLevel()), id);
+    request(loader, {id}, 1);
 }
 
 TEST_F(RegistrationErrors, PointerAndContentNamespacesAndUnretainedAliases) {
     alignas(RegistrationSource) unsigned char storage[sizeof(RegistrationSource)];
     DemandTextureLoader loader(smallOptions(4));
     const std::string filename = "registration-hash-namespace";
-    const auto file = loader.createTexture(filename);
+    const uint32_t file = loader.createTexture(filename);
     auto source = std::make_shared<RegistrationSource>();
     source->hash = std::hash<std::string>{}(filename);
-    const auto image = loader.createTexture(source);
-    ASSERT_TRUE(image.valid);
-    EXPECT_NE(image.id, file.id);
+    const uint32_t image = loader.createTexture(source);
+    EXPECT_NE(image, file);
     auto alias = std::make_shared<RegistrationSource>();
     alias->hash = source->hash;
-    EXPECT_EQ(loader.createTexture(alias).id, image.id);
+    EXPECT_EQ(loader.createTexture(alias), image);
     std::weak_ptr<RegistrationSource> weak = alias;
     alias.reset();
     EXPECT_TRUE(weak.expired());
-    EXPECT_EQ(loader.createTexture(filename).id, file.id);
-    EXPECT_EQ(loader.createTexture(source).id, image.id);
+    EXPECT_EQ(loader.createTexture(filename), file);
+    EXPECT_EQ(loader.createTexture(source), image);
 
     const auto recycleSource = [&] {
         return std::shared_ptr<RegistrationSource>(new (storage) RegistrationSource,
@@ -325,32 +318,31 @@ TEST_F(RegistrationErrors, PointerAndContentNamespacesAndUnretainedAliases) {
     };
     auto reusedAddress = recycleSource();
     reusedAddress->hash = source->hash;
-    EXPECT_EQ(loader.createTexture(reusedAddress).id, image.id);
+    EXPECT_EQ(loader.createTexture(reusedAddress), image);
     reusedAddress.reset();
     reusedAddress = recycleSource();
-    const auto distinct = loader.createTexture(reusedAddress);
-    EXPECT_TRUE(distinct.valid);
-    EXPECT_NE(distinct.id, image.id);
+    const uint32_t distinct = loader.createTexture(reusedAddress);
+    EXPECT_NE(distinct, image);
+    EXPECT_NE(distinct, file);
 }
 
 TEST_F(RegistrationErrors, InvalidIdOperationsPreserveResidentAndColdZero) {
     DemandTextureLoader loader(smallOptions(1));
     auto source = std::make_shared<RegistrationSource>();
-    const auto zero = loader.createTexture(source, singleLevel());
-    ASSERT_TRUE(zero.valid);
-    const auto failed = loader.createTexture(std::make_shared<RegistrationSource>());
-    expectFailure(failed, LoaderError::MaxTexturesExceeded);
+    const uint32_t zero = loader.createTexture(source, singleLevel());
+    ASSERT_EQ(zero, 0u);
+    EXPECT_THROW(loader.createTexture(std::make_shared<RegistrationSource>()), std::runtime_error);
     for (bool resident : {false, true}) {
-        if (resident) request(loader, {zero.id}, 1);
+        if (resident) request(loader, {zero}, 1);
         const auto object = textureObject(loader, 0);
         const auto memory = loader.getTotalTextureMemory();
-        for (uint32_t id : {failed.id, 1u, 32u, UINT32_MAX - 1}) {
+        for (uint32_t id : {InvalidTextureId, 1u, 32u, UINT32_MAX - 1}) {
             loader.unloadTexture(id);
             EXPECT_EQ(loader.getLastError(), LoaderError::InvalidTextureId);
             loader.updateEvictionPriority(id, EvictionPriority::KeepResident);
             EXPECT_EQ(loader.getLastError(), LoaderError::InvalidTextureId);
         }
-        request(loader, {failed.id, 1u, UINT32_MAX - 1}, 0);
+        request(loader, {InvalidTextureId, 1u, UINT32_MAX - 1}, 0);
         EXPECT_EQ(textureObject(loader, 0), object);
         EXPECT_EQ(loader.getResidentTextureCount(), resident ? 1u : 0u);
         EXPECT_EQ(loader.getTotalTextureMemory(), memory);
@@ -358,29 +350,29 @@ TEST_F(RegistrationErrors, InvalidIdOperationsPreserveResidentAndColdZero) {
     }
 }
 
-TEST_F(RegistrationErrors, FailedHandlesNeverSampleOrRequestTextureZeroOnDevice) {
+// A registration that throws gives no id. A lookup with InvalidTextureId, or with another id that
+// no texture has, does not sample and does not request texture zero.
+TEST_F(RegistrationErrors, FailedRegistrationsNeverSampleOrRequestTextureZeroOnDevice) {
     DemandTextureLoader loader(smallOptions(1));
     const std::array<unsigned char, 4> pixel{63, 127, 191, 255};
-    const auto zero = loader.createTextureFromMemory(pixel.data(), 1, 1, 4, singleLevel());
-    ASSERT_TRUE(zero.valid);
-    ASSERT_EQ(zero.id, 0u);
-    const std::array<TextureHandle, 3> failed{
-        loader.createTexture("capacity-failed-file"),
-        loader.createTexture(std::make_shared<RegistrationSource>()),
-        loader.createTextureFromMemory(pixel.data(), 1, 1, 4)
-    };
+    const uint32_t zero = loader.createTextureFromMemory(pixel.data(), 1, 1, 4, singleLevel());
+    ASSERT_EQ(zero, 0u);
+    EXPECT_THROW(loader.createTexture("capacity-failed-file"), std::runtime_error);
+    EXPECT_THROW(loader.createTexture(std::make_shared<RegistrationSource>()), std::runtime_error);
+    EXPECT_THROW(loader.createTextureFromMemory(pixel.data(), 1, 1, 4), std::runtime_error);
+    // What a client has after a registration that threw, and the two ids beside the one texture.
+    const std::array<uint32_t, 3> noTexture{InvalidTextureId, 1u, InvalidTextureId - 1};
     TextureSamplingHarness harness;
     ASSERT_EQ(harness.open(samplingModulePath()), hipSuccess);
     for (bool resident : {false, true}) {
-        if (resident) request(loader, {zero.id}, 1);
+        if (resident) request(loader, {zero}, 1);
         loader.launchPrepare();
         ASSERT_EQ(hipDeviceSynchronize(), hipSuccess);
         const auto context = loader.getDeviceContext();
         const std::array<uint32_t, 8> canary{17, 18, 19, 20, 21, 22, 23, 24};
         ASSERT_EQ(hipMemcpy(context.requests, canary.data(), sizeof(canary), hipMemcpyHostToDevice), hipSuccess);
         std::vector<SamplingInput> inputs;
-        for (const auto& handle : failed) {
-            expectFailure(handle, LoaderError::MaxTexturesExceeded);
+        for (uint32_t id : noTexture) {
             // Each lookup of the sampler, and recordTextureRequest(). For the cubic lookups lod is the filter
             // mode, and for LinearMip it is the anisotropy.
             for (SamplingPath path : {SamplingPath::Implicit, SamplingPath::Lod,
@@ -388,7 +380,7 @@ TEST_F(RegistrationErrors, FailedHandlesNeverSampleOrRequestTextureZeroOnDevice)
                                       SamplingPath::OtkImplicit, SamplingPath::OtkLod, SamplingPath::OtkGradient,
                                       SamplingPath::OtkCubic, SamplingPath::RecordRequest}) {
                 SamplingInput input;
-                input.textureId = handle.id;
+                input.textureId = id;
                 input.path = path;
                 input.lod = 2;
                 input.ddx = {.5f, 0};
@@ -412,7 +404,7 @@ TEST_F(RegistrationErrors, FailedHandlesNeverSampleOrRequestTextureZeroOnDevice)
                 EXPECT_FLOAT_EQ(result.value.w, .5f);
                 continue;
             }
-            // The id of a failed handle is an id that no texture has: zero and resident, not the default color.
+            // An id that no texture has gives zero and resident, not the default color.
             EXPECT_EQ(result.resident, 1u);
             EXPECT_EQ(result.value.x, 0);
             EXPECT_EQ(result.value.y, 0);
@@ -432,7 +424,7 @@ TEST_F(RegistrationErrors, FailedHandlesNeverSampleOrRequestTextureZeroOnDevice)
             inputs.clear();
             for (SamplingPath path : {SamplingPath::Implicit, SamplingPath::Lod, SamplingPath::Gradient}) {
                 SamplingInput input;
-                input.textureId = zero.id;
+                input.textureId = zero;
                 input.path = path;
                 inputs.push_back(input);
             }
@@ -459,14 +451,14 @@ TEST_F(RegistrationErrors, DeviceContextLimitIsTheNumberOfRegisteredTextures) {
     // The limit follows a registration with no launchPrepare().
     const std::array<unsigned char, 4> pixel{63, 127, 191, 255};
     const auto source = std::make_shared<RegistrationSource>();
-    ASSERT_TRUE(loader.createTextureFromMemory(pixel.data(), 1, 1, 4, singleLevel()).valid);
+    ASSERT_EQ(loader.createTextureFromMemory(pixel.data(), 1, 1, 4, singleLevel()), 0u);
     EXPECT_EQ(loader.getDeviceContext().maxTextures, 1u);
-    ASSERT_TRUE(loader.createTexture(source, singleLevel()).valid);
+    ASSERT_EQ(loader.createTexture(source, singleLevel()), 1u);
     EXPECT_EQ(loader.getDeviceContext().maxTextures, 2u);
 
     // A registration that failed, and a registration that returns an id of before, add no id.
-    expectFailure(loader.createTextureFromMemory(pixel.data(), 0, 1, 4), LoaderError::InvalidParameter);
-    EXPECT_EQ(loader.createTexture(source, singleLevel()).id, 1u);
+    EXPECT_THROW(loader.createTextureFromMemory(pixel.data(), 0, 1, 4), std::invalid_argument);
+    EXPECT_EQ(loader.createTexture(source, singleLevel()), 1u);
     EXPECT_EQ(loader.getDeviceContext().maxTextures, 2u);
 
     // The loader does not use an id again, so an unload does not move the limit.
@@ -478,8 +470,8 @@ TEST_F(RegistrationErrors, DeviceContextLimitIsTheNumberOfRegisteredTextures) {
     EXPECT_EQ(prepared.maxTextures, 2u);
 
     // With each id of the capacity registered, the limit is the capacity.
-    ASSERT_TRUE(loader.createTextureFromMemory(pixel.data(), 1, 1, 4, singleLevel()).valid);
-    expectFailure(loader.createTextureFromMemory(pixel.data(), 1, 1, 4), LoaderError::MaxTexturesExceeded);
+    ASSERT_EQ(loader.createTextureFromMemory(pixel.data(), 1, 1, 4, singleLevel()), 2u);
+    EXPECT_THROW(loader.createTextureFromMemory(pixel.data(), 1, 1, 4), std::runtime_error);
     EXPECT_EQ(loader.getDeviceContext().maxTextures, 3u);
     EXPECT_EQ(loader.getDeviceContext().maxRequests, 8u);
 }
@@ -487,28 +479,42 @@ TEST_F(RegistrationErrors, DeviceContextLimitIsTheNumberOfRegisteredTextures) {
 TEST_F(RegistrationErrors, ConcurrentRegistrationDeduplicatesAndExhaustsExactly) {
     DemandTextureLoader loader(smallOptions(7));
     auto source = std::make_shared<RegistrationSource>();
-    std::array<TextureHandle, 16> results;
+    // The id of each call, or InvalidTextureId for a call that threw std::runtime_error.
+    std::array<uint32_t, 16> results;
+    results.fill(InvalidTextureId);
     std::vector<std::thread> workers;
     for (size_t i = 0; i < results.size(); ++i)
         workers.emplace_back([&, i] { results[i] = loader.createTexture(source, singleLevel()); });
     for (auto& worker : workers) worker.join();
-    for (const auto& handle : results) {
-        EXPECT_TRUE(handle.valid);
-        EXPECT_EQ(handle.id, 0u);
-    }
+    for (uint32_t id : results)
+        EXPECT_EQ(id, 0u);
     workers.clear();
+    results.fill(InvalidTextureId);
     const unsigned char pixel = 7;
+    std::atomic<size_t> otherExceptions{0};
     for (size_t i = 0; i < results.size(); ++i)
-        workers.emplace_back([&, i] { results[i] = loader.createTextureFromMemory(&pixel, 1, 1, 1); });
+        workers.emplace_back([&, i] {
+            try {
+                results[i] = loader.createTextureFromMemory(&pixel, 1, 1, 1);
+            } catch (const std::runtime_error&) {
+                // The limit: this call got no id.
+            } catch (...) {
+                ++otherExceptions;
+            }
+        });
     for (auto& worker : workers) worker.join();
+    EXPECT_EQ(otherExceptions.load(), 0u);
     size_t successes = 0;
     std::set<uint32_t> ids;
-    for (const auto& handle : results) {
-        if (handle.valid) { ++successes; ids.insert(handle.id); }
-        else expectFailure(handle, LoaderError::MaxTexturesExceeded);
+    for (uint32_t id : results) {
+        if (id != InvalidTextureId) { ++successes; ids.insert(id); }
     }
     EXPECT_EQ(successes, 6u);
     EXPECT_EQ(ids.size(), 6u);
+    // The six ids are the six that were free: 1 to 6.
+    ASSERT_FALSE(ids.empty());
+    EXPECT_EQ(*ids.begin(), 1u);
+    EXPECT_EQ(*ids.rbegin(), 6u);
 }
 
 class RegistrationInitialization : public HipTestFixture,
@@ -608,12 +614,13 @@ TEST_F(RegistrationErrors, RegistrationAllocationFailuresLeaveMapsAndIdsUnchange
                 return loader.createTexture("transaction-lazy-file");
             return loader.createTexture(source);
         };
-        expectFailure(create(), LoaderError::OutOfMemory);
+        // The hook fails the allocation of the step. It leaves the call as std::bad_alloc.
+        EXPECT_THROW(create(), std::bad_alloc);
+        EXPECT_EQ(loader.getDeviceContext().maxTextures, 0u);
         EXPECT_EQ(loader.getResidentTextureCount(), 0u);
-        const auto success = create();
-        ASSERT_TRUE(success.valid);
-        EXPECT_EQ(success.id, 0u);
-        EXPECT_EQ(success.error, LoaderError::Success);
+        // The call that threw left no name, no source and no hash in a map: the same call registers id 0.
+        EXPECT_EQ(create(), 0u);
+        EXPECT_EQ(loader.getDeviceContext().maxTextures, 1u);
     }
 }
 
@@ -624,12 +631,10 @@ TEST_F(RegistrationErrors, FilenameMapRollsBackWhenSourceMapAllocationFails) {
     faults.state->fail(HipOperation::SourceMap, hipErrorOutOfMemory);
     const auto path = (std::filesystem::path(getTestImagesPath()) / "checker.exr").string();
     ASSERT_TRUE(std::filesystem::exists(path));
-    expectFailure(loader.createTexture(path), LoaderError::OutOfMemory);
-    const auto success = loader.createTexture(path);
-    ASSERT_TRUE(success.valid);
-    EXPECT_EQ(success.id, 0u);
-    EXPECT_GT(success.width, 0);
-    EXPECT_EQ(loader.createTexture(path).id, success.id);
+    EXPECT_THROW(loader.createTexture(path), std::bad_alloc);
+    const uint32_t success = loader.createTexture(path);
+    EXPECT_EQ(success, 0u);
+    EXPECT_EQ(loader.createTexture(path), success);
 }
 #endif
 
@@ -645,15 +650,15 @@ TEST_F(RegistrationErrors, FaultStateIsIsolatedResetAndRetainsRawErrors) {
     state->fail(HipOperation::AllocateArray, hipErrorInvalidValue);
     auto a = first->createTexture(std::make_shared<RegistrationSource>(), singleLevel());
     auto b = second.createTexture(std::make_shared<RegistrationSource>(), singleLevel());
-    request(second, {b.id}, 1);
-    request(*first, {a.id}, 0);
+    request(second, {b}, 1);
+    request(*first, {a}, 0);
     EXPECT_EQ(first->getLastError(), LoaderError::HipError);
     const auto records = state->records();
     ASSERT_FALSE(records.empty());
     EXPECT_EQ(records.back().operation, HipOperation::AllocateArray);
     EXPECT_EQ(records.back().error, hipErrorInvalidValue);
     EXPECT_TRUE(records.back().injected);
-    request(*first, {a.id}, 1);
+    request(*first, {a}, 1);
     EXPECT_EQ(first->getResidentTextureCount(), 1u);
 }
 
@@ -663,14 +668,14 @@ TEST_F(RegistrationErrors, FaultStateFollowsParallelWorkerLoads) {
     const auto a = loader.createTexture(std::make_shared<RegistrationSource>(), singleLevel());
     const auto b = loader.createTexture(std::make_shared<RegistrationSource>(), singleLevel());
     faults.state->fail(HipOperation::Upload, hipErrorOutOfMemory);
-    request(loader, {a.id, b.id}, 1);
+    request(loader, {a, b}, 1);
     EXPECT_EQ(loader.getLastError(), LoaderError::OutOfMemory);
     EXPECT_EQ(loader.getResidentTextureCount(), 1u);
     size_t injected = 0;
     for (const auto& record : faults.state->records())
         if (record.operation == HipOperation::Upload && record.injected) ++injected;
     EXPECT_EQ(injected, 1u);
-    request(loader, {a.id, b.id}, 1);
+    request(loader, {a, b}, 1);
     EXPECT_EQ(loader.getResidentTextureCount(), 2u);
 }
 
@@ -684,18 +689,18 @@ TEST_P(RegistrationUploadFailure, FailureRollbackCleanupAndRetry) {
     TextureDesc desc = singleLevel();
     desc.generateMipmaps = mipmapped;
     const auto texture = loader.createTexture(std::make_shared<RegistrationSource>(), desc);
-    ASSERT_TRUE(texture.valid);
+    ASSERT_NE(texture, InvalidTextureId);
     const auto allocation = mipmapped ? HipOperation::AllocateMipmapped : HipOperation::AllocateArray;
     const auto cleanup = mipmapped ? HipOperation::FreeMipmapped : HipOperation::FreeArray;
     const auto failureOperation = operation == HipOperation::AllocateArray ? allocation : operation;
     faults.state->fail(failureOperation, hipErrorInvalidValue);
     if (failureOperation != allocation)
         faults.state->fail(cleanup, hipErrorUnknown);
-    request(loader, {texture.id}, 0);
+    request(loader, {texture}, 0);
     EXPECT_EQ(loader.getLastError(), LoaderError::HipError);
     EXPECT_EQ(loader.getResidentTextureCount(), 0u);
     EXPECT_EQ(loader.getTotalTextureMemory(), 0u);
-    EXPECT_EQ(textureObject(loader, texture.id), hipTextureObject_t{});
+    EXPECT_EQ(textureObject(loader, texture), hipTextureObject_t{});
     bool primary = false, secondary = false;
     for (const auto& record : faults.state->records()) {
         if (record.operation == failureOperation && record.injected)
@@ -705,9 +710,9 @@ TEST_P(RegistrationUploadFailure, FailureRollbackCleanupAndRetry) {
     }
     EXPECT_TRUE(primary) << "Required multilevel allocation must execute, not silently fall back";
     EXPECT_EQ(secondary, failureOperation != allocation);
-    request(loader, {texture.id}, 1);
+    request(loader, {texture}, 1);
     EXPECT_EQ(loader.getResidentTextureCount(), 1u);
-    loader.unloadTexture(texture.id);
+    loader.unloadTexture(texture);
     EXPECT_EQ(loader.getTotalTextureMemory(), 0u);
 }
 
@@ -722,14 +727,14 @@ TEST_F(RegistrationErrors, CleanupFailureRetainsBackingUntilRetry) {
         auto desc = singleLevel();
         desc.generateMipmaps = operation == HipOperation::FreeMipmapped;
         auto handle = loader.createTexture(std::make_shared<RegistrationSource>(), desc);
-        request(loader, {handle.id}, 1);
+        request(loader, {handle}, 1);
         const auto memory = loader.getTotalTextureMemory();
         faults.state->fail(operation, hipErrorUnknown);
-        loader.unloadTexture(handle.id);
+        loader.unloadTexture(handle);
         EXPECT_EQ(loader.getLastError(), LoaderError::HipError);
         EXPECT_EQ(loader.getResidentTextureCount(), 0u);
         EXPECT_EQ(loader.getTotalTextureMemory(), memory);
-        loader.unloadTexture(handle.id);
+        loader.unloadTexture(handle);
         EXPECT_EQ(loader.getTotalTextureMemory(), 0u);
     }
 }

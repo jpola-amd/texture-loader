@@ -358,8 +358,8 @@ TEST_F( VmmBlockTest, EachLoaderRefusesTheBlockOfTheOther )
     hip_demand::DemandTextureLoader hardware( hardwareOptions );
     ASSERT_EQ( hardware.getLastError(), LoaderError::Success );
     const unsigned char pixel[4]{ 1, 2, 3, 4 };
-    const TextureHandle handle = hardware.createTextureFromMemory( pixel, 1, 1, 4 );
-    ASSERT_TRUE( handle.valid );
+    const uint32_t      textureId = hardware.createTextureFromMemory( pixel, 1, 1, 4 );
+    ASSERT_EQ( textureId, 0u );
     DeviceContextBlock hardwareBlock;
     hardware.launchPrepare( stream_, hardwareBlock );
     ASSERT_EQ( hipStreamSynchronize( stream_ ), hipSuccess );
@@ -371,7 +371,7 @@ TEST_F( VmmBlockTest, EachLoaderRefusesTheBlockOfTheOther )
     // One request for the texture of the hardware loader, as a lookup records it.
     const hip_demand::DeviceContext& hardwareContext = hip_demand::deviceContext( hardwareBlock );
     const uint32_t                   one             = 1;
-    ASSERT_EQ( hipMemcpy( hardwareContext.requests, &handle.id, sizeof( handle.id ), hipMemcpyHostToDevice ), hipSuccess );
+    ASSERT_EQ( hipMemcpy( hardwareContext.requests, &textureId, sizeof( textureId ), hipMemcpyHostToDevice ), hipSuccess );
     ASSERT_EQ( hipMemcpy( hardwareContext.requestCount, &one, sizeof( one ), hipMemcpyHostToDevice ), hipSuccess );
 
     // The VMM loader refuses the block of the hardware loader.
