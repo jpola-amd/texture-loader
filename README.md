@@ -404,8 +404,8 @@ A launch and its request pass:
 
 - `launchPrepare()` throws `std::runtime_error` for a HIP error. The next call queues the uploads again.
 - `processRequests()` throws `std::invalid_argument` for a block that it refuses.
-- `processRequests()` throws `std::runtime_error` for a HIP error on the thread of the caller. A pass loads one
-  texture on that thread, so a HIP error of that load throws too.
+- `processRequests()` throws `std::runtime_error` for a HIP error on the thread of the caller. A pass evicts on
+  that thread, and it loads one texture on that thread. So a HIP error of the eviction or of that load throws too.
 - A pass loads two or more textures on the threads of the loader. An error there cannot reach the caller. It goes
   to the log of the loader one time for each texture. So the same HIP error throws when the pass has one texture,
   and goes to the log when it has more. A client must handle both.

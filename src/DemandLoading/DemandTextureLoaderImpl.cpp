@@ -941,9 +941,14 @@ size_t DemandTextureLoader::Impl::processRequestsHost(uint32_t requestCount, con
 
 // Logs a load that failed, the first time for its texture. A texture that fails is requested again
 // by each launch, and the log must not grow with each launch.
-void DemandTextureLoader::Impl::reportLoadFailureOnce(uint32_t texId, const char* message) {
-    std::lock_guard<std::mutex> lock(mutex_);
-    reportLoadFailureLocked(texId, message);
+// The function throws nothing: a thread of the loader calls it from the handler of its task.
+void DemandTextureLoader::Impl::reportLoadFailureOnce(uint32_t texId, const char* message) noexcept {
+    try {
+        std::lock_guard<std::mutex> lock(mutex_);
+        reportLoadFailureLocked(texId, message);
+    } catch (...) {
+        // The lock failed. The texture stays not resident, and the next launch requests it again.
+    }
 }
 
 void DemandTextureLoader::Impl::reportLoadFailureLocked(uint32_t texId, const char* message) {
@@ -1364,14 +1369,14 @@ bool DemandTextureLoader::Impl::cleanupTextureResources(TextureMetadata& info) {
     return true;
 }
 
-// Frees the device memory of a texture and makes it not resident. A HIP call of the cleanup that
-// fails keeps what is left in the record of the texture, and the next unload or load frees it.
-// The function logs that failure, when report is true. loadTexture() passes false: it reports
-// the failure with its own error.
-void DemandTextureLoader::Impl::destroyTexture(uint32_t texId, bool report) {
+// Frees the device memory of a texture and makes it not resident. Returns false when a HIP call of
+// the cleanup failed: what is left stays in the record of the texture, and the next unload or load
+// frees it. The function logs that failure, when report is true. A caller that passes false
+// reports the failure with its own error.
+bool DemandTextureLoader::Impl::destroyTexture(uint32_t texId, bool report) {
     TextureMetadata& info = textures_[texId];
     if (!info.resident.load(std::memory_order_acquire) && !info.texObj && !info.array && !info.mipmapArray)
-        return;
+        return true;
     info.resident.store(false, std::memory_order_release);
     info.hasMipmaps = false;
     info.numMipLevels = 0;
@@ -1388,13 +1393,14 @@ void DemandTextureLoader::Impl::destroyTexture(uint32_t texId, bool report) {
         if (report)
             logMessage(LogLevel::Error, "destroyTexture: texture %u keeps device memory, the cleanup failed: %s (%d)",
                        texId, hipGetErrorString(info.cleanupHipError), static_cast<int>(info.cleanupHipError));
-        return;
+        return false;
     }
 
     logMessage(LogLevel::Debug, "destroyTexture: evicted texId=%u freed=%.2f MB",
                texId, static_cast<double>(info.memoryUsage) / (1024.0 * 1024.0));
     totalMemoryUsage_ -= info.memoryUsage;
     info.memoryUsage = 0;
+    return true;
 }
 
 void DemandTextureLoader::Impl::evictIfNeeded(size_t requiredMemory) {
@@ -1459,7 +1465,13 @@ void DemandTextureLoader::Impl::evictIfNeeded(size_t requiredMemory) {
         }
         logMessage(LogLevel::Debug, "evictIfNeeded: evicting texture %u (priority=%d, lastUsed=%u)",
                    texId, priority, frame);
-        destroyTexture(texId);
+        // The eviction is a part of the request pass, on the thread of its caller. A HIP error of
+        // it throws, as each HIP error of the pass on that thread. The texture is then not
+        // resident, and its record keeps the device memory that the cleanup did not free.
+        if (!destroyTexture(texId, false)) {
+            const std::string where = "the eviction of texture " + std::to_string(texId);
+            throw std::runtime_error(hipFailureText(where.c_str(), "the cleanup", textures_[texId].cleanupHipError));
+        }
     }
 }
 

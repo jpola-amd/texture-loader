@@ -800,6 +800,45 @@ TEST_F(RegistrationErrors, APassWithTwoTexturesLogsTheHipErrorOfAPoolThreadOneTi
     EXPECT_EQ(loader.getResidentTextureCount(), 3u);
 }
 
+// The eviction of a request pass runs on the thread of the caller. A HIP error of its cleanup throws
+// std::runtime_error, as each HIP error of the pass on that thread.
+TEST_F(RegistrationErrors, AnEvictionThatFailsThrowsOnTheThreadOfTheCaller) {
+    ScopedFaults faults;
+    auto options = smallOptions();
+    options.enableEviction = true;
+    options.minResidentFrames = 0;
+    options.maxTextureMemory = 16;  // One texture of 2 x 2 texels with four bytes each.
+    DemandTextureLoader loader(options);
+    const uint32_t a = loader.createTexture(std::make_shared<RegistrationSource>(), singleLevel());
+    const uint32_t b = loader.createTexture(std::make_shared<RegistrationSource>(), singleLevel());
+    request(loader, {a}, 1);
+    ASSERT_EQ(loader.getTotalTextureMemory(), 16u);
+
+    // The pass for b must evict a. The first HIP call of that cleanup fails.
+    faults.state->fail(HipOperation::DestroySampler, hipErrorUnknown);
+    LoaderLogCapture log;
+    std::string text;
+    ASSERT_NO_FATAL_FAILURE(requestThrows(loader, {b}, text));
+    const std::string logged = log.stop();
+    EXPECT_TRUE(namesHipError(text, hipErrorUnknown)) << text;
+    EXPECT_NE(text.find("the eviction of texture 0"), std::string::npos) << text;
+    // The caller has the exception, and the log has no line for it.
+    EXPECT_EQ(countLines(logged, "keeps device memory"), 0u) << logged;
+    // The pass loaded nothing. Texture a is not resident on the host and on the device, and the
+    // loader still counts its device memory.
+    EXPECT_EQ(loader.getResidentTextureCount(), 0u);
+    EXPECT_EQ(textureObject(loader, a), hipTextureObject_t{});
+    EXPECT_EQ(textureObject(loader, b), hipTextureObject_t{});
+    EXPECT_EQ(loader.getTotalTextureMemory(), 16u);
+
+    // With no fault the next pass loads b. An unload of a then frees what the eviction did not.
+    request(loader, {b}, 1);
+    EXPECT_NE(textureObject(loader, b), hipTextureObject_t{});
+    loader.unloadTexture(a);
+    EXPECT_EQ(loader.getTotalTextureMemory(), 16u);
+    EXPECT_EQ(loader.getResidentTextureCount(), 1u);
+}
+
 // A HIP call of launchPrepare() that fails throws std::runtime_error. The next call uploads what
 // the call that threw did not.
 TEST_F(RegistrationErrors, LaunchPrepareThrowsTheHipErrorOfItsUploads) {

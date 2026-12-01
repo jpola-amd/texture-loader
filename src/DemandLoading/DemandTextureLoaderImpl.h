@@ -81,9 +81,9 @@ private:
 
     // Core loading/unloading
     bool loadTexture(uint32_t texId);
-    void destroyTexture(uint32_t texId, bool report = true);
+    bool destroyTexture(uint32_t texId, bool report = true);
     void evictIfNeeded(size_t requiredMemory);
-    void reportLoadFailureOnce(uint32_t texId, const char* message);
+    void reportLoadFailureOnce(uint32_t texId, const char* message) noexcept;
     void reportLoadFailureLocked(uint32_t texId, const char* message);
 
     // Request processing

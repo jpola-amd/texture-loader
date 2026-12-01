@@ -357,7 +357,7 @@ TEST_F( VmmBlockTest, EachLoaderRefusesTheBlockOfTheOther )
     hardwareOptions.maxThreads           = 1;
     hip_demand::DemandTextureLoader hardware( hardwareOptions );
     const unsigned char pixel[4]{ 1, 2, 3, 4 };
-    const uint32_t      textureId = hardware.createTextureFromMemory( pixel, 1, 1, 4 );
+    const uint32_t                  textureId = hardware.createTextureFromMemory( pixel, 1, 1, 4 );
     ASSERT_EQ( textureId, 0u );
     DeviceContextBlock hardwareBlock;
     hardware.launchPrepare( stream_, hardwareBlock );

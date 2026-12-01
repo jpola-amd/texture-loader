@@ -8,6 +8,7 @@
 /// std::invalid_argument for a wrong option or argument, and std::runtime_error for a HIP error or
 /// a limit. An error on a thread of the loader cannot reach the caller: it goes to the log of the
 /// loader, one time for each texture. The loader has no error code and no "last error".
+/// std::bad_alloc leaves each function as it is: the loader does not change it into another type.
 
 #include "DemandLoading/DeviceContext.h"
 #include "DemandLoading/Ticket.h"
@@ -148,9 +149,10 @@ public:
 
     /// Processes the texture requests of the launch that used this device context. The pass does
     /// its work in the call. Returns the number of textures that the pass loaded.
-    /// Throws std::runtime_error for a HIP error on the thread of the caller. The pass loads one
-    /// texture on that thread, so a HIP error of that load throws too. The texture is then not
-    /// resident, and the next launch requests it again.
+    /// Throws std::runtime_error for a HIP error on the thread of the caller. The pass evicts on
+    /// that thread, and it loads one texture on that thread: a HIP error of the eviction or of
+    /// that load throws too. The texture of that load is then not resident, and the next launch
+    /// requests it again.
     /// Two failures do not make the call throw:
     ///  - A read that the image source failed. The texture is not resident, and the loader logs
     ///    the failure one time for the texture.
