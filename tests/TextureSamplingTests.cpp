@@ -5,6 +5,7 @@
 #include <DemandLoading/Internal/HipCalls.h>
 #include <cmath>
 #include <iomanip>
+#include <set>
 #include <tuple>
 
 namespace hip_demand { namespace test {
@@ -1384,6 +1385,117 @@ TEST_F(TextureSamplingTest, PagingMapOrRequestKeepsItsAnswerForAnIdThatNoTexture
     EXPECT_EQ(state.overflow, 0u);
     EXPECT_EQ(state.requests[0], pending.id);
     EXPECT_EQ(state.requests[1], RequestCanary[1]);
+}
+
+// A client with the block: launchPrepare(stream, block), a kernel that takes the typed context out of the
+// block, and processRequests(stream, block). Each lookup through the block gives the answer of the same
+// lookup through the typed context: the same texels, the same "resident", and the requests of the launch.
+TEST_F(TextureSamplingTest, LookupsThroughTheBlockMatchTheTypedContext) {
+    TextureSamplingHarness blockHarness;
+    ASSERT_EQ(blockHarness.openBlockKernel(samplingModulePath()), hipSuccess);
+    std::vector<SamplingResult> results;
+    // Each harness gives its kernel only the type that the kernel takes.
+    EXPECT_EQ(blockHarness.sample(DeviceContext{}, {SamplingInput{}}, results), hipErrorInvalidValue);
+    EXPECT_EQ(harness_.sample(DeviceContextBlock{}, {SamplingInput{}}, results), hipErrorInvalidValue);
+
+    // Texture 0: 4 x 4 texels that all differ, one level, point filter. Texture 1: 4 levels of one color
+    // each, linear filters.
+    const auto pattern = std::make_shared<TypedImageSource>(makeBoundaryPatternSource(true));
+    TextureDesc patternDesc;
+    patternDesc.generateMipmaps = false;
+    patternDesc.filterMode = hipFilterModePoint;
+    const auto levels = std::make_shared<TypedImageSource>(makeAuthoredMipSource(false));
+    TextureDesc levelsDesc;
+    levelsDesc.addressMode[0] = levelsDesc.addressMode[1] = hipAddressModeClamp;
+    const TextureHandle patternHandle = loader_->createTexture(pattern, patternDesc);
+    const TextureHandle levelsHandle = loader_->createTexture(levels, levelsDesc);
+    ASSERT_TRUE(patternHandle.valid);
+    ASSERT_TRUE(levelsHandle.valid);
+
+    // Each lookup of TextureSampling.h, at three texel centers of texture 0, with two footprints.
+    const std::array<std::array<unsigned int, 2>, 3> texels{{{0, 0}, {1, 3}, {2, 1}}};
+    std::vector<SamplingInput> inputs;
+    std::vector<size_t> patternPixel;  // The texel of texture 0 that the input reads, when it is a plain lookup.
+    constexpr size_t NoPixel = SIZE_MAX;
+    for (uint32_t id : {patternHandle.id, levelsHandle.id}) {
+        for (SamplingPath path : LookupPaths) {
+            for (const auto& texel : texels) {
+                for (float footprint : {.125f, .5f}) {
+                    SamplingInput input = lookupInput(id, path);
+                    input.u = (texel[0] + .5f) / 4;
+                    input.v = (texel[1] + .5f) / 4;
+                    input.ddx = make_float2(footprint, 0);
+                    input.ddy = make_float2(0, footprint);
+                    if (path == SamplingPath::Lod || path == SamplingPath::OtkLod)
+                        input.lod = footprint < .25f ? 0.f : 2.f;
+                    inputs.push_back(input);
+                    const bool plain = path == SamplingPath::Implicit || path == SamplingPath::Lod ||
+                                       path == SamplingPath::Gradient;
+                    patternPixel.push_back(id == patternHandle.id && plain ? texel[1] * 4 + texel[0] : NoPixel);
+                }
+            }
+        }
+    }
+    ASSERT_LE(inputs.size(), size_t{TextureSamplingHarness::MaxSamples});
+
+    // The first launch. No texture is resident: each lookup gives the default color and one request.
+    DeviceContextBlock block;
+    loader_->launchPrepare(nullptr, block);
+    ASSERT_EQ(hipDeviceSynchronize(), hipSuccess);
+    ASSERT_TRUE(matches(block, Backend::HardwareTextures));
+    ASSERT_EQ(blockHarness.sample(block, inputs, results), hipSuccess);
+    ASSERT_EQ(results.size(), inputs.size());
+    for (size_t i = 0; i < results.size(); ++i) {
+        SCOPED_TRACE(testing::Message() << "input=" << i << " path=" << static_cast<int>(inputs[i].path));
+        EXPECT_EQ(results[i].resident, 0u);
+        EXPECT_EQ(components(results[i].value),
+                  isTemplatePath(inputs[i].path) ? (std::array<float, 4>{1, 0, 1, 0}) : CallerDefault);
+    }
+    // The lookups recorded their requests through the context in the block. The lanes of one wave that ask
+    // for one texture share one request, so the number of requests is not the number of lookups.
+    const DeviceContext& blockContext = hip_demand::deviceContext(block);
+    const uint32_t requestCount = readRequestCount(blockContext);
+    ASSERT_GE(requestCount, 2u);
+    ASSERT_LE(requestCount, inputs.size());
+    std::vector<uint32_t> requests(requestCount);
+    ASSERT_EQ(hipMemcpy(requests.data(), blockContext.requests, requests.size() * sizeof(uint32_t),
+                        hipMemcpyDeviceToHost), hipSuccess);
+    EXPECT_EQ(std::set<uint32_t>(requests.begin(), requests.end()),
+              (std::set<uint32_t>{patternHandle.id, levelsHandle.id}));
+
+    // The loader reads the requests through the block, and loads both textures.
+    ASSERT_EQ(loader_->processRequests(nullptr, block), 2u) << static_cast<int>(loader_->getLastError());
+
+    // The second launch: the block kernel, and the kernel of today with the typed context of the same
+    // launchPrepare().
+    loader_->launchPrepare(nullptr, block);
+    ASSERT_EQ(hipDeviceSynchronize(), hipSuccess);
+    ASSERT_TRUE(matches(block, Backend::HardwareTextures));
+    std::vector<SamplingResult> typedResults;
+    ASSERT_EQ(blockHarness.sample(block, inputs, results), hipSuccess);
+    ASSERT_EQ(harness_.sample(hip_demand::deviceContext(block), inputs, typedResults), hipSuccess);
+    ASSERT_EQ(results.size(), inputs.size());
+    ASSERT_EQ(typedResults.size(), inputs.size());
+    for (size_t i = 0; i < results.size(); ++i) {
+        SCOPED_TRACE(testing::Message() << "input=" << i << " id=" << inputs[i].textureId
+                                        << " path=" << static_cast<int>(inputs[i].path));
+        EXPECT_EQ(results[i].resident, 1u);
+        EXPECT_EQ(typedResults[i].resident, 1u);
+        // The same bits, not only the same value within a tolerance.
+        EXPECT_EQ(std::memcmp(&results[i].value, &typedResults[i].value, sizeof(float4)), 0)
+            << "block (" << results[i].value.x << ", " << results[i].value.y << ", " << results[i].value.z << ", "
+            << results[i].value.w << ") typed (" << typedResults[i].value.x << ", " << typedResults[i].value.y
+            << ", " << typedResults[i].value.z << ", " << typedResults[i].value.w << ")";
+        // The texels are those of the image, where the lookup reads one texel.
+        if (patternPixel[i] != NoPixel)
+            expectSample(results[i], sourcePixel(*pattern, 0, patternPixel[i]));
+    }
+    EXPECT_EQ(readRequestCount(hip_demand::deviceContext(block)), 0u);
+    // The linear lookups of texture 1 at the first level give its color: the block reads the right texture.
+    for (size_t i = 0; i < inputs.size(); ++i) {
+        if (inputs[i].textureId == levelsHandle.id && inputs[i].path == SamplingPath::Lod && inputs[i].lod == 0)
+            expectSample(results[i], sourcePixel(*levels, 0, 0));
+    }
 }
 
 TEST_F(TextureSamplingTest, CubicSamplingMatchesBSplineReference) {

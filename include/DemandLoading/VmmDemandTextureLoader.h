@@ -153,6 +153,19 @@ class DemandTextureLoader
                                                     uint32_t numChannels = 1 ) = 0;
     virtual void   launchPrepare( hipStream_t stream, DeviceContext& deviceContext )         = 0;
     virtual Ticket processRequests( hipStream_t stream, const DeviceContext& deviceContext ) = 0;
+
+    /// Prepares the next launch and fills the block. Give the block to the shaders, and after the launch to
+    /// processRequests(). The block holds device pointers: it is valid for the launch that follows, and for no other.
+    /// The call does the work of launchPrepare( stream, deviceContext ), and stores that context in the block.
+    /// Throws std::runtime_error for a HIP error. After abort() it leaves the block as it is.
+    virtual void launchPrepare( hipStream_t stream, DeviceContextBlock& block ) = 0;
+
+    /// Starts the request pass for the launch that used this block, and returns its ticket.
+    /// Throws std::invalid_argument for a block that is empty, that has another layout version or that the other
+    /// backend filled. The loader then reads no pointer of the block, and the pass has no request.
+    /// After abort(): a ticket that is complete and has no task. The loader does not examine the block.
+    virtual Ticket processRequests( hipStream_t stream, const DeviceContextBlock& block ) = 0;
+
     virtual Statistics getStatistics() const                                               = 0;
 
     /// Schedules the tiles and the mip tail of a texture to be unloaded by the next launchPrepare(), which clears
@@ -175,7 +188,7 @@ class DemandTextureLoader
     /// wait for a worker, completes every ticket that is not complete, so that Ticket::wait() returns, and cancels
     /// the unloads that wait. A second call does nothing.
     ///
-    /// Afterwards the loader starts no HIP call. launchPrepare() leaves its device context as it is,
+    /// Afterwards the loader starts no HIP call. launchPrepare() leaves its device context or its block as it is,
     /// processRequests() returns a ticket that is complete and has no task, unloadTexture() and unloadAll() do
     /// nothing, and Ticket::wait() records no event. Nothing becomes resident any more and nothing is freed.
     ///

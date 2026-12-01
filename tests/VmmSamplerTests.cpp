@@ -360,6 +360,8 @@ class VmmSamplerTest : public VmmLoaderTest
         ASSERT_EQ( hipModuleGetFunction( &nativeGradLinearMip_, module_, "sampleNativeGradLinearMip" ), hipSuccess );
         ASSERT_EQ( hipModuleGetFunction( &vmmCubic_, module_, "sampleVmmCubic" ), hipSuccess );
         ASSERT_EQ( hipModuleGetFunction( &nativeCubic_, module_, "sampleNativeCubic" ), hipSuccess );
+        ASSERT_EQ( hipModuleGetFunction( &vmmLodBlock_, module_, "sampleVmmLodBlock" ), hipSuccess );
+        ASSERT_EQ( hipModuleGetFunction( &vmmGradLinearMipBlock_, module_, "sampleVmmGradLinearMipBlock" ), hipSuccess );
     }
 
     void TearDown() override
@@ -434,6 +436,35 @@ class VmmSamplerTest : public VmmLoaderTest
             loader_->launchPrepare( stream_, context_ );
             launchKernel( kernel, takesArgument( kernel ) ? argumentArgs : plainArgs, launch.count );
             loader_->processRequests( stream_, context_ ).wait();
+            EXPECT_EQ( hipStreamSynchronize( stream_ ), hipSuccess );
+            results = download( launch );
+            if( std::all_of( results.begin(), results.end(), []( const SampleResult& r ) { return r.resident != 0; } ) )
+                return results;
+        }
+        return results;
+    }
+
+    // sampleVmm() for a client that has the block: launchPrepare() fills the block, the client compares it, the kernel
+    // takes the typed context out of it, and processRequests() gets the block back. The kernel takes a
+    // DeviceContextBlock as its first argument.
+    std::vector<SampleResult> sampleVmmThroughBlock( hipFunction_t kernel, uint32_t textureId, const std::vector<SamplePoint>& points, uint32_t& passes, uint32_t maxPasses = 16 )
+    {
+        Launch launch;
+        upload( launch, points );
+        DeviceContextBlock        block;
+        void*                     args[] = { &block, &textureId, &launch.points, &launch.count, &launch.results };
+        std::vector<SampleResult> results;
+        for( passes = 1; passes <= maxPasses; ++passes )
+        {
+            loader_->launchPrepare( stream_, block );
+            // No launch with a block that is not of this backend.
+            if( !matches( block, Backend::Vmm ) )
+            {
+                ADD_FAILURE() << "the block of launchPrepare() is not a block of the VMM backend";
+                return {};
+            }
+            launchKernel( kernel, args, launch.count );
+            loader_->processRequests( stream_, block ).wait();
             EXPECT_EQ( hipStreamSynchronize( stream_ ), hipSuccess );
             results = download( launch );
             if( std::all_of( results.begin(), results.end(), []( const SampleResult& r ) { return r.resident != 0; } ) )
@@ -546,6 +577,9 @@ class VmmSamplerTest : public VmmLoaderTest
     hipFunction_t nativeGradLinearMip_ = nullptr;
     hipFunction_t vmmCubic_            = nullptr;
     hipFunction_t nativeCubic_         = nullptr;
+    // The kernels that take a DeviceContextBlock.
+    hipFunction_t vmmLodBlock_           = nullptr;
+    hipFunction_t vmmGradLinearMipBlock_ = nullptr;
 };
 
 // Hardware filtering weights have 8 fractional bits; a level blend compounds two of them.
@@ -650,6 +684,62 @@ TEST_F( VmmSamplerTest, Tex2DGradLinearMipMatchesTheHardwareTextureLoader )
     EXPECT_LE( passes, 3u );
     const std::vector<SampleResult> expected = sampleNative( nativeGradLinearMip_, native.get(), points );
     expectMatch( points, vmm, expected, filterTolerance );
+}
+
+// A client with the block: launchPrepare( stream, block ), a kernel that takes the typed context out of the block, and
+// processRequests( stream, block ). Each lookup through the block gives the texels of the same lookup through the
+// typed context.
+TEST_F( VmmSamplerTest, LookupsThroughTheBlockMatchTheTypedContext )
+{
+    createLoader( defaultOptions() );
+    const auto             image = std::make_shared<TestImage>( 1024, 1024, 11, TestImage::Pattern::Noise, 0, 4 );
+    const ReferenceSampler reference( *image, hipAddressModeClamp, hipAddressModeClamp );
+
+    TextureDescriptor descriptor{};
+    descriptor.addressMode[0] = hipAddressModeClamp;
+    descriptor.addressMode[1] = hipAddressModeClamp;
+    const DemandTexture& texture = loader_->createTexture( image, descriptor );
+
+    // Inside the texture, and outside it, where the clamp decides: lods on and between levels, in the tail, and past
+    // the chain.
+    std::vector<SamplePoint>       points  = gridPoints( 16, 0.0f, 1.0f, { 0.0f, 0.5f, 1.75f, 3.4f, 6.5f, 10.0f, 12.0f }, 1024 );
+    const std::vector<SamplePoint> outside = gridPoints( 6, -0.4f, 1.4f, { 0.0f, 2.3f }, 1024 );
+    points.insert( points.end(), outside.begin(), outside.end() );
+
+    const std::pair<hipFunction_t, hipFunction_t> kernels[] = { { vmmLodBlock_, vmmLod_ }, { vmmGradLinearMipBlock_, vmmGradLinearMip_ } };
+    for( const auto& [blockKernel, typedKernel] : kernels )
+    {
+        SCOPED_TRACE( blockKernel == vmmLodBlock_ ? "tex2DLod" : "tex2DGradLinearMip" );
+
+        // The loader gets each request of these launches through the block. The first kernel loads the metadata and
+        // then the pages of each level.
+        uint32_t                        passes       = 0;
+        const std::vector<SampleResult> blockResults = sampleVmmThroughBlock( blockKernel, texture.getId(), points, passes );
+        ASSERT_EQ( blockResults.size(), points.size() );
+        EXPECT_LE( passes, 3u );
+
+        // The same lookups with the typed context of the same state of the loader.
+        loader_->launchPrepare( stream_, context_ );
+        const std::vector<SampleResult> typedResults = sampleVmmOnce( typedKernel, texture.getId(), points );
+        ASSERT_EQ( typedResults.size(), points.size() );
+        for( size_t i = 0; i < points.size(); ++i )
+        {
+            EXPECT_EQ( blockResults[i].resident, 1u ) << "point " << i;
+            EXPECT_EQ( typedResults[i].resident, 1u ) << "point " << i;
+            // The same bits, not only the same value within a tolerance.
+            EXPECT_EQ( std::memcmp( &blockResults[i].value, &typedResults[i].value, sizeof( float4 ) ), 0 )
+                << "point " << i << " at (" << points[i].x << ", " << points[i].y << ") lod " << points[i].lod;
+        }
+
+        // The texels are those of the image: the block gives the kernel the context of this loader.
+        if( blockKernel == vmmLodBlock_ )
+        {
+            const std::vector<SampleResult> expected =
+                referenceResults( points, [&]( const SamplePoint& p ) { return reference.lod( p.x, p.y, p.lod, hipFilterModeLinear ); } );
+            expectMatch( points, blockResults, expected, referenceTolerance );
+        }
+    }
+    EXPECT_GT( loader_->getStatistics().numTilesRead, 0u );
 }
 
 TEST_F( VmmSamplerTest, WrapAddressModeMatchesTheNativeTexture )

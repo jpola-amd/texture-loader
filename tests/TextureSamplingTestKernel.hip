@@ -2,14 +2,13 @@
 #include "TextureSamplingTestData.h"
 #include <DemandLoading/TextureSampling.h>
 
-extern "C" __global__ void sampleLegacyTextures(
-    hip_demand::DeviceContext context, const hip_demand::test::SamplingInput* inputs,
-    hip_demand::test::SamplingResult* outputs, uint32_t count) {
+namespace {
+
+// One lookup through a typed context. Each kernel below inlines it.
+__device__ __forceinline__ void sampleOne(const hip_demand::DeviceContext& context,
+                                          const hip_demand::test::SamplingInput& input,
+                                          hip_demand::test::SamplingResult& output) {
     using namespace hip_demand::test;
-    const uint32_t index = blockIdx.x * blockDim.x + threadIdx.x;
-    if (index >= count)
-        return;
-    const auto& input = inputs[index];
     float4 value = input.defaultColor;
     bool resident = false;
     switch (input.path) {
@@ -95,6 +94,28 @@ extern "C" __global__ void sampleLegacyTextures(
         break;
     }
     }
-    outputs[index].value = value;
-    outputs[index].resident = resident ? 1u : 0u;
+    output.value = value;
+    output.resident = resident ? 1u : 0u;
+}
+
+} // namespace
+
+extern "C" __global__ void sampleLegacyTextures(
+    hip_demand::DeviceContext context, const hip_demand::test::SamplingInput* inputs,
+    hip_demand::test::SamplingResult* outputs, uint32_t count) {
+    const uint32_t index = blockIdx.x * blockDim.x + threadIdx.x;
+    if (index >= count)
+        return;
+    sampleOne(context, inputs[index], outputs[index]);
+}
+
+// The same lookups for a client that has the block of a launch: the kernel takes the typed context
+// out of the block. hip_demand::deviceContext() is a cast of the bytes at offset 16, with no check.
+extern "C" __global__ void sampleTexturesThroughBlock(
+    hip_demand::DeviceContextBlock block, const hip_demand::test::SamplingInput* inputs,
+    hip_demand::test::SamplingResult* outputs, uint32_t count) {
+    const uint32_t index = blockIdx.x * blockDim.x + threadIdx.x;
+    if (index >= count)
+        return;
+    sampleOne(hip_demand::deviceContext(block), inputs[index], outputs[index]);
 }
