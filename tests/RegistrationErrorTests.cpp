@@ -295,7 +295,6 @@ TEST_F(RegistrationErrors, LazyFilenameFailureIsNotRegistrationFailure) {
     request(loader, {id}, 0);
     const std::string text = log.stop();
     EXPECT_EQ(countLines(text, "texture 0 did not load"), 1u) << text;
-    EXPECT_EQ(loader.getLastError(), LoaderError::ImageLoadFailed);
     EXPECT_EQ(loader.getResidentTextureCount(), 0u);
     EXPECT_EQ(loader.createTexture("registration-deliberately-missing-file.exr"), id);
 }
@@ -313,7 +312,6 @@ TEST_F(RegistrationErrors, LaterSourceReadFailurePreservesRegistrationAndRetry) 
     const std::string text = log.stop();
     EXPECT_EQ(countLines(text, "texture 0 did not load"), 1u) << text;
     EXPECT_EQ(source->reads, 2u);
-    EXPECT_EQ(loader.getLastError(), LoaderError::ImageLoadFailed);
     EXPECT_EQ(loader.getResidentTextureCount(), 0u);
     source->failRead = false;
     EXPECT_EQ(loader.createTexture(source, singleLevel()), id);
@@ -486,7 +484,6 @@ TEST_F(RegistrationErrors, FailedRegistrationsNeverSampleOrRequestTextureZeroOnD
 
 TEST_F(RegistrationErrors, DeviceContextLimitIsTheNumberOfRegisteredTextures) {
     DemandTextureLoader loader(smallOptions(3));
-    ASSERT_EQ(loader.getLastError(), LoaderError::Success);
     EXPECT_EQ(loader.getDeviceContext().maxTextures, 0u);
     DeviceContext prepared{};
     ASSERT_TRUE(loader.launchPrepare(nullptr, prepared));
@@ -932,8 +929,13 @@ TEST_F(RegistrationErrors, CleanupFailureRetainsBackingUntilRetry) {
         request(loader, {handle}, 1);
         const auto memory = loader.getTotalTextureMemory();
         faults.state->fail(operation, hipErrorUnknown);
-        loader.unloadTexture(handle);
-        EXPECT_EQ(loader.getLastError(), LoaderError::HipError);
+        // unloadTexture() does not throw. The cleanup that failed goes to the log of the loader, with
+        // the HIP error.
+        LoaderLogCapture log;
+        EXPECT_NO_THROW(loader.unloadTexture(handle));
+        const std::string text = log.stop();
+        EXPECT_EQ(countLines(text, "texture 0 keeps device memory"), 1u) << text;
+        EXPECT_TRUE(namesHipError(text, hipErrorUnknown)) << text;
         EXPECT_EQ(loader.getResidentTextureCount(), 0u);
         EXPECT_EQ(loader.getTotalTextureMemory(), memory);
         loader.unloadTexture(handle);

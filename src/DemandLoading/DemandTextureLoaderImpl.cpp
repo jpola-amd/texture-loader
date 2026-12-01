@@ -387,7 +387,6 @@ uint32_t DemandTextureLoader::Impl::createTexture(const std::string& filename, c
             info.height = h;
             info.channels = c;
         } else {
-            info.lastError = LoaderError::FileNotFound;
             logMessage(LogLevel::Warn, "createTexture: deferred file read for '%s'", filename.c_str());
         }
     }
@@ -535,7 +534,6 @@ uint32_t DemandTextureLoader::Impl::commitRegistration(TextureMetadata&& info,
     rollback.committed = true;
     textures_[id] = std::move(info);
     ++nextTextureId_;
-    lastError_ = LoaderError::Success;
     return id;
 }
 
@@ -858,7 +856,8 @@ size_t DemandTextureLoader::Impl::processRequestsHost(uint32_t requestCount, con
         for (size_t i = 0; i < requestCount; ++i) {
             uint32_t texId = requests[i];
             if (texId >= nextTextureId_) {
-                lastError_ = LoaderError::InvalidTextureId;
+                // The device records no request for an id that no texture has. Such an id in the
+                // request list is not a request of a lookup.
                 logMessage(LogLevel::Error, "processRequests: invalid texture ID %u", texId);
                 continue;
             }
@@ -1078,21 +1077,15 @@ bool DemandTextureLoader::Impl::loadTexture(uint32_t texId) {
         }
         if (!loaded) {
             lock.lock();
-            info.lastError = LoaderError::ImageLoadFailed;
-            lastError_ = info.lastError;
             reportLoadFailureLocked(texId, "the read of the image failed");
             return false;
         }
     } catch (const std::exception& e) {
         lock.lock();
-        info.lastError = LoaderError::ImageLoadFailed;
-        lastError_ = info.lastError;
         reportLoadFailureLocked(texId, (std::string("the read of the image failed: ") + e.what()).c_str());
         return false;
     } catch (...) {
         lock.lock();
-        info.lastError = LoaderError::ImageLoadFailed;
-        lastError_ = info.lastError;
         reportLoadFailureLocked(texId, "the read of the image failed with an exception that is no std::exception");
         return false;
     }
@@ -1265,15 +1258,12 @@ bool DemandTextureLoader::Impl::loadTexture(uint32_t texId) {
         }
         // No HIP error: the image source failed a mip level. That is a read that failed.
         lock.lock();
-        info.lastError = LoaderError::ImageLoadFailed;
-        lastError_ = info.lastError;
         reportLoadFailureLocked(texId, readFailure.c_str());
         return false;
     }
 
     // Publish results under lock
     lock.lock();
-    info.lastError = LoaderError::Success;
     info.width = width;
     info.height = height;
     info.uploadBytesPerPixel = static_cast<unsigned int>(image.bytesPerPixel());
@@ -1395,7 +1385,6 @@ void DemandTextureLoader::Impl::destroyTexture(uint32_t texId, bool report) {
     markTextureDirtyLocked(texId);
     markResidentWordDirtyLocked(wordIdx);
     if (!cleanupTextureResources(info)) {
-        lastError_ = LoaderError::HipError;
         if (report)
             logMessage(LogLevel::Error, "destroyTexture: texture %u keeps device memory, the cleanup failed: %s (%d)",
                        texId, hipGetErrorString(info.cleanupHipError), static_cast<int>(info.cleanupHipError));
@@ -1518,10 +1507,6 @@ size_t DemandTextureLoader::Impl::getRequestCount() const {
 
 bool DemandTextureLoader::Impl::hadRequestOverflow() const {
     return lastRequestOverflow_.load(std::memory_order_acquire);
-}
-
-LoaderError DemandTextureLoader::Impl::getLastError() const {
-    return lastError_.load(std::memory_order_relaxed);
 }
 
 void DemandTextureLoader::Impl::enableEviction(bool enable) {

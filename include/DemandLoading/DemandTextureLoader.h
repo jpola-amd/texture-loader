@@ -3,6 +3,11 @@
 /// @file DemandTextureLoader.h
 /// @brief Demand texture loading API for HIP applications.
 /// @note This header requires HIP types. Include <hip/hip_runtime.h> before this header.
+///
+/// Errors. The constructor, createTexture(), launchPrepare() and processRequests() throw
+/// std::invalid_argument for a wrong option or argument, and std::runtime_error for a HIP error or
+/// a limit. An error on a thread of the loader cannot reach the caller: it goes to the log of the
+/// loader, one time for each texture. The loader has no error code and no "last error".
 
 #include "DemandLoading/DeviceContext.h"
 #include "DemandLoading/Ticket.h"
@@ -14,20 +19,6 @@
 namespace hip_demand {
 
 class ImageSource;  // Forward declaration
-
-// Error codes
-enum class LoaderError {
-    Success = 0,
-    InvalidTextureId,
-    MaxTexturesExceeded,
-    FileNotFound,
-    ImageLoadFailed,
-    OutOfMemory,
-    InvalidParameter,
-    HipError
-};
-
-const char* getErrorString(LoaderError error);
 
 // Forward declarations
 class TextureRegistry;
@@ -178,7 +169,6 @@ public:
     size_t getTotalTextureMemory() const;
     size_t getRequestCount() const;
     bool hadRequestOverflow() const;
-    LoaderError getLastError() const;
 
     // Eviction control
     void enableEviction(bool enable);

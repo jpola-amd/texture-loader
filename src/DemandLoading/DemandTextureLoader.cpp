@@ -7,24 +7,6 @@
 namespace hip_demand {
 
 // -----------------------------------------------------------------------------
-// Error String Conversion
-// -----------------------------------------------------------------------------
-
-const char* getErrorString(LoaderError error) {
-    switch (error) {
-        case LoaderError::Success:            return "Success";
-        case LoaderError::InvalidTextureId:   return "Invalid texture ID";
-        case LoaderError::MaxTexturesExceeded: return "Maximum textures exceeded";
-        case LoaderError::FileNotFound:       return "File not found";
-        case LoaderError::ImageLoadFailed:    return "Image load failed";
-        case LoaderError::OutOfMemory:        return "Out of memory";
-        case LoaderError::InvalidParameter:   return "Invalid parameter";
-        case LoaderError::HipError:           return "HIP error";
-        default:                              return "Unknown error";
-    }
-}
-
-// -----------------------------------------------------------------------------
 // Public API - Forward to Impl
 // -----------------------------------------------------------------------------
 
@@ -87,10 +69,6 @@ size_t DemandTextureLoader::getRequestCount() const {
 
 bool DemandTextureLoader::hadRequestOverflow() const {
     return impl_->hadRequestOverflow();
-}
-
-LoaderError DemandTextureLoader::getLastError() const {
-    return impl_->getLastError();
 }
 
 void DemandTextureLoader::enableEviction(bool enable) {

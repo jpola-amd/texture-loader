@@ -152,9 +152,9 @@ hip_demand::LoaderOptions options;
 options.maxTextureMemory = 2ULL * 1024 * 1024 * 1024;  // 2 GB
 hip_demand::DemandTextureLoader loader(options);
 
-// Create textures (not loaded yet)
-auto tex1 = loader.createTexture("texture1.png");
-auto tex2 = loader.createTexture("texture2.png");
+// Create textures (not loaded yet). createTexture() returns the id of the texture.
+uint32_t tex1 = loader.createTexture("texture1.png");
+uint32_t tex2 = loader.createTexture("texture2.png");
 
 // Multi-pass rendering loop
 while (true) {
@@ -163,7 +163,7 @@ while (true) {
     auto ctx = loader.getDeviceContext();
     
     // Launch your kernel with device context
-    myRenderKernel<<<grid, block>>>(ctx, tex1.id, tex2.id, ...);
+    myRenderKernel<<<grid, block>>>(ctx, tex1, tex2, ...);
     hipDeviceSynchronize();
     
     // Process missing texture requests
@@ -233,14 +233,14 @@ options.maxTextureMemory = 512 * 1024 * 1024;  // 512 MB
 options.maxRequestsPerLaunch = 1920 * 1080;    // Per-pixel requests
 hip_demand::DemandTextureLoader loader(options);
 
-// Create textures
-auto tex = loader.createTexture("texture.png");
-auto mem = loader.createTextureFromMemory(data, width, height, 4);
+// Create textures. Each call returns the id of its texture.
+uint32_t tex = loader.createTexture("texture.png");
+uint32_t mem = loader.createTextureFromMemory(data, width, height, 4);
 
 // Rendering loop
 loader.launchPrepare(stream);
 auto ctx = loader.getDeviceContext();
-myKernel<<<grid, block>>>(ctx, tex.id);
+myKernel<<<grid, block>>>(ctx, tex);
 size_t loaded = loader.processRequests(stream);
 ```
 
@@ -270,7 +270,7 @@ a backend tag. The hardware loader and the VMM loader have the same two calls fo
 hip_demand::DeviceContextBlock block;
 loader.launchPrepare(stream, block);                 // The loader fills the block.
 if (!hip_demand::matches(block, backend)) { ... }    // The client compares it before the launch.
-myKernel<<<grid, threads>>>(block, tex.id);          // The kernel calls hip_demand::deviceContext(block).
+myKernel<<<grid, threads>>>(block, tex);             // The kernel calls hip_demand::deviceContext(block).
 loader.processRequests(stream, block);               // The loader loads what was missing.
 ```
 
@@ -278,8 +278,7 @@ loader.processRequests(stream, block);               // The loader loads what wa
 - A VMM kernel calls `hip_demand::vmm::deviceContext(block)`. Neither device function does a check.
 - The block holds device pointers. It is valid for the launch that follows the `launchPrepare()` that filled it.
 - A loader refuses a block in `processRequests()` that is empty, that has another layout version, or that the other
-  backend filled. It reads no pointer of such a block. The hardware loader returns 0 and sets
-  `LoaderError::InvalidParameter`. The VMM loader throws `std::invalid_argument`.
+  backend filled. It reads no pointer of such a block. Each loader throws `std::invalid_argument`.
 - The calls with a typed context are still there.
 
 ### Configuration
@@ -360,53 +359,67 @@ These deliberate differences apply:
 
 ### Error Handling
 
-Check each registration's returned result before publishing its ID:
+The hardware loader reports an error with a standard exception, as the VMM loader does:
+
+- `std::invalid_argument` for a wrong option or argument.
+- `std::runtime_error` for a HIP error or a limit.
+
+The functions that throw are the constructor, `createTexture()` and `createTextureFromMemory()`,
+`launchPrepare()`, and `processRequests()`. The loader has no error code and no `getLastError()`.
 
 ```cpp
-const auto texture = loader.createTexture("texture.png");
-if (!texture.valid || texture.error != hip_demand::LoaderError::Success ||
-    texture.id == hip_demand::InvalidTextureId) {
-    std::cerr << "Registration failed: " << hip_demand::getErrorString(texture.error) << "\n";
-} else {
-    // Publish texture.id to the application's sampler table.
+try {
+    hip_demand::DemandTextureLoader loader(options);
+    const uint32_t texture = loader.createTexture(imageSource);
+    // Publish the id to the sampler table of the application.
+} catch (const std::invalid_argument& e) {
+    std::cerr << "Wrong option or argument: " << e.what() << "\n";
+} catch (const std::runtime_error& e) {
+    std::cerr << "HIP error or limit: " << e.what() << "\n";
 }
 ```
 
-Texture zero is valid. Default and failed handles use `InvalidTextureId`
-(`UINT32_MAX`), with `valid=false` and a non-success error; the result layout
-is unchanged. Failed registration does not consume capacity or leave lookup
-aliases. Unload and priority updates reject unregistered/out-of-range IDs.
-A device lookup with the invalid sentinel, or with another id that no texture
-has, returns zero and `true`, and records no demand. The supplied default
-color is for a registered texture that is not resident yet.
+The constructor:
 
-`maxTextures` and `maxRequestsPerLaunch` must each be in `[1, UINT32_MAX]`
-and fit the host allocation representation. At capacity 4096, registrations
-use IDs 0 through 4095; a new 4097th registration fails. Existing filename,
-source-pointer, or nonzero-content-hash registrations may still be reused
-when full. Memory registrations remain distinct. IDs are not recycled.
+- `maxTextures` and `maxRequestsPerLaunch` must each be in `[1, UINT32_MAX]`. Another value throws
+  `std::invalid_argument` before the first HIP call.
+- A HIP error throws `std::runtime_error`. A constructor that throws leaves no HIP resource and no thread.
 
-Filename registration remains lazy: missing/unreadable files may register
-successfully and fail later during demand loading. An ImageSource's metadata
-is opened/validated at registration; invalid metadata, closed sources, and
-standard exceptions from source opening/hashing fail explicitly without
-publishing a registration. Pixels are still read only on demand.
+A registration:
 
-Check initialization and operational diagnostics separately:
+- `createTexture()` returns the id as `uint32_t`. Texture zero is valid. The loader gives
+  `InvalidTextureId` (`UINT32_MAX`) to no texture, and `createTexture()` never returns it.
+- A call that throws registers nothing: it uses no id and leaves no lookup alias.
+- At capacity 4096, registrations use the ids 0 through 4095. A new registration then throws
+  `std::runtime_error`. A file name, a source pointer or a nonzero content hash that is registered still gets its id
+  when the loader is full. Memory registrations remain distinct. The loader does not use an id again.
+- A registration with a file name does not open the file. A file that is missing or cannot be read registers, and
+  the read fails later, when a launch requests the texture.
+- A registration with an ImageSource opens the source. A source that does not open, and a source whose `open()` or
+  `getHash()` throws a standard exception, gives `std::runtime_error`. Metadata that is not valid gives
+  `std::invalid_argument`. The pixels are still read only on demand.
+- `std::bad_alloc` leaves each function as it is.
 
-```cpp
-if (loader.getLastError() != hip_demand::LoaderError::Success) {
-    std::cerr << "Error: " << hip_demand::getErrorString(loader.getLastError()) << "\n";
-}
-```
+A launch and its request pass:
 
-`getLastError()` is diagnostic state, not the result of a particular
-registration. A deduplicated success can leave an earlier error there.
-Registration success and ticket completion do not guarantee residency or
-successful sampling. A failed loader initialization cannot register textures
-and returns an empty device context.
+- `launchPrepare()` throws `std::runtime_error` for a HIP error. The next call queues the uploads again.
+- `processRequests()` throws `std::invalid_argument` for a block that it refuses.
+- `processRequests()` throws `std::runtime_error` for a HIP error on the thread of the caller. A pass loads one
+  texture on that thread, so a HIP error of that load throws too.
+- A pass loads two or more textures on the threads of the loader. An error there cannot reach the caller. It goes
+  to the log of the loader one time for each texture. So the same HIP error throws when the pass has one texture,
+  and goes to the log when it has more. A client must handle both.
+- A read that the image source failed does not throw. The loader logs it one time for the texture.
+- In each of these cases the texture is not resident, and the next launch requests it again.
 
-Error codes: `Success`, `InvalidTextureId`, `MaxTexturesExceeded`, `FileNotFound`, `ImageLoadFailed`, `OutOfMemory`, `InvalidParameter`, `HipError`
+`unloadTexture()` and `updateEvictionPriority()` ignore an id that no texture has. The call makes no HIP call, and
+the loader logs the first such id. A device lookup with such an id returns zero and `true`, and records no demand.
+The default color of the caller is for a registered texture that is not resident yet.
+
+The log of the loader is off by default. `hip_demand::setLogLevel(hip_demand::LogLevel::Error)` turns the error
+lines on.
+
+Registration success and ticket completion do not guarantee residency or successful sampling.
 
 ## Performance Considerations
 

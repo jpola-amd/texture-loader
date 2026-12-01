@@ -128,8 +128,10 @@ private:
 // ============================================================================
 
 TEST_F(HipTestFixture, DefaultConstruction) {
-    DemandTextureLoader loader;
-    EXPECT_EQ(loader.getLastError(), LoaderError::Success);
+    std::unique_ptr<DemandTextureLoader> created;
+    ASSERT_NO_THROW(created = std::make_unique<DemandTextureLoader>());
+    DemandTextureLoader& loader = *created;
+    EXPECT_NE(loader.getDeviceContext().samplers, nullptr);
     EXPECT_EQ(loader.getResidentTextureCount(), 0u);
     EXPECT_EQ(loader.getTotalTextureMemory(), 0u);
     EXPECT_FALSE(loader.isAborted());
@@ -142,8 +144,10 @@ TEST_F(HipTestFixture, CustomOptions) {
     options.maxTextureMemory = 512 * 1024 * 1024;
     options.maxThreads = 4;
     
-    DemandTextureLoader loader(options);
-    EXPECT_EQ(loader.getLastError(), LoaderError::Success);
+    std::unique_ptr<DemandTextureLoader> created;
+    ASSERT_NO_THROW(created = std::make_unique<DemandTextureLoader>(options));
+    DemandTextureLoader& loader = *created;
+    EXPECT_EQ(loader.getDeviceContext().maxRequests, 512u);
     EXPECT_EQ(loader.getMaxTextureMemory(), 512u * 1024u * 1024u);
 }
 
@@ -474,7 +478,6 @@ protected:
 TEST_F(HardwareBlockTest, LaunchPrepareFillsTheBlock) {
     DeviceContextBlock block = usedBlock();
     ASSERT_NO_FATAL_FAILURE(prepare(*loader_, block));
-    EXPECT_EQ(loader_->getLastError(), LoaderError::Success);
 
     EXPECT_EQ(block.layoutVersion, DeviceContextBlockLayoutVersion);
     EXPECT_EQ(block.backend, Backend::HardwareTextures);
@@ -528,7 +531,6 @@ TEST_F(HardwareBlockTest, ProcessRequestsLoadsTheRequestsOfTheBlock) {
     ASSERT_NO_FATAL_FAILURE(writeRequests(block, {first, second}));
 
     EXPECT_EQ(loader_->processRequests(nullptr, block), 2u);
-    EXPECT_EQ(loader_->getLastError(), LoaderError::Success);
     EXPECT_EQ(loader_->getRequestCount(), 2u);
     EXPECT_EQ(loader_->getResidentTextureCount(), 2u);
 
@@ -608,7 +610,6 @@ TEST_F(HardwareBlockTest, ProcessRequestsDoesNotReadTheReservedField) {
     ASSERT_NO_FATAL_FAILURE(writeRequests(block, {handle}));
     block.reserved = 0xFFFFFFFFu;
     EXPECT_EQ(loader_->processRequests(nullptr, block), 1u);
-    EXPECT_EQ(loader_->getLastError(), LoaderError::Success);
 }
 
 // A launchPrepare( stream, block ) that throws leaves the block as the caller gave it. The next call
@@ -779,21 +780,6 @@ TEST_F(LoaderTestFixture, DeduplicateMixedImageSources) {
     // We should have 4 unique texture IDs: A, B, C, D
     std::set<uint32_t> uniqueIds = {hA1, hB1, hC, hD};
     EXPECT_EQ(uniqueIds.size(), 4u);
-}
-
-// ============================================================================
-// Error String Tests
-// ============================================================================
-
-TEST(ErrorStringTest, AllErrorCodes) {
-    EXPECT_STREQ(getErrorString(LoaderError::Success), "Success");
-    EXPECT_STREQ(getErrorString(LoaderError::InvalidTextureId), "Invalid texture ID");
-    EXPECT_STREQ(getErrorString(LoaderError::MaxTexturesExceeded), "Maximum textures exceeded");
-    EXPECT_STREQ(getErrorString(LoaderError::FileNotFound), "File not found");
-    EXPECT_STREQ(getErrorString(LoaderError::ImageLoadFailed), "Image load failed");
-    EXPECT_STREQ(getErrorString(LoaderError::OutOfMemory), "Out of memory");
-    EXPECT_STREQ(getErrorString(LoaderError::InvalidParameter), "Invalid parameter");
-    EXPECT_STREQ(getErrorString(LoaderError::HipError), "HIP error");
 }
 
 }  // namespace test

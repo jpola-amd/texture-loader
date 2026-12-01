@@ -426,8 +426,14 @@ TEST_P(MipRoundingUploadTest, FailedSourceLevelNeverPublishesGeneratedMipsAndCan
         const uint32_t count = 1;
         ASSERT_EQ(hipMemcpy(context.requests, &handle, sizeof(handle), hipMemcpyHostToDevice), hipSuccess);
         ASSERT_EQ(hipMemcpy(context.requestCount, &count, sizeof(count), hipMemcpyHostToDevice), hipSuccess);
-        EXPECT_EQ(loader_->processRequests(nullptr, context), 0u);
-        EXPECT_EQ(loader_->getLastError(), LoaderError::ImageLoadFailed);
+        // A read that the image source failed does not throw. The pass loads nothing, and the log of
+        // the loader has the failure of the texture.
+        LoaderLogCapture log;
+        size_t loaded = 1;
+        EXPECT_NO_THROW(loaded = loader_->processRequests(nullptr, context));
+        const std::string logged = log.stop();
+        EXPECT_EQ(loaded, 0u);
+        EXPECT_EQ(countLines(logged, "texture " + std::to_string(handle) + " did not load"), 1u) << logged;
         EXPECT_EQ(loader_->getResidentTextureCount(), 0u);
         EXPECT_EQ(loader_->getTotalTextureMemory(), 0u);
         loader_->launchPrepare();

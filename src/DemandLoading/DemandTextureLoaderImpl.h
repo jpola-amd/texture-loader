@@ -50,7 +50,6 @@ public:
     size_t getTotalTextureMemory() const;
     size_t getRequestCount() const;
     bool hadRequestOverflow() const;
-    LoaderError getLastError() const;
     void enableEviction(bool enable);
     void setMaxTextureMemory(size_t bytes);
     size_t getMaxTextureMemory() const;
@@ -153,8 +152,6 @@ private:
 
     // HIP event pool for async operations
     std::unique_ptr<internal::HipEventPool> hipEventPool_;
-
-    std::atomic<LoaderError> lastError_{LoaderError::Success};
 
     // unloadTexture() and updateEvictionPriority() log the first id that no texture has (requires mutex_)
     bool unknownUnloadIdReported_ = false;

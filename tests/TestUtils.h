@@ -70,7 +70,6 @@ protected:
         
         ASSERT_NO_THROW(loader_ = std::make_unique<DemandTextureLoader>(options));
         ASSERT_NE(loader_, nullptr);
-        ASSERT_EQ(loader_->getLastError(), LoaderError::Success);
     }
     
     void TearDown() override {

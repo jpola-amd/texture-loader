@@ -45,7 +45,6 @@ struct TextureMetadata {
     std::atomic<bool> resident{false};
     std::atomic<bool> loading{false};
     
-    LoaderError lastError = LoaderError::Success;
     hipError_t primaryHipError = hipSuccess;
     hipError_t cleanupHipError = hipSuccess;
     // The loader logged a load of this texture that failed. It logs one failure for each texture.
@@ -76,7 +75,6 @@ struct TextureMetadata {
         , loadedFrame(other.loadedFrame)
         , resident(other.resident.load(std::memory_order_relaxed))
         , loading(other.loading.load(std::memory_order_relaxed))
-        , lastError(other.lastError)
         , primaryHipError(other.primaryHipError)
         , cleanupHipError(other.cleanupHipError)
         , loadFailureReported(other.loadFailureReported)
@@ -103,7 +101,6 @@ struct TextureMetadata {
             loadedFrame = other.loadedFrame;
             resident.store(other.resident.load(std::memory_order_relaxed), std::memory_order_relaxed);
             loading.store(other.loading.load(std::memory_order_relaxed), std::memory_order_relaxed);
-            lastError = other.lastError;
             primaryHipError = other.primaryHipError;
             cleanupHipError = other.cleanupHipError;
             loadFailureReported = other.loadFailureReported;
