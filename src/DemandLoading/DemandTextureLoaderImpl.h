@@ -156,6 +156,10 @@ private:
 
     std::atomic<LoaderError> lastError_{LoaderError::Success};
 
+    // unloadTexture() and updateEvictionPriority() log the first id that no texture has (requires mutex_)
+    bool unknownUnloadIdReported_ = false;
+    bool unknownPriorityIdReported_ = false;
+
     // Mipmap capability detection (requires mutex_)
     bool mipmapsSupportChecked_ = false;
     bool mipmapsSupported_ = true;

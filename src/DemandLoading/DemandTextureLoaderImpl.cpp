@@ -1477,8 +1477,11 @@ void DemandTextureLoader::Impl::evictIfNeeded(size_t requiredMemory) {
 void DemandTextureLoader::Impl::unloadTexture(uint32_t texId) {
     std::lock_guard<std::mutex> lock(mutex_);
     if (texId >= nextTextureId_) {
-        lastError_ = LoaderError::InvalidTextureId;
-        logMessage(LogLevel::Error, "unloadTexture: invalid texture ID %u", texId);
+        // No texture has this id. The call does nothing and makes no HIP call. The loader logs
+        // the first such id, as the VMM loader does.
+        if (!unknownUnloadIdReported_)
+            logMessage(LogLevel::Error, "unloadTexture: no texture has the id %u", texId);
+        unknownUnloadIdReported_ = true;
         return;
     }
     destroyTexture(texId);
@@ -1541,8 +1544,10 @@ void DemandTextureLoader::Impl::updateEvictionPriority(uint32_t texId, EvictionP
     if (texId < nextTextureId_) {
         textures_[texId].desc.evictionPriority = priority;
     } else {
-        lastError_ = LoaderError::InvalidTextureId;
-        logMessage(LogLevel::Error, "updateEvictionPriority: invalid texture ID %u", texId);
+        // The rule of unloadTexture() for an id that no texture has.
+        if (!unknownPriorityIdReported_)
+            logMessage(LogLevel::Error, "updateEvictionPriority: no texture has the id %u", texId);
+        unknownPriorityIdReported_ = true;
     }
 }
 

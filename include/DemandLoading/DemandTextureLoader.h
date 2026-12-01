@@ -187,10 +187,14 @@ public:
     
     /// Update the eviction priority for a texture dynamically.
     /// Use this to adjust priorities based on camera distance, LOD importance, etc.
+    /// An id that no texture has is ignored. The loader logs the first one.
     void updateEvictionPriority(uint32_t textureId, EvictionPriority priority);
 
-    // Utility. Invalid/unregistered IDs set InvalidTextureId without mutation.
+    /// Frees the device memory of one texture, in the call. The texture stays registered and
+    /// keeps its id. A launch that samples it requests it again.
+    /// An id that no texture has is ignored, with no HIP call. The loader logs the first one.
     void unloadTexture(uint32_t textureId);
+    /// unloadTexture() for each texture that is registered now.
     void unloadAll();
 
     /// OptiX Toolkit-style name for unloadTexture(). Unlike the OptiX Toolkit, which defers the

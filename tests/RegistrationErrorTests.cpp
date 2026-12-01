@@ -352,28 +352,46 @@ TEST_F(RegistrationErrors, PointerAndContentNamespacesAndUnretainedAliases) {
     EXPECT_NE(distinct, file);
 }
 
+// unloadTexture() and updateEvictionPriority() with an id that no texture has: the call does nothing
+// and makes no HIP call, and the loader logs the first such id of each function.
 TEST_F(RegistrationErrors, InvalidIdOperationsPreserveResidentAndColdZero) {
+    ScopedFaults faults;
     DemandTextureLoader loader(smallOptions(1));
     auto source = std::make_shared<RegistrationSource>();
     const uint32_t zero = loader.createTexture(source, singleLevel());
     ASSERT_EQ(zero, 0u);
     EXPECT_THROW(loader.createTexture(std::make_shared<RegistrationSource>()), std::runtime_error);
+    LoaderLogCapture log;
     for (bool resident : {false, true}) {
         if (resident) request(loader, {zero}, 1);
         const auto object = textureObject(loader, 0);
         const auto memory = loader.getTotalTextureMemory();
+        // The hook records each HIP call of an unload.
+        const size_t hipCalls = faults.state->records().size();
         for (uint32_t id : {InvalidTextureId, 1u, 32u, UINT32_MAX - 1}) {
-            loader.unloadTexture(id);
-            EXPECT_EQ(loader.getLastError(), LoaderError::InvalidTextureId);
-            loader.updateEvictionPriority(id, EvictionPriority::KeepResident);
-            EXPECT_EQ(loader.getLastError(), LoaderError::InvalidTextureId);
+            EXPECT_NO_THROW(loader.unloadTexture(id));
+            EXPECT_NO_THROW(loader.updateEvictionPriority(id, EvictionPriority::KeepResident));
         }
+        EXPECT_EQ(faults.state->records().size(), hipCalls);
         request(loader, {InvalidTextureId, 1u, UINT32_MAX - 1}, 0);
         EXPECT_EQ(textureObject(loader, 0), object);
         EXPECT_EQ(loader.getResidentTextureCount(), resident ? 1u : 0u);
         EXPECT_EQ(loader.getTotalTextureMemory(), memory);
         EXPECT_EQ(source->reads, resident ? 1u : 0u);
     }
+    const std::string text = log.stop();
+    // Eight calls of each function. The log has the first id of each function, and no other.
+    EXPECT_EQ(countLines(text, "unloadTexture: no texture has the id"), 1u) << text;
+    EXPECT_EQ(countLines(text, "unloadTexture: no texture has the id 4294967295"), 1u) << text;
+    EXPECT_EQ(countLines(text, "updateEvictionPriority: no texture has the id"), 1u) << text;
+    EXPECT_EQ(countLines(text, "updateEvictionPriority: no texture has the id 4294967295"), 1u) << text;
+
+    // The control: the unload of the one texture makes HIP calls, and the hook has them.
+    const size_t hipCalls = faults.state->records().size();
+    loader.unloadTexture(zero);
+    EXPECT_GT(faults.state->records().size(), hipCalls);
+    EXPECT_EQ(loader.getResidentTextureCount(), 0u);
+    EXPECT_EQ(loader.getTotalTextureMemory(), 0u);
 }
 
 // A registration that throws gives no id. A lookup with InvalidTextureId, or with another id that
