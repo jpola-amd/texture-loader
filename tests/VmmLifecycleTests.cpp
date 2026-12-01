@@ -110,7 +110,7 @@ class VmmLifecycleTest : public VmmLoaderTest
     // Creates a texture of the image and loads its metadata and every page of it.
     DeviceTextureInfo loadTexture( std::shared_ptr<ImageSource> image )
     {
-        const DemandTexture&    texture = loader_->createTexture( std::move( image ), TextureDescriptor{} );
+        const uint32_t          texture = loader_->createTexture( std::move( image ), TextureDescriptor{} );
         const DeviceTextureInfo info    = loadTextureInfo( texture );
         loadWholeTexture( info );
         return info;
@@ -319,13 +319,13 @@ TEST_F( VmmLifecycleTest, ATextureWithoutMetadataHasNothingToUnload )
 {
     createLoader( defaultOptions() );
     const auto              image  = tilesImage();
-    const DemandTexture&    texture = loader_->createTexture( image, TextureDescriptor{} );
+    const uint32_t          texture = loader_->createTexture( image, TextureDescriptor{} );
     const DeviceTextureInfo other  = loadTexture( tilesImage() );
 
-    loader_->unloadTexture( texture.getId() );
+    loader_->unloadTexture( texture );
     prepareLaunch();
     EXPECT_FALSE( image->isOpen() );
-    EXPECT_FALSE( isTextureLoaded( texture.getId() ) );
+    EXPECT_FALSE( isTextureLoaded( texture ) );
     EXPECT_EQ( residentCount( texturePages( other ) ), 22u );
     EXPECT_EQ( loader_->getStatistics().numUnloadedPages, 0u );
 
@@ -436,8 +436,8 @@ TEST_F( VmmLifecycleTest, UnloadAllFreesTheRunsOfPages )
     options.maxPhysicalPages = ~0u;
     options.maxThreads       = 8;
     createLoader( options );
-    const DemandTexture&    firstTexture  = loader_->createTexture( std::make_shared<TestImage>( 1024, 1024, 11, true, 0xAA ), TextureDescriptor{} );
-    const DemandTexture&    secondTexture = loader_->createTexture( std::make_shared<TestImage>( 1024, 1024, 11, true, 0xBB ), TextureDescriptor{} );
+    const uint32_t          firstTexture  = loader_->createTexture( std::make_shared<TestImage>( 1024, 1024, 11, true, 0xAA ), TextureDescriptor{} );
+    const uint32_t          secondTexture = loader_->createTexture( std::make_shared<TestImage>( 1024, 1024, 11, true, 0xBB ), TextureDescriptor{} );
     const DeviceTextureInfo first         = loadTextureInfo( firstTexture );
     const DeviceTextureInfo second        = loadTextureInfo( secondTexture );
     const uint32_t          firstLast     = tilePageId( first, 2, 0, 0 );
@@ -452,7 +452,7 @@ TEST_F( VmmLifecycleTest, UnloadAllFreesTheRunsOfPages )
     ASSERT_EQ( impl_->physicalPageCount(), 4u );
 
     // The run keeps its memory for the pages of the other texture.
-    loader_->unloadTexture( firstTexture.getId() );
+    loader_->unloadTexture( firstTexture );
     prepareLaunch();
     EXPECT_FALSE( isResident( firstLast ) );
     EXPECT_FALSE( isResident( first.mipTailPage ) );
@@ -519,29 +519,29 @@ TEST_F( VmmLifecycleTest, ACascadeTextureUnloadsTheLevelsThatHavePages )
     Options options        = defaultOptions();
     options.enableCascades = true;
     createLoader( options );
-    const DemandTexture&    texture = loader_->createTexture( tilesImage(), TextureDescriptor{} );
+    const uint32_t          texture = loader_->createTexture( tilesImage(), TextureDescriptor{} );
     const DeviceTextureInfo initial = loadTextureInfo( texture );
     ASSERT_EQ( initial.cascadeLevel, 3u ) << "the texture starts with its mip tail";
 
     // Levels 1 and 2 get pages. Level 0 has none.
-    requestResources( { cascadeResourceId( texture.getId(), 1 ) } );
-    const DeviceTextureInfo info = readTextureInfo( texture.getId() );
+    requestResources( { cascadeResourceId( texture, 1 ) } );
+    const DeviceTextureInfo info = readTextureInfo( texture );
     ASSERT_EQ( info.cascadeLevel, 1u );
     loadWholeTexture( info );
     const std::vector<uint32_t> pages = texturePages( info );
     ASSERT_EQ( pages.size(), 6u );
     ASSERT_EQ( residentCount( pages ), 6u );
 
-    loader_->unloadTexture( texture.getId() );
+    loader_->unloadTexture( texture );
     prepareLaunch();
     EXPECT_EQ( residentCount( pages ), 0u );
     EXPECT_EQ( impl_->physicalPageCount(), 0u );
     EXPECT_EQ( loader_->getStatistics().numUnloadedPages, 6u );
 
     // The texture keeps its record and its levels.
-    EXPECT_TRUE( isTextureLoaded( texture.getId() ) );
-    EXPECT_TRUE( isResourceResident( cascadeResourceId( texture.getId(), 1 ) ) );
-    const DeviceTextureInfo after = readTextureInfo( texture.getId() );
+    EXPECT_TRUE( isTextureLoaded( texture ) );
+    EXPECT_TRUE( isResourceResident( cascadeResourceId( texture, 1 ) ) );
+    const DeviceTextureInfo after = readTextureInfo( texture );
     EXPECT_EQ( after.cascadeLevel, 1u );
     EXPECT_EQ( after.getMipLevel( 1 ).startPage, info.getMipLevel( 1 ).startPage );
     EXPECT_EQ( requestResources( { pageResourceId( tilePageId( info, 1, 1, 1 ) ) } ).numTasksTotal(), 1 );
@@ -553,18 +553,18 @@ TEST_F( VmmLifecycleTest, AnUnloadedTextureIsNotPreloadedAgain )
     Options options         = defaultOptions();
     options.preloadTextures = true;
     createLoader( options );
-    const auto           image   = tilesImage();
-    const DemandTexture& texture = loader_->createTexture( image, TextureDescriptor{} );
+    const auto     image   = tilesImage();
+    const uint32_t texture = loader_->createTexture( image, TextureDescriptor{} );
     prepareLaunch();
-    ASSERT_TRUE( isTextureLoaded( texture.getId() ) );
-    const DeviceTextureInfo info = readTextureInfo( texture.getId() );
+    ASSERT_TRUE( isTextureLoaded( texture ) );
+    const DeviceTextureInfo info = readTextureInfo( texture );
     ASSERT_TRUE( isResident( info.mipTailPage ) );
     ASSERT_EQ( image->mipTailReads().size(), 1u );
 
-    loader_->unloadTexture( texture.getId() );
+    loader_->unloadTexture( texture );
     prepareLaunch();
     EXPECT_FALSE( isResident( info.mipTailPage ) );
-    EXPECT_TRUE( isTextureLoaded( texture.getId() ) );
+    EXPECT_TRUE( isTextureLoaded( texture ) );
     prepareLaunch();
     EXPECT_FALSE( isResident( info.mipTailPage ) );
     EXPECT_EQ( image->mipTailReads().size(), 1u );

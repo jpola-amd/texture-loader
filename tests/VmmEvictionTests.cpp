@@ -49,7 +49,7 @@ class VmmEvictionTest : public VmmLoaderTest
     std::vector<uint32_t> loadSixteenTiles( uint8_t value = 0xAA )
     {
         image_                      = std::make_shared<TestImage>( 1024, 1024, 1, true, value );
-        const DemandTexture& texture = loader_->createTexture( image_, TextureDescriptor{} );
+        const uint32_t texture      = loader_->createTexture( image_, TextureDescriptor{} );
         info_                       = loadTextureInfo( texture );
         std::vector<uint32_t> pages = loadLevel0( info_ );
         EXPECT_EQ( pages.size(), 16u );
@@ -60,7 +60,7 @@ class VmmEvictionTest : public VmmLoaderTest
     // A 256x256 texture, one page, with its metadata loaded. Returns its page.
     uint32_t createOnePageTexture( uint8_t value )
     {
-        const DemandTexture&    texture = loader_->createTexture( std::make_shared<TestImage>( 256, 256, 1, true, value ), TextureDescriptor{} );
+        const uint32_t          texture = loader_->createTexture( std::make_shared<TestImage>( 256, 256, 1, true, value ), TextureDescriptor{} );
         const DeviceTextureInfo info    = loadTextureInfo( texture );
         return tilePageId( info, 0, 0, 0 );
     }
@@ -225,7 +225,7 @@ TEST_F( VmmEvictionTest, AStrictLimitRefusesWhatDoesNotFit )
 TEST_F( VmmEvictionTest, MipTailIsEvictedLikeATile )
 {
     createLoader( evictionOptions( 1 ) );
-    const DemandTexture&    texture = loader_->createTexture( std::make_shared<TestImage>( 1024, 1024, 11, true, 0xAA ), TextureDescriptor{} );
+    const uint32_t          texture = loader_->createTexture( std::make_shared<TestImage>( 1024, 1024, 11, true, 0xAA ), TextureDescriptor{} );
     const DeviceTextureInfo info    = loadTextureInfo( texture );
     ASSERT_NE( info.mipTailPage, INVALID_PAGE );
     ASSERT_GT( info.mipTailFirstLevel(), 0u );
@@ -238,8 +238,8 @@ TEST_F( VmmEvictionTest, MipTailIsEvictedLikeATile )
     EXPECT_TRUE( isResident( tile ) );
     EXPECT_FALSE( isResident( info.mipTailPage ) );
     // The texture's metadata is never evicted.
-    EXPECT_TRUE( isResourceResident( textureInfoResourceId( texture.getId() ) ) );
-    EXPECT_TRUE( readTextureInfo( texture.getId() ).isLoaded() );
+    EXPECT_TRUE( isResourceResident( textureInfoResourceId( texture ) ) );
+    EXPECT_TRUE( readTextureInfo( texture ).isLoaded() );
 }
 
 TEST_F( VmmEvictionTest, SharedWhiteBlackPageSurvivesTheEvictionOfItsTiles )
@@ -295,7 +295,7 @@ TEST_F( VmmEvictionTest, WithoutEvictionTheBudgetIsExceeded )
 TEST_F( VmmEvictionTest, ATileThatCannotBeReadIsResidentAndReadsAsZero )
 {
     createLoader( defaultOptions() );
-    const DemandTexture&        texture = loader_->createTexture( std::make_shared<UnreadableImage>( 1024, 1024, 1, true, 0xAA ), TextureDescriptor{} );
+    const uint32_t              texture = loader_->createTexture( std::make_shared<UnreadableImage>( 1024, 1024, 1, true, 0xAA ), TextureDescriptor{} );
     const std::vector<uint32_t> pages   = loadLevel0( loadTextureInfo( texture ) );
     ASSERT_EQ( pages.size(), 16u );
     for( uint32_t pageId : pages )

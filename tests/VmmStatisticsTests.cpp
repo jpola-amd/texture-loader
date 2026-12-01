@@ -36,7 +36,7 @@ TEST_F( VmmStatisticsTest, LoadedTilesAreCounted )
 {
     createLoader( false );
     const auto                  image   = std::make_shared<TestImage>( 1024, 1024, 1, false, 0 );
-    const DemandTexture&        texture = loader_->createTexture( image, TextureDescriptor{} );
+    const uint32_t              texture = loader_->createTexture( image, TextureDescriptor{} );
     const Statistics            before  = loader_->getStatistics();
     const size_t                contextBytes = before.deviceMemoryUsed;
     EXPECT_EQ( before.numTextures, 1u );
@@ -62,7 +62,7 @@ TEST_F( VmmStatisticsTest, SharedImagesAreCountedOnce )
     createLoader( false );
     const auto image = std::make_shared<TestImage>( 1024, 1024, 1, false, 0 );
     loader_->createTexture( image, TextureDescriptor{} );
-    const DemandTexture& second = loader_->createTexture( image, TextureDescriptor{} );
+    const uint32_t second = loader_->createTexture( image, TextureDescriptor{} );
     loadLevel0( loadTextureInfo( second ) );
 
     const Statistics stats = loader_->getStatistics();
@@ -85,8 +85,8 @@ TEST_F( VmmStatisticsTest, EmptyUdimCellsAreNotTextures )
 TEST_F( VmmStatisticsTest, SharedWhiteTilesAreTransferredOnce )
 {
     createLoader( true );
-    const DemandTexture& texture = loader_->createTexture( std::make_shared<TestImage>( 1024, 1024, 1, true, 255 ), TextureDescriptor{} );
-    const size_t         contextBytes = loader_->getStatistics().deviceMemoryUsed;
+    const uint32_t texture = loader_->createTexture( std::make_shared<TestImage>( 1024, 1024, 1, true, 255 ), TextureDescriptor{} );
+    const size_t   contextBytes = loader_->getStatistics().deviceMemoryUsed;
     loadLevel0( loadTextureInfo( texture ) );
 
     const Statistics stats = loader_->getStatistics();

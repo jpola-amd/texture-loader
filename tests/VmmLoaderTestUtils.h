@@ -297,10 +297,10 @@ class VmmLoaderTest : public ::testing::Test
         return info;
     }
 
-    DeviceTextureInfo loadTextureInfo( const DemandTexture& texture )
+    DeviceTextureInfo loadTextureInfo( uint32_t texture )
     {
-        requestResources( { textureInfoResourceId( texture.getId() ) } );
-        const DeviceTextureInfo info = readTextureInfo( texture.getId() );
+        requestResources( { textureInfoResourceId( texture ) } );
+        const DeviceTextureInfo info = readTextureInfo( texture );
         EXPECT_TRUE( info.isLoaded() );
         return info;
     }

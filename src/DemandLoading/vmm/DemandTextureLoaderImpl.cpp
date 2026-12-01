@@ -211,7 +211,7 @@ DemandTextureLoaderImpl::~DemandTextureLoaderImpl()
     hostFreeArray( processed_.resources );
 }
 
-const DemandTexture& DemandTextureLoaderImpl::createTexture( std::shared_ptr<ImageSource> imageSource, const TextureDescriptor& descriptor )
+uint32_t DemandTextureLoaderImpl::createTexture( std::shared_ptr<ImageSource> imageSource, const TextureDescriptor& descriptor )
 {
     std::lock_guard lock( mutex_ );
 
@@ -223,14 +223,14 @@ const DemandTexture& DemandTextureLoaderImpl::createTexture( std::shared_ptr<Ima
 
     const uint32_t textureId = static_cast<uint32_t>( textures_.size() );
     textures_.emplace_back( std::make_unique<DemandTextureImpl>( textureId, imageSource, descriptor ) );
-    return *textures_.back();
+    return textureId;
 }
 
-const DemandTexture& DemandTextureLoaderImpl::createUdimTexture( const std::vector<std::shared_ptr<ImageSource>>& imageSources,
-                                                                 const std::vector<TextureDescriptor>& textureDescs,
-                                                                 uint32_t                              udim,
-                                                                 uint32_t                              vdim,
-                                                                 uint32_t                              numChannels )
+uint32_t DemandTextureLoaderImpl::createUdimTexture( const std::vector<std::shared_ptr<ImageSource>>& imageSources,
+                                                     const std::vector<TextureDescriptor>&            textureDescs,
+                                                     uint32_t                                         udim,
+                                                     uint32_t                                         vdim,
+                                                     uint32_t                                         numChannels )
 {
     std::scoped_lock lock( mutex_, metadataMutex_ );
 
@@ -269,7 +269,7 @@ const DemandTexture& DemandTextureLoaderImpl::createUdimTexture( const std::vect
         textures_.back()->udim = grid;
     }
 
-    return *textures_[startTextureId];
+    return startTextureId;
 }
 
 void DemandTextureLoaderImpl::setUdimFields( DeviceTextureInfo& info, const DemandTextureImpl::UdimGrid& udim ) const

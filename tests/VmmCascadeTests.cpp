@@ -18,15 +18,15 @@ class VmmCascadeTest : public VmmLoaderTest
     }
 
     // A 1024x1024 8-bit texture with 256x256 tiles: levels 0..2 are tiled (16, 4 and 1 pages), levels 3..10 the tail.
-    const DemandTexture& createTexture( TestImage::Pattern pattern = TestImage::Pattern::Uniform )
+    uint32_t createTexture( TestImage::Pattern pattern = TestImage::Pattern::Uniform )
     {
         return loader_->createTexture( std::make_shared<TestImage>( 1024, 1024, 11, pattern, 0xAA ), TextureDescriptor{} );
     }
 
-    DeviceTextureInfo requestCascade( const DemandTexture& texture, uint32_t level )
+    DeviceTextureInfo requestCascade( uint32_t texture, uint32_t level )
     {
-        requestResources( { cascadeResourceId( texture.getId(), level ) } );
-        return readTextureInfo( texture.getId() );
+        requestResources( { cascadeResourceId( texture, level ) } );
+        return readTextureInfo( texture );
     }
 };
 
@@ -46,14 +46,14 @@ TEST_F( VmmCascadeTest, ResourceTableHasCascadesOnlyWhenEnabled )
 TEST_F( VmmCascadeTest, LoadedTextureStartsWithTheMipTail )
 {
     createLoader( cascadeOptions() );
-    const DemandTexture&    texture = createTexture();
+    const uint32_t          texture = createTexture();
     const DeviceTextureInfo info    = loadTextureInfo( texture );
     EXPECT_EQ( info.mipTailFirstLevel(), 3u );
     EXPECT_EQ( info.cascadeLevel, 3u );
     EXPECT_EQ( info.mipTailPage, 0u );
 
     // The next texture's pages follow right after the one page of the tail.
-    const DemandTexture&    next     = createTexture();
+    const uint32_t          next     = createTexture();
     const DeviceTextureInfo nextInfo = loadTextureInfo( next );
     EXPECT_EQ( nextInfo.cascadeLevel, 3u );
     EXPECT_EQ( nextInfo.mipTailPage, 1u );
@@ -67,7 +67,7 @@ TEST_F( VmmCascadeTest, TextureHeldByItsTailNeedsNoCascade )
 {
     createLoader( cascadeOptions() );
     // 64x64 8-bit: every level fits the tail.
-    const DemandTexture&    texture = loader_->createTexture( std::make_shared<TestImage>( 64, 64, 7, true, 0xAA ), TextureDescriptor{} );
+    const uint32_t          texture = loader_->createTexture( std::make_shared<TestImage>( 64, 64, 7, true, 0xAA ), TextureDescriptor{} );
     const DeviceTextureInfo info    = loadTextureInfo( texture );
     EXPECT_EQ( info.mipTailFirstLevel(), 0u );
     EXPECT_EQ( info.cascadeLevel, 0u );
@@ -77,13 +77,13 @@ TEST_F( VmmCascadeTest, TextureHeldByItsTailNeedsNoCascade )
 TEST_F( VmmCascadeTest, CascadeRequestExtendsTheTextureToItsLevel )
 {
     createLoader( cascadeOptions() );
-    const DemandTexture&    texture = createTexture();
+    const uint32_t          texture = createTexture();
     const DeviceTextureInfo initial = loadTextureInfo( texture );
     ASSERT_EQ( initial.cascadeLevel, 3u );
 
     // Level 1 brings levels 1 and 2, in that order after the tail page.
     DeviceTextureInfo info = requestCascade( texture, 1 );
-    EXPECT_TRUE( isResourceResident( cascadeResourceId( texture.getId(), 1 ) ) );
+    EXPECT_TRUE( isResourceResident( cascadeResourceId( texture, 1 ) ) );
     EXPECT_EQ( info.cascadeLevel, 1u );
     EXPECT_EQ( info.mipTailPage, 0u );
     EXPECT_EQ( info.getMipLevel( 1 ).startPage, 1u );
@@ -93,7 +93,7 @@ TEST_F( VmmCascadeTest, CascadeRequestExtendsTheTextureToItsLevel )
 
     // A coarser request afterwards changes nothing.
     info = requestCascade( texture, 2 );
-    EXPECT_TRUE( isResourceResident( cascadeResourceId( texture.getId(), 2 ) ) );
+    EXPECT_TRUE( isResourceResident( cascadeResourceId( texture, 2 ) ) );
     EXPECT_EQ( info.cascadeLevel, 1u );
     EXPECT_EQ( info.getMipLevel( 1 ).startPage, 1u );
     EXPECT_EQ( info.getMipLevel( 2 ).startPage, 5u );
@@ -113,14 +113,14 @@ TEST_F( VmmCascadeTest, CascadeRequestExtendsTheTextureToItsLevel )
 TEST_F( VmmCascadeTest, CascadeRequestsOfOnePassExtendTheTextureOnce )
 {
     createLoader( cascadeOptions() );
-    const DemandTexture& texture = createTexture();
+    const uint32_t texture = createTexture();
     loadTextureInfo( texture );
 
-    requestResources( { cascadeResourceId( texture.getId(), 0 ), cascadeResourceId( texture.getId(), 2 ) } );
-    const DeviceTextureInfo info = readTextureInfo( texture.getId() );
+    requestResources( { cascadeResourceId( texture, 0 ), cascadeResourceId( texture, 2 ) } );
+    const DeviceTextureInfo info = readTextureInfo( texture );
     EXPECT_EQ( info.cascadeLevel, 0u );
-    EXPECT_TRUE( isResourceResident( cascadeResourceId( texture.getId(), 0 ) ) );
-    EXPECT_TRUE( isResourceResident( cascadeResourceId( texture.getId(), 2 ) ) );
+    EXPECT_TRUE( isResourceResident( cascadeResourceId( texture, 0 ) ) );
+    EXPECT_TRUE( isResourceResident( cascadeResourceId( texture, 2 ) ) );
 
     // Whichever request came first, the levels got disjoint page ranges after the tail, 21 pages in all.
     std::vector<std::pair<uint32_t, uint32_t>> ranges;
@@ -139,7 +139,7 @@ TEST_F( VmmCascadeTest, CascadeRequestsOfOnePassExtendTheTextureOnce )
 TEST_F( VmmCascadeTest, TilesOfExtendedLevelsLoad )
 {
     createLoader( cascadeOptions() );
-    const DemandTexture& texture = createTexture( TestImage::Pattern::Tiles );
+    const uint32_t texture = createTexture( TestImage::Pattern::Tiles );
     loadTextureInfo( texture );
 
     // A tile of level 1 after the texture reaches it: decoded as its own level and position.
@@ -162,7 +162,7 @@ TEST_F( VmmCascadeTest, TilesOfExtendedLevelsLoad )
 TEST_F( VmmCascadeTest, WithoutCascadesEveryLevelHasPagesAtOnce )
 {
     createLoader( defaultOptions() );
-    const DemandTexture&    texture = createTexture();
+    const uint32_t          texture = createTexture();
     const DeviceTextureInfo info    = loadTextureInfo( texture );
     EXPECT_EQ( info.cascadeLevel, 0u );
     EXPECT_EQ( info.getMipLevel( 0 ).startPage, 0u );
