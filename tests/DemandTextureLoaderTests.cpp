@@ -601,32 +601,6 @@ TEST_F(HardwareBlockTest, ProcessRequestsDoesNotReadTheReservedField) {
     EXPECT_EQ(loader_->getLastError(), LoaderError::Success);
 }
 
-// A loader that failed to initialize has no context. It gives an empty block, so that matches() is
-// false and the client starts no launch. Its error stays the error of the initialization.
-TEST_F(HardwareBlockTest, AFailedLoaderGivesAnEmptyBlock) {
-    const auto faults = std::make_shared<internal::HipFaultState>();
-    faults->fail(internal::HipOperation::GetDevice, hipErrorInvalidDevice);
-    internal::setHipFaultState(faults);
-    DemandTextureLoader failed;
-    internal::setHipFaultState(nullptr);
-    ASSERT_EQ(failed.getLastError(), LoaderError::HipError);
-
-    DeviceContextBlock block = usedBlock();
-    failed.launchPrepare(nullptr, block);
-    const DeviceContextBlock empty{};
-    EXPECT_EQ(std::memcmp(&block, &empty, sizeof(block)), 0);
-    EXPECT_FALSE(matches(block, Backend::HardwareTextures));
-    EXPECT_FALSE(matches(block, Backend::Vmm));
-
-    // The block of a loader that works is not a reason for another error.
-    DeviceContextBlock own;
-    ASSERT_NO_FATAL_FAILURE(prepare(*loader_, own));
-    EXPECT_EQ(failed.processRequests(nullptr, block), 0u);
-    EXPECT_EQ(failed.getLastError(), LoaderError::HipError);
-    EXPECT_EQ(failed.processRequests(nullptr, own), 0u);
-    EXPECT_EQ(failed.getLastError(), LoaderError::HipError);
-}
-
 // After abort() the loader returns 0 and does not examine the block: an empty block is no error.
 TEST_F(HardwareBlockTest, AfterAbortProcessRequestsDoesNotExamineTheBlock) {
     const TextureHandle handle = createTexture();

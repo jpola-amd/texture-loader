@@ -177,35 +177,25 @@ INSTANTIATE_TEST_SUITE_P(AllOverloads, RegistrationCapacity,
 
 class RegistrationErrors : public HipTestFixture {};
 
-TEST_F(RegistrationErrors, InvalidOptionsAreRejectedBeforeHipAndStayFailed) {
+TEST_F(RegistrationErrors, InvalidOptionsThrowBeforeHip) {
     ScopedFaults faults;
     for (size_t value : {size_t{0}, size_t{UINT32_MAX} + 1, SIZE_MAX}) {
         for (bool textures : {false, true}) {
+            SCOPED_TRACE(testing::Message() << (textures ? "maxTextures=" : "maxRequestsPerLaunch=") << value);
             auto options = smallOptions();
             (textures ? options.maxTextures : options.maxRequestsPerLaunch) = value;
-            DemandTextureLoader loader(options);
-            EXPECT_EQ(loader.getLastError(), LoaderError::InvalidParameter);
-            const unsigned char pixel = 1;
-            expectFailure(loader.createTexture("lazy.png"), LoaderError::InvalidParameter);
-            expectFailure(loader.createTexture(std::make_shared<RegistrationSource>()), LoaderError::InvalidParameter);
-            expectFailure(loader.createTextureFromMemory(&pixel, 1, 1, 1), LoaderError::InvalidParameter);
-            const auto context = loader.getDeviceContext();
-            EXPECT_EQ(context.maxTextures, 0u);
-            EXPECT_EQ(context.textures, nullptr);
-            loader.launchPrepare();
-            EXPECT_EQ(loader.processRequests(nullptr, context), 0u);
-            loader.processRequestsAsync(nullptr, context).wait();
+            EXPECT_THROW(DemandTextureLoader loader(options), std::invalid_argument);
         }
     }
+    // The constructor refused each of them before its first HIP call.
     EXPECT_TRUE(faults.state->records().empty());
 }
 
-TEST_F(RegistrationErrors, InitializationOperationalErrorIsNotCapacityOrOutOfMemory) {
+TEST_F(RegistrationErrors, InitializationHipErrorThrowsRuntimeErrorWithTheHipError) {
     ScopedFaults faults;
     faults.state->fail(HipOperation::GetDevice, hipErrorInvalidDevice);
-    DemandTextureLoader loader(smallOptions());
-    EXPECT_EQ(loader.getLastError(), LoaderError::HipError);
-    expectFailure(loader.createTexture("lazy"), LoaderError::HipError);
+    const std::string text = thrownText<std::runtime_error>([] { DemandTextureLoader loader(smallOptions()); });
+    EXPECT_TRUE(namesHipError(text, hipErrorInvalidDevice)) << text;
     ASSERT_EQ(faults.state->records().size(), 1u);
     EXPECT_EQ(faults.state->records().front().error, hipErrorInvalidDevice);
 }
@@ -524,22 +514,26 @@ TEST_F(RegistrationErrors, ConcurrentRegistrationDeduplicatesAndExhaustsExactly)
 class RegistrationInitialization : public HipTestFixture,
     public testing::WithParamInterface<std::tuple<HipOperation, size_t>> {};
 
-TEST_P(RegistrationInitialization, PartialFailureNeverPublishesAndCanBeDestroyed) {
-    ScopedFaults faults;
+TEST_P(RegistrationInitialization, PartialFailureThrowsAndTheNextLoaderWorks) {
     const auto [operation, invocation] = GetParam();
-    faults.state->fail(operation, hipErrorOutOfMemory, invocation);
+    {
+        ScopedFaults faults;
+        faults.state->fail(operation, hipErrorOutOfMemory, invocation);
+        const std::string text = thrownText<std::runtime_error>([] { DemandTextureLoader loader(smallOptions()); });
+        EXPECT_TRUE(namesHipError(text, hipErrorOutOfMemory)) << text;
+        // The constructor stopped at the call that failed: that call is the last one of the hook.
+        const auto records = faults.state->records();
+        ASSERT_FALSE(records.empty());
+        EXPECT_EQ(records.back().operation, operation);
+        EXPECT_EQ(records.back().error, hipErrorOutOfMemory);
+        EXPECT_TRUE(records.back().injected);
+    }
+    // The constructor that threw left the device in a state that works: the next loader loads a texture.
     DemandTextureLoader loader(smallOptions());
-    EXPECT_EQ(loader.getLastError(), LoaderError::OutOfMemory);
-    expectFailure(loader.createTexture("lazy"), LoaderError::OutOfMemory);
-    expectFailure(loader.createTexture(std::make_shared<RegistrationSource>()), LoaderError::OutOfMemory);
-    unsigned char pixel = 1;
-    expectFailure(loader.createTextureFromMemory(&pixel, 1, 1, 1), LoaderError::OutOfMemory);
-    loader.unloadTexture(InvalidTextureId);
-    expectFailure(loader.createTexture("still-failed"), LoaderError::OutOfMemory);
-    EXPECT_EQ(loader.getDeviceContext().textures, nullptr);
-    loader.launchPrepare();
-    EXPECT_EQ(loader.processRequests(nullptr, loader.getDeviceContext()), 0u);
-    loader.processRequestsAsync(nullptr, loader.getDeviceContext()).wait();
+    const unsigned char pixel[4]{63, 127, 191, 255};
+    loader.createTextureFromMemory(pixel, 1, 1, 4, singleLevel());
+    request(loader, {0u}, 1);
+    EXPECT_NE(textureObject(loader, 0), hipTextureObject_t{});
 }
 
 INSTANTIATE_TEST_SUITE_P(Faults, RegistrationInitialization, testing::Values(
@@ -548,13 +542,55 @@ INSTANTIATE_TEST_SUITE_P(Faults, RegistrationInitialization, testing::Values(
     std::make_tuple(HipOperation::DeviceAllocation, 2u),
     std::make_tuple(HipOperation::DeviceAllocation, 3u),
     std::make_tuple(HipOperation::DeviceAllocation, 4u),
+    std::make_tuple(HipOperation::DeviceAllocation, 5u),
     std::make_tuple(HipOperation::HostAllocation, 1u),
     std::make_tuple(HipOperation::HostAllocation, 2u),
     std::make_tuple(HipOperation::HostAllocation, 3u),
     std::make_tuple(HipOperation::HostAllocation, 4u),
+    std::make_tuple(HipOperation::HostAllocation, 5u),
     std::make_tuple(HipOperation::Initialize, 1u),
     std::make_tuple(HipOperation::Initialize, 2u),
-    std::make_tuple(HipOperation::Initialize, 3u)));
+    std::make_tuple(HipOperation::Initialize, 3u),
+    std::make_tuple(HipOperation::Initialize, 4u)));
+
+// A constructor that throws frees the device memory that it allocated. Each try here allocates a
+// request list of 64 MiB on the device before its fault. Without the cleanup, the 16 tries keep
+// 1 GiB of device memory.
+TEST_F(RegistrationErrors, AConstructorThatThrowsLeavesNoDeviceMemory) {
+    auto options = smallOptions();
+    options.maxRequestsPerLaunch = size_t{16} << 20;
+    const size_t listBytes = options.maxRequestsPerLaunch * sizeof(uint32_t);
+    const auto freeDeviceMemory = [] {
+        size_t free = 0, total = 0;
+        EXPECT_EQ(hipMemGetInfo(&free, &total), hipSuccess);
+        return free;
+    };
+    const size_t freeAtStart = freeDeviceMemory();
+    ASSERT_GT(freeAtStart, 32 * listBytes) << "the device has too little free memory for this test";
+
+    // The control: the free memory of the device shows the request list of a loader that lives.
+    {
+        DemandTextureLoader loader(options);
+        const size_t freeWithLoader = freeDeviceMemory();
+        ASSERT_LT(freeWithLoader + listBytes / 2, freeAtStart)
+            << "hipMemGetInfo() does not show the request list, so this test can show no leak";
+    }
+    const size_t freeBefore = freeDeviceMemory();
+
+    // The last device call of the constructor, and its last pinned allocation: each device buffer
+    // exists at the fault, and for the second one each pinned buffer but one.
+    for (const auto& fault : {std::pair<HipOperation, size_t>{HipOperation::Initialize, 4},
+                              {HipOperation::HostAllocation, 5}}) {
+        for (int i = 0; i < 8; ++i) {
+            ScopedFaults faults;
+            faults.state->fail(fault.first, hipErrorOutOfMemory, fault.second);
+            EXPECT_THROW(DemandTextureLoader loader(options), std::runtime_error);
+        }
+    }
+    const size_t freeAfter = freeDeviceMemory();
+    EXPECT_GT(freeAfter + listBytes, freeBefore)
+        << "the constructors that threw keep " << (freeBefore - freeAfter) / (1024 * 1024) << " MiB of device memory";
+}
 
 TEST_F(RegistrationErrors, RegistrationAllocationFailuresLeaveMapsAndIdsUnchanged) {
     for (auto operation : {HipOperation::CacheData, HipOperation::FilenameMap,

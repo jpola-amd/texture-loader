@@ -9,6 +9,7 @@
 #include "SamplingTestSupport.h"
 
 #include <cstdint>
+#include <stdexcept>
 #include <vector>
 #include <string>
 #include <filesystem>
@@ -66,7 +67,7 @@ protected:
         options.maxTextureMemory = 256 * 1024 * 1024;  // 256 MB for tests
         options.maxThreads = 2;
         
-        loader_ = std::make_unique<DemandTextureLoader>(options);
+        ASSERT_NO_THROW(loader_ = std::make_unique<DemandTextureLoader>(options));
         ASSERT_NE(loader_, nullptr);
         ASSERT_EQ(loader_->getLastError(), LoaderError::Success);
     }
@@ -78,6 +79,30 @@ protected:
     
     std::unique_ptr<DemandTextureLoader> loader_;
 };
+
+/// The text of the exception of the type E that the call throws. The test fails when the call
+/// throws nothing, or an exception of another type.
+template <class E, class Call>
+std::string thrownText(Call&& call) {
+    try {
+        call();
+    } catch (const E& e) {
+        return e.what();
+    } catch (const std::exception& e) {
+        ADD_FAILURE() << "the call threw another type of exception: " << e.what();
+        return {};
+    } catch (...) {
+        ADD_FAILURE() << "the call threw an exception that is no std::exception";
+        return {};
+    }
+    ADD_FAILURE() << "the call threw nothing";
+    return {};
+}
+
+/// True when the text has the name that HIP gives to the error.
+inline bool namesHipError(const std::string& text, hipError_t error) {
+    return text.find(hipGetErrorString(error)) != std::string::npos;
+}
 
 /// Generate test image data (solid color or gradient)
 inline std::vector<uint8_t> generateTestImage(int width, int height, int channels, 

@@ -22,6 +22,8 @@
 #include <cstring>
 #include <fstream>
 #include <limits>
+#include <stdexcept>
+#include <string>
 #include <tuple>
 #include <unordered_set>
 
@@ -58,6 +60,12 @@ bool validDescriptor(const TextureDesc& desc) {
            validFilter(desc.filterMode) && validFilter(desc.mipmapFilterMode) &&
            (desc.evictionPriority == EvictionPriority::Normal || desc.evictionPriority == EvictionPriority::Low ||
             desc.evictionPriority == EvictionPriority::High || desc.evictionPriority == EvictionPriority::KeepResident);
+}
+
+// The text of an exception for a HIP call that failed.
+std::string hipFailureText(const char* where, const char* step, hipError_t error) {
+    return std::string("hip_demand: ") + where + ": " + step + " failed: " + hipGetErrorString(error) +
+           " (" + std::to_string(static_cast<int>(error)) + ")";
 }
 
 LoaderError hipLoaderError(hipError_t error) {
@@ -102,97 +110,89 @@ void validateRegistrationImage(const TextureInfo& info) {
 DemandTextureLoader::Impl::Impl(const LoaderOptions& options)
     : options_(options), device_(0)
 {
+    // The destructor does not run for a constructor that throws. So the constructor frees what it
+    // made before the exception leaves it: no HIP resource and no thread stays.
     try {
-        initializationError_ = initialize();
-    } catch (const std::bad_alloc&) {
-        initializationError_ = LoaderError::OutOfMemory;
+        initialize();
+    } catch (...) {
+        releaseResources();
+        throw;
     }
-    lastError_ = initializationError_;
-    if (initializationError_ != LoaderError::Success)
-        logMessage(LogLevel::Error, "Loader initialization failed: %s", getErrorString(initializationError_));
 }
 
-LoaderError DemandTextureLoader::Impl::initialize() {
+void DemandTextureLoader::Impl::initialize() {
     if (options_.maxTextures == 0 || options_.maxTextures > UINT32_MAX ||
-        options_.maxRequestsPerLaunch == 0 || options_.maxRequestsPerLaunch > UINT32_MAX ||
         options_.maxTextures > SIZE_MAX / sizeof(TextureObject) ||
         options_.maxTextures > SIZE_MAX / sizeof(TextureSampler) ||
-        options_.maxRequestsPerLaunch > SIZE_MAX / sizeof(uint32_t) ||
         options_.maxTextures > textures_.max_size()) {
-        return LoaderError::InvalidParameter;
+        throw std::invalid_argument("hip_demand: LoaderOptions::maxTextures must be 1 to UINT32_MAX");
+    }
+    if (options_.maxRequestsPerLaunch == 0 || options_.maxRequestsPerLaunch > UINT32_MAX ||
+        options_.maxRequestsPerLaunch > SIZE_MAX / sizeof(uint32_t)) {
+        throw std::invalid_argument("hip_demand: LoaderOptions::maxRequestsPerLaunch must be 1 to UINT32_MAX");
     }
 
-    hipError_t err = hipCalls_.call(HipOperation::GetDevice, [&] { return hipGetDevice(&device_); });
-    if (err != hipSuccess) return hipLoaderError(err);
-    deviceKnown_ = true;
-    err = hipStreamCreateWithFlags(&requestCopyStream_, hipStreamNonBlocking);
-    if (err != hipSuccess) return hipLoaderError(err);
+    // A HIP call of the constructor that fails throws. The text has the step and the HIP error.
+    const auto check = [](hipError_t err, const char* step) {
+        if (err != hipSuccess)
+            throw std::runtime_error(hipFailureText("the constructor of the loader", step, err));
+    };
 
-    err = hipCalls_.call(HipOperation::DeviceAllocation, [&] {
+    check(hipCalls_.call(HipOperation::GetDevice, [&] { return hipGetDevice(&device_); }), "hipGetDevice");
+    deviceKnown_ = true;
+    check(hipStreamCreateWithFlags(&requestCopyStream_, hipStreamNonBlocking), "hipStreamCreateWithFlags");
+
+    check(hipCalls_.call(HipOperation::DeviceAllocation, [&] {
         return hipMalloc(&deviceContext_.requests, options_.maxRequestsPerLaunch * sizeof(uint32_t));
-    });
-    if (err != hipSuccess) return hipLoaderError(err);
-    err = hipCalls_.call(HipOperation::DeviceAllocation, [&] {
+    }), "hipMalloc(requests)");
+    check(hipCalls_.call(HipOperation::DeviceAllocation, [&] {
         return hipMalloc(&deviceContext_.textures, options_.maxTextures * sizeof(TextureObject));
-    });
-    if (err != hipSuccess) return hipLoaderError(err);
-    err = hipCalls_.call(HipOperation::DeviceAllocation, [&] {
+    }), "hipMalloc(textures)");
+    check(hipCalls_.call(HipOperation::DeviceAllocation, [&] {
         return hipMalloc(&deviceContext_.samplers, options_.maxTextures * sizeof(TextureSampler));
-    });
-    if (err != hipSuccess) return hipLoaderError(err);
+    }), "hipMalloc(samplers)");
 
     const size_t flagWords = options_.maxTextures / 32 + (options_.maxTextures % 32 != 0);
-    err = hipCalls_.call(HipOperation::DeviceAllocation, [&] {
+    check(hipCalls_.call(HipOperation::DeviceAllocation, [&] {
         return hipMalloc(&deviceContext_.residentFlags, flagWords * sizeof(uint32_t));
-    });
-    if (err != hipSuccess) return hipLoaderError(err);
+    }), "hipMalloc(residentFlags)");
 
-    err = hipCalls_.call(HipOperation::DeviceAllocation, [&] {
+    check(hipCalls_.call(HipOperation::DeviceAllocation, [&] {
         return hipMalloc(&d_requestStats_, sizeof(RequestStats));
-    });
-    if (err != hipSuccess) return hipLoaderError(err);
+    }), "hipMalloc(requestStats)");
     deviceContext_.requestCount = reinterpret_cast<uint32_t*>(d_requestStats_);
     deviceContext_.requestOverflow = deviceContext_.requestCount + 1;
 
-    err = hipCalls_.call(HipOperation::Initialize, [&] {
+    check(hipCalls_.call(HipOperation::Initialize, [&] {
         return hipMemset(deviceContext_.residentFlags, 0, flagWords * sizeof(uint32_t));
-    });
-    if (err != hipSuccess) return hipLoaderError(err);
-    err = hipCalls_.call(HipOperation::Initialize, [&] {
+    }), "hipMemset(residentFlags)");
+    check(hipCalls_.call(HipOperation::Initialize, [&] {
         return hipMemset(deviceContext_.textures, 0, options_.maxTextures * sizeof(TextureObject));
-    });
-    if (err != hipSuccess) return hipLoaderError(err);
-    err = hipCalls_.call(HipOperation::Initialize, [&] {
+    }), "hipMemset(textures)");
+    check(hipCalls_.call(HipOperation::Initialize, [&] {
         return hipMemset(deviceContext_.samplers, 0, options_.maxTextures * sizeof(TextureSampler));
-    });
-    if (err != hipSuccess) return hipLoaderError(err);
-    err = hipCalls_.call(HipOperation::Initialize, [&] {
+    }), "hipMemset(samplers)");
+    check(hipCalls_.call(HipOperation::Initialize, [&] {
         return hipMemset(d_requestStats_, 0, sizeof(RequestStats));
-    });
-    if (err != hipSuccess) return hipLoaderError(err);
+    }), "hipMemset(requestStats)");
 
     // Allocate host pinned buffers for async copies
     flagWordCount_ = flagWords;
-    err = hipCalls_.call(HipOperation::HostAllocation, [&] {
+    check(hipCalls_.call(HipOperation::HostAllocation, [&] {
         return hipHostMalloc(reinterpret_cast<void**>(&h_residentFlags_), flagWords * sizeof(uint32_t));
-    });
-    if (err != hipSuccess) return hipLoaderError(err);
-    err = hipCalls_.call(HipOperation::HostAllocation, [&] {
+    }), "hipHostMalloc(residentFlags)");
+    check(hipCalls_.call(HipOperation::HostAllocation, [&] {
         return hipHostMalloc(reinterpret_cast<void**>(&h_textures_), options_.maxTextures * sizeof(TextureObject));
-    });
-    if (err != hipSuccess) return hipLoaderError(err);
-    err = hipCalls_.call(HipOperation::HostAllocation, [&] {
+    }), "hipHostMalloc(textures)");
+    check(hipCalls_.call(HipOperation::HostAllocation, [&] {
         return hipHostMalloc(reinterpret_cast<void**>(&h_samplers_), options_.maxTextures * sizeof(TextureSampler));
-    });
-    if (err != hipSuccess) return hipLoaderError(err);
-    err = hipCalls_.call(HipOperation::HostAllocation, [&] {
+    }), "hipHostMalloc(samplers)");
+    check(hipCalls_.call(HipOperation::HostAllocation, [&] {
         return hipHostMalloc(reinterpret_cast<void**>(&h_requests_), options_.maxRequestsPerLaunch * sizeof(uint32_t));
-    });
-    if (err != hipSuccess) return hipLoaderError(err);
-    err = hipCalls_.call(HipOperation::HostAllocation, [&] {
+    }), "hipHostMalloc(requests)");
+    check(hipCalls_.call(HipOperation::HostAllocation, [&] {
         return hipHostMalloc(reinterpret_cast<void**>(&h_requestStats_), sizeof(RequestStats));
-    });
-    if (err != hipSuccess) return hipLoaderError(err);
+    }), "hipHostMalloc(requestStats)");
 
     std::fill_n(h_residentFlags_, flagWords, 0u);
     std::fill_n(h_textures_, options_.maxTextures, static_cast<TextureObject>(0));
@@ -221,15 +221,9 @@ LoaderError DemandTextureLoader::Impl::initialize() {
     hipEventPool_ = std::make_unique<internal::HipEventPool>(4);
     // deviceContext_.maxTextures stays 0 here. getDeviceContext() writes the limit of the ids into its copy.
     deviceContext_.maxRequests = static_cast<uint32_t>(options_.maxRequestsPerLaunch);
-    return LoaderError::Success;
 }
 
 DemandTextureLoader::Impl::~Impl() {
-    if (deviceKnown_) {
-        const hipError_t err = hipSetDevice(device_);
-        if (err != hipSuccess)
-            logMessage(LogLevel::Error, "Loader teardown: device selection failed: %s", hipGetErrorString(err));
-    }
     // Ensure any async request-processing tasks complete before we start tearing down
     // resources they might touch (e.g., mutex_, textures_, options_, logging).
     // Use seq_cst to establish a total order with the check in processRequestsAsync.
@@ -238,34 +232,66 @@ DemandTextureLoader::Impl::~Impl() {
         std::unique_lock<std::mutex> lock(asyncMutex_);
         asyncCv_.wait(lock, [&] { return inFlightAsync_.load(std::memory_order_acquire) == 0; });
     }
+    releaseResources();
+}
 
-    // Destroy thread pool first - ensures all loading tasks complete
-    threadPool_.reset();
+// Frees each resource of the loader: for the destructor, and for a constructor that throws. It
+// throws nothing: the first caller is a destructor, and the second one has an exception in work.
+// A HIP call that fails goes to the log, and the function frees what is left.
+void DemandTextureLoader::Impl::releaseResources() noexcept {
+    const auto warn = [](hipError_t err, const char* step) {
+        if (err != hipSuccess)
+            logMessage(LogLevel::Error, "Loader teardown: %s failed: %s", step, hipGetErrorString(err));
+    };
+    try {
+        if (deviceKnown_)
+            warn(hipSetDevice(device_), "hipSetDevice");
 
-    // Destroy pinned memory pool
-    pinnedMemoryPool_.reset();
+        // Destroy thread pool first - ensures all loading tasks complete
+        threadPool_.reset();
 
-    // Destroy HIP event pool
-    hipEventPool_.reset();
+        // Destroy pinned memory pool
+        pinnedMemoryPool_.reset();
 
-    if (requestCopyStream_) {
-        HIP_CHECK(hipStreamDestroy(requestCopyStream_));
-        requestCopyStream_ = nullptr;
+        // Destroy HIP event pool
+        hipEventPool_.reset();
+
+        if (requestCopyStream_) {
+            warn(hipStreamDestroy(requestCopyStream_), "hipStreamDestroy");
+            requestCopyStream_ = nullptr;
+        }
+
+        unloadAll();
+    } catch (const std::exception& e) {
+        logMessage(LogLevel::Error, "Loader teardown: %s", e.what());
+    } catch (...) {
+        logMessage(LogLevel::Error, "Loader teardown: unknown exception");
     }
 
-    unloadAll();
+    const auto freeHost = [&](void* pointer, const char* step) {
+        if (pointer) warn(hipHostFree(pointer), step);
+    };
+    freeHost(h_residentFlags_, "hipHostFree(residentFlags)");
+    freeHost(h_textures_, "hipHostFree(textures)");
+    freeHost(h_samplers_, "hipHostFree(samplers)");
+    freeHost(h_requests_, "hipHostFree(requests)");
+    freeHost(h_requestStats_, "hipHostFree(requestStats)");
+    h_residentFlags_ = nullptr;
+    h_textures_ = nullptr;
+    h_samplers_ = nullptr;
+    h_requests_ = nullptr;
+    h_requestStats_ = nullptr;
 
-    if (h_residentFlags_) HIP_CHECK(hipHostFree(h_residentFlags_));
-    if (h_textures_) HIP_CHECK(hipHostFree(h_textures_));
-    if (h_samplers_) HIP_CHECK(hipHostFree(h_samplers_));
-    if (h_requests_) HIP_CHECK(hipHostFree(h_requests_));
-    if (h_requestStats_) HIP_CHECK(hipHostFree(h_requestStats_));
-
-    if (deviceContext_.residentFlags) HIP_CHECK(hipFree(deviceContext_.residentFlags));
-    if (deviceContext_.textures) HIP_CHECK(hipFree(deviceContext_.textures));
-    if (deviceContext_.samplers) HIP_CHECK(hipFree(deviceContext_.samplers));
-    if (deviceContext_.requests) HIP_CHECK(hipFree(deviceContext_.requests));
-    if (d_requestStats_) HIP_CHECK(hipFree(d_requestStats_));
+    const auto freeDevice = [&](void* pointer, const char* step) {
+        if (pointer) warn(hipFree(pointer), step);
+    };
+    freeDevice(deviceContext_.residentFlags, "hipFree(residentFlags)");
+    freeDevice(deviceContext_.textures, "hipFree(textures)");
+    freeDevice(deviceContext_.samplers, "hipFree(samplers)");
+    freeDevice(deviceContext_.requests, "hipFree(requests)");
+    freeDevice(d_requestStats_, "hipFree(requestStats)");
+    deviceContext_ = DeviceContext{};
+    d_requestStats_ = nullptr;
 }
 
 // AsyncGuard destructor
@@ -317,8 +343,6 @@ void DemandTextureLoader::Impl::markResidentWordDirtyLocked(uint32_t wordIdx) {
 
 TextureHandle DemandTextureLoader::Impl::createTexture(const std::string& filename, const TextureDesc& desc) {
     std::lock_guard<std::mutex> lock(mutex_);
-    if (initializationError_ != LoaderError::Success)
-        return registrationFailure(initializationError_);
     if (filename.empty() || filename.find('\0') != std::string::npos || !validDescriptor(desc))
         return registrationFailure(LoaderError::InvalidParameter);
 
@@ -376,8 +400,6 @@ TextureHandle DemandTextureLoader::Impl::createTexture(const std::string& filena
 
 TextureHandle DemandTextureLoader::Impl::createTexture(std::shared_ptr<ImageSource> imageSource, const TextureDesc& desc) {
     std::lock_guard<std::mutex> lock(mutex_);
-    if (initializationError_ != LoaderError::Success)
-        return registrationFailure(initializationError_);
     if (!imageSource || !validDescriptor(desc))
         return registrationFailure(LoaderError::InvalidParameter);
 
@@ -444,8 +466,6 @@ TextureHandle DemandTextureLoader::Impl::createTexture(std::shared_ptr<ImageSour
 TextureHandle DemandTextureLoader::Impl::createTextureFromMemory(const void* data, int width, int height,
                                                                   int channels, const TextureDesc& desc) {
     std::lock_guard<std::mutex> lock(mutex_);
-    if (initializationError_ != LoaderError::Success)
-        return registrationFailure(initializationError_);
 
     if (!data || width <= 0 || height <= 0 || channels <= 0 || channels > 4 || !validDescriptor(desc)) {
         return registrationFailure(LoaderError::InvalidParameter);
@@ -537,11 +557,6 @@ TextureHandle DemandTextureLoader::Impl::commitRegistration(TextureMetadata&& in
 
 void DemandTextureLoader::Impl::launchPrepare(hipStream_t stream) {
     std::lock_guard<std::mutex> lock(mutex_);
-    if (initializationError_ != LoaderError::Success) {
-        lastError_ = initializationError_;
-        logMessage(LogLevel::Error, "launchPrepare: loader initialization failed");
-        return;
-    }
 
     // Upload only dirty ranges for resident flags and texture objects.
     hipError_t err = hipSuccess;
@@ -624,8 +639,6 @@ void DemandTextureLoader::Impl::launchPrepare(hipStream_t stream) {
 }
 
 DeviceContext DemandTextureLoader::Impl::getDeviceContext() const {
-    if (initializationError_ != LoaderError::Success)
-        return DeviceContext{};
     DeviceContext context = deviceContext_;
     // The limit of the ids on the device is the number of registered textures, not the capacity
     // of the loader: an id at or above it is an id that no texture has (TextureSampling.h). The
@@ -638,12 +651,6 @@ DeviceContext DemandTextureLoader::Impl::getDeviceContext() const {
 
 void DemandTextureLoader::Impl::launchPrepare(hipStream_t stream, DeviceContextBlock& block) {
     launchPrepare(stream);
-    // A loader that failed to initialize has no context. An empty block says so: matches() is
-    // false for it, and the client starts no launch with it.
-    if (initializationError_ != LoaderError::Success) {
-        block = DeviceContextBlock{};
-        return;
-    }
     // getDeviceContext() writes the number of registered textures of this moment into its copy.
     internal::fillBlock(block, getDeviceContext());
 }
@@ -653,11 +660,6 @@ void DemandTextureLoader::Impl::launchPrepare(hipStream_t stream, DeviceContextB
 // -----------------------------------------------------------------------------
 
 size_t DemandTextureLoader::Impl::processRequests(hipStream_t stream, const DeviceContextBlock& block) {
-    if (initializationError_ != LoaderError::Success) {
-        lastError_ = initializationError_;
-        logMessage(LogLevel::Error, "processRequests: loader initialization failed");
-        return 0;
-    }
     if (aborted_.load(std::memory_order_acquire)) {
         return 0;
     }
@@ -673,11 +675,6 @@ size_t DemandTextureLoader::Impl::processRequests(hipStream_t stream, const Devi
 }
 
 size_t DemandTextureLoader::Impl::processRequests(hipStream_t stream, const DeviceContext& deviceContext) {
-    if (initializationError_ != LoaderError::Success) {
-        lastError_ = initializationError_;
-        logMessage(LogLevel::Error, "processRequests: loader initialization failed");
-        return 0;
-    }
     // Early exit if aborted
     if (aborted_.load(std::memory_order_acquire)) {
         return 0;
@@ -733,11 +730,6 @@ size_t DemandTextureLoader::Impl::processRequests(hipStream_t stream, const Devi
 }
 
 Ticket DemandTextureLoader::Impl::processRequestsAsync(hipStream_t stream, const DeviceContext& deviceContext) {
-    if (initializationError_ != LoaderError::Success) {
-        lastError_ = initializationError_;
-        logMessage(LogLevel::Error, "processRequestsAsync: loader initialization failed");
-        return Ticket{};
-    }
     // Increment in-flight counter FIRST to prevent race with destructor.
     inFlightAsync_.fetch_add(1, std::memory_order_seq_cst);
 

@@ -61,7 +61,8 @@ public:
     bool isAborted() const;
 
 private:
-    LoaderError initialize();
+    void initialize();
+    void releaseResources() noexcept;
     TextureHandle registrationFailure(LoaderError error);
     TextureHandle commitRegistration(internal::TextureMetadata&& info,
                                      unsigned long long contentHash = 0);
@@ -95,7 +96,6 @@ private:
     // Configuration
     LoaderOptions options_;
     internal::HipCalls hipCalls_;
-    LoaderError initializationError_ = LoaderError::HipError;
     int device_;
     bool deviceKnown_ = false;
     mutable std::mutex mutex_;

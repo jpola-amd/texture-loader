@@ -90,6 +90,10 @@ struct TextureHandle {
 
 class DemandTextureLoader {
 public:
+    /// Creates the loader on the HIP device that is current.
+    /// Throws std::invalid_argument for maxTextures or maxRequestsPerLaunch outside 1 to UINT32_MAX.
+    /// Throws std::runtime_error for a HIP error. A constructor that throws leaves no HIP resource
+    /// and no thread.
     explicit DemandTextureLoader(const LoaderOptions& options = LoaderOptions());
     ~DemandTextureLoader();
 
@@ -116,7 +120,7 @@ public:
     void launchPrepare(hipStream_t stream = 0);
 
     /// OptiX Toolkit-style launchPrepare: uploads pending state on the stream and returns the
-    /// device context to pass to kernels. Returns false when the loader failed to initialize.
+    /// device context to pass to kernels. Returns true: a loader always has a device context.
     /// Upload errors are reported through getLastError(), as for launchPrepare(stream).
     bool launchPrepare(hipStream_t stream, DeviceContext& context) {
         launchPrepare(stream);
@@ -136,7 +140,6 @@ public:
     /// The call does the work of launchPrepare(stream), and then stores the context of
     /// getDeviceContext() in the block. It reports an upload error through getLastError(), as
     /// launchPrepare(stream) does.
-    /// A loader that failed to initialize gives an empty block: matches() is false for it.
     void launchPrepare(hipStream_t stream, DeviceContextBlock& block);
 
     /// Processes the texture requests of the launch that used this block.
