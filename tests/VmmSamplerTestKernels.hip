@@ -114,3 +114,30 @@ extern "C" __global__ void sampleNativeCubic( hipTextureObject_t texture, Native
                                                         point.y, point.ddx, point.ddy, lookup.filterMode );
     results[i].resident = 1u;
 }
+
+// The two kernels below are sampleVmmLod and sampleVmmGradLinearMip for a client that has the block of a launch: the
+// kernel takes the typed context out of the block. hip_demand::vmm::deviceContext() is a cast of the bytes at offset
+// 16, with no check.
+extern "C" __global__ void sampleVmmLodBlock( hip_demand::DeviceContextBlock block, uint32_t textureId, const SamplePoint* points, uint32_t count, SampleResult* results )
+{
+    const uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
+    if( i >= count )
+        return;
+    const SamplePoint point    = points[i];
+    bool              resident = false;
+    const float4      value    = tex2DLod<float4>( hip_demand::vmm::deviceContext( block ), textureId, point.x, point.y, point.lod, resident );
+    results[i].value           = value;
+    results[i].resident        = resident ? 1u : 0u;
+}
+
+extern "C" __global__ void sampleVmmGradLinearMipBlock( hip_demand::DeviceContextBlock block, uint32_t textureId, const SamplePoint* points, uint32_t count, SampleResult* results )
+{
+    const uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
+    if( i >= count )
+        return;
+    const SamplePoint point    = points[i];
+    bool              resident = false;
+    const float4      value    = tex2DGradLinearMip<float4>( hip_demand::vmm::deviceContext( block ), textureId, point.x, point.y, point.ddx, point.ddy, 16.0f, resident );
+    results[i].value           = value;
+    results[i].resident        = resident ? 1u : 0u;
+}

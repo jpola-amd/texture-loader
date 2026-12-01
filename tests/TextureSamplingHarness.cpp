@@ -2,6 +2,7 @@
 #include "TextureSamplingHarness.h"
 #include "SamplingTestSupport.h"
 #include <gtest/gtest.h>
+#include <cstring>
 
 #ifdef _WIN32
 #ifndef NOMINMAX
@@ -12,6 +13,9 @@
 
 namespace hip_demand { namespace test {
 namespace {
+
+// The kernel whose first argument is a DeviceContextBlock.
+constexpr const char* BlockKernelSymbol = "sampleTexturesThroughBlock";
 
 std::filesystem::path executablePath() {
 #ifdef _WIN32
@@ -44,6 +48,7 @@ hipError_t TextureSamplingHarness::open(const std::filesystem::path& path, const
     hipError_t error = close();
     if (error != hipSuccess)
         return error;
+    takesBlock_ = false;
     error = hipModuleLoad(&module_, path.string().c_str());
     if (error == hipSuccess)
         error = hipStreamCreateWithFlags(&stream_, hipStreamNonBlocking);
@@ -55,10 +60,33 @@ hipError_t TextureSamplingHarness::open(const std::filesystem::path& path, const
         error = hipModuleGetFunction(&kernel_, module_, symbol);
     if (error != hipSuccess)
         EXPECT_EQ(close(), hipSuccess) << "Sampling fixture rollback failed; primary HIP error=" << error;
+    else
+        takesBlock_ = std::strcmp(symbol, BlockKernelSymbol) == 0;
     return error;
 }
 
+hipError_t TextureSamplingHarness::openBlockKernel(const std::filesystem::path& path) {
+    return open(path, BlockKernelSymbol);
+}
+
+// The kernel reads its first argument with the size of its own type. So each sample() gives a
+// kernel only the type that it takes.
 hipError_t TextureSamplingHarness::sample(DeviceContext context, const std::vector<SamplingInput>& inputs,
+                                          std::vector<SamplingResult>& results) {
+    if (takesBlock_)
+        return hipErrorInvalidValue;
+    return launch(&context, inputs, results);
+}
+
+hipError_t TextureSamplingHarness::sample(const DeviceContextBlock& block, const std::vector<SamplingInput>& inputs,
+                                          std::vector<SamplingResult>& results) {
+    if (!takesBlock_)
+        return hipErrorInvalidValue;
+    DeviceContextBlock argument = block;
+    return launch(&argument, inputs, results);
+}
+
+hipError_t TextureSamplingHarness::launch(void* contextArgument, const std::vector<SamplingInput>& inputs,
                                           std::vector<SamplingResult>& results) {
     if (!kernel_ || inputs.empty() || inputs.size() > MaxSamples)
         return hipErrorInvalidValue;
@@ -69,7 +97,7 @@ hipError_t TextureSamplingHarness::sample(DeviceContext context, const std::vect
     if (error == hipSuccess)
         error = hipMemsetAsync(outputs_, 0xff, count * sizeof(SamplingResult), stream_);
     if (error == hipSuccess) {
-        void* arguments[]{&context, &inputs_, &outputs_, &count};
+        void* arguments[]{contextArgument, &inputs_, &outputs_, &count};
         error = hipModuleLaunchKernel(kernel_, (count + 63) / 64, 1, 1, 64, 1, 1,
                                        0, stream_, arguments, nullptr);
     }
