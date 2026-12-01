@@ -254,10 +254,33 @@ size_t loaded = loader.processRequests(stream);
 | `launchPrepare(stream, context)` | OptiX Toolkit-style form; returns the device context |
 | `getDeviceContext()` | Get context to pass to kernel |
 | `processRequests(stream)` | Load requested textures after kernel |
+| `launchPrepare(stream, block)` | Prepare the launch and fill a `DeviceContextBlock` |
+| `processRequests(stream, block)` | Load the requests of the launch that used the block |
 | `unloadTexture(id)` / `unloadTextureTiles(id)` | Unload a texture immediately |
 | `getResidentTextureCount()` | Number of loaded textures |
 | `getTotalTextureMemory()` | GPU memory usage |
 | `hadRequestOverflow()` | Check if buffer overflowed |
+
+#### The device context block
+
+`DeviceContextBlock` (`DemandLoading/DeviceContextBlock.h`) holds the device context of a loader for one launch, with
+a backend tag. The hardware loader and the VMM loader have the same two calls for it:
+
+```cpp
+hip_demand::DeviceContextBlock block;
+loader.launchPrepare(stream, block);                 // The loader fills the block.
+if (!hip_demand::matches(block, backend)) { ... }    // The client compares it before the launch.
+myKernel<<<grid, threads>>>(block, tex.id);          // The kernel calls hip_demand::deviceContext(block).
+loader.processRequests(stream, block);               // The loader loads what was missing.
+```
+
+- `backend` is the backend that the kernel was compiled for: `Backend::HardwareTextures` or `Backend::Vmm`.
+- A VMM kernel calls `hip_demand::vmm::deviceContext(block)`. Neither device function does a check.
+- The block holds device pointers. It is valid for the launch that follows the `launchPrepare()` that filled it.
+- A loader refuses a block in `processRequests()` that is empty, that has another layout version, or that the other
+  backend filled. It reads no pointer of such a block. The hardware loader returns 0 and sets
+  `LoaderError::InvalidParameter`. The VMM loader throws `std::invalid_argument`.
+- The calls with a typed context are still there.
 
 ### Configuration
 
