@@ -21,7 +21,12 @@ enum class HipOperation {
     CacheData, FilenameMap, SourceMap, ContentMap,
     // The HIP calls of launchPrepare(), and those of processRequests() that read the requests
     // of a launch. New values come last: a log line has the number of the operation.
-    PrepareLaunch, ReadRequests
+    PrepareLaunch, ReadRequests,
+    // The boundaries of the request pass of the VMM loader, where a test makes a failure: the
+    // start of a pass on the thread of the caller, the planning in the stream callback, the
+    // submission of the requests to the workers, one request, the last publication of a pass,
+    // and the start of a worker.
+    VmmStartPass, VmmPlanPass, VmmSubmitPass, VmmRequest, VmmPublish, VmmWorkerStart
 };
 
 #ifdef HIP_DEMAND_TEST_HOOKS
@@ -48,6 +53,10 @@ private:
 
 std::shared_ptr<HipFaultState> currentHipFaultState();
 void setHipFaultState(std::shared_ptr<HipFaultState> state);
+
+// What HipCalls::faultPoint() throws when a test makes it fail. It is no std::exception: a
+// handler that catches std::exception only does not catch it.
+struct InjectedFault {};
 #endif
 
 class HipCalls {
@@ -74,6 +83,17 @@ public:
             logMessage(LogLevel::Debug, "HIP operation %u failed: %s (%d)",
                        static_cast<unsigned>(operation), hipGetErrorString(error), static_cast<int>(error));
         return error;
+    }
+
+    // A place of the code that makes no HIP call and that a test can make fail. With a fault of
+    // the test for the operation it throws InjectedFault. Without the test hooks it does nothing.
+    void faultPoint(HipOperation operation) const {
+#ifdef HIP_DEMAND_TEST_HOOKS
+        if (call(operation, [] { return hipSuccess; }) != hipSuccess)
+            throw InjectedFault{};
+#else
+        (void)operation;
+#endif
     }
 
     void registrationCheckpoint(HipOperation operation) const {

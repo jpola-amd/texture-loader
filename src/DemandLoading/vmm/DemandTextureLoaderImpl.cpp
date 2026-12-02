@@ -22,10 +22,18 @@ class HipCallback
         HIP_CHECK( hipLaunchHostFunc( stream, &staticCallback, callback ) );
     }
 
-    static void staticCallback( void* arg )
+    // The function that the stream calls, on a thread of the HIP runtime. No exception goes into the runtime.
+    static void staticCallback( void* arg ) noexcept
     {
-        std::unique_ptr<HipCallback> callback( static_cast<HipCallback*>( arg ) );
-        callback->callback();
+        try
+        {
+            std::unique_ptr<HipCallback> callback( static_cast<HipCallback*>( arg ) );
+            callback->callback();
+        }
+        catch( ... )
+        {
+            logMessage( LogLevel::Error, "vmm loader: a stream callback failed" );
+        }
     }
 
   protected:
@@ -329,6 +337,14 @@ void DemandTextureLoaderImpl::launchPrepare( hipStream_t stream, DeviceContextBl
     if( aborted_.load() )
         return;
 
+    // What a last publication that failed left in the list of the loaded resources. They are resident on the host
+    // only, and beginLoading() refuses such a resource: no request loads it again. This call publishes them, on the
+    // stream of the caller, so that the next launch finds them resident. A HIP error throws to the caller, and the
+    // list stays. With a pass in work the list is that of the pass, and its last worker publishes it.
+    // Before the unloads: an unload of such a resource then finds it resident on the device and on the host.
+    if( passesInWork() == 0 )
+        updateProcessedResources( stream );
+
     // Before the preload, which can use the room.
     unloadPendingTextures( stream );
 
@@ -357,7 +373,8 @@ Ticket DemandTextureLoaderImpl::processRequests( hipStream_t stream, const Devic
 
     std::lock_guard lock( mutex_ );
 
-    Ticket ticket = TicketImpl::create( stream, abortState_ );
+    Ticket ticket          = TicketImpl::create( stream, abortState_ );
+    bool   otherPassInWork = false;
     {
         std::lock_guard ticketsLock( tickets_.mutex );
         // abort() sets its flag before it takes the tickets under this lock: a ticket that it does not find here
@@ -365,6 +382,7 @@ Ticket DemandTextureLoaderImpl::processRequests( hipStream_t stream, const Devic
         if( aborted_.load() )
             return TicketImpl::createCancelled( stream, abortState_ );
         removeCompleteTickets( tickets_.inWork );
+        otherPassInWork = !tickets_.inWork.empty();
         tickets_.inWork.push_back( TicketImpl::getImpl( ticket ) );
     }
 
@@ -378,6 +396,11 @@ Ticket DemandTextureLoaderImpl::processRequests( hipStream_t stream, const Devic
             throw std::invalid_argument( "vmm loader: processRequests: " + refusal );
         const DeviceContext& deviceContext = vmm::deviceContext( block );
 
+        // What a last publication that failed left in the list: see launchPrepare(). It goes to the device before
+        // the workers of this pass add to the list, which has room for the resources of one pass.
+        if( !otherPassInWork )
+            updateProcessedResources( stream );
+
         memset( deviceContext.counters, 0, stream );
 
         const uint32_t resourcesPerThread = std::max( 32U, roundUpToMultipleOf32( resourceTable_.count() / 65536U ) );
@@ -390,7 +413,9 @@ Ticket DemandTextureLoaderImpl::processRequests( hipStream_t stream, const Devic
         launchNum_++;
         uint32_t lruThreshold = lruEvictable;
         void*    arguments[]  = { &deviceContext_, &launchNum_, &lruThreshold };
-        HIP_CHECK( hipModuleLaunchKernel( kernels_.collectRequests, gridSize, 1, 1, blockSize, 1, 1, 0, stream, arguments, nullptr ) );
+        HIP_CHECK( hipCalls_.call( internal::HipOperation::VmmStartPass, [&] {
+            return hipModuleLaunchKernel( kernels_.collectRequests, gridSize, 1, 1, blockSize, 1, 1, 0, stream, arguments, nullptr );
+        } ) );
         memcpyDtoH( requestedResources_, deviceContext.requestedResources, stream );
         memcpyDtoH( counters_, deviceContext.counters, stream );
         if( eviction_.candidates.len > 0 )
@@ -399,7 +424,9 @@ Ticket DemandTextureLoaderImpl::processRequests( hipStream_t stream, const Devic
     }
     catch( ... )
     {
-        // The stream callback, which starts the pass, was not queued: the pass has no request.
+        // The thread of the caller: the call throws and returns no ticket, and the failure does not count. The
+        // stream callback, which starts the pass, was not queued: the pass has no request, and its ticket, which is
+        // in the list of the loader, is complete.
         TicketImpl::getImpl( ticket )->initialize( 0 );
         throw;
     }
@@ -449,15 +476,59 @@ void DemandTextureLoaderImpl::throwIfAborted() const
         throw std::runtime_error( "the loader is aborted" );
 }
 
-void DemandTextureLoaderImpl::processRequestsCallback( Ticket ticket )
+void DemandTextureLoaderImpl::processRequestsCallback( Ticket ticket ) noexcept
 {
     // abort() completed the ticket. The stream of a healthy device still comes here.
     if( aborted_.load() )
         return;
 
+    // The number of requests of the launch. This step cannot fail: it is two reads of host memory. So a pass that
+    // fails after it still knows its total.
     // The device counters may exceed the list sizes; clamping here avoids an atomicMin on the device.
-    const uint32_t requestCount   = std::min( static_cast<uint32_t>( requestedResources_.len ),
-                                              counters_.ptr[static_cast<uint32_t>( CounterIndex::RequestedResources )] );
+    const uint32_t requestCount = std::min( static_cast<uint32_t>( requestedResources_.len ),
+                                            counters_.ptr[static_cast<uint32_t>( CounterIndex::RequestedResources )] );
+    try
+    {
+        planAndSubmitPass( requestCount, ticket );
+    }
+    catch( const std::exception& e )
+    {
+        failPass( ticket, requestCount, e.what() );
+    }
+    catch( ... )
+    {
+        failPass( ticket, requestCount, "an exception that is no std::exception" );
+    }
+}
+
+// Ends a pass whose stream callback failed before its requests went to a worker. The total of the ticket is the
+// number of requests that the callback read, and none remains: a total of 0 says that the launch asked for
+// nothing, and that is not the case here. The requests count as failed. The launch requests them again.
+void DemandTextureLoaderImpl::failPass( Ticket& ticket, uint32_t requestCount, const char* message ) noexcept
+{
+    // abort() completed the ticket, and a pass that abort() ended is no failure.
+    if( aborted_.load() )
+        return;
+    try
+    {
+        bool first = false;
+        {
+            std::lock_guard lock( stats_.mutex );
+            stats_.failedRequests += requestCount;
+            first                      = !stats_.passFailureReported;
+            stats_.passFailureReported = true;
+        }
+        logMessage( first ? LogLevel::Error : LogLevel::Debug,
+                    "vmm loader: a request pass failed before a worker got its %u requests: %s", requestCount, message );
+    }
+    catch( ... )
+    {
+    }
+    TicketImpl::getImpl( ticket )->finish( requestCount );
+}
+
+void DemandTextureLoaderImpl::planAndSubmitPass( uint32_t requestCount, Ticket ticket )
+{
     const uint32_t evictableCount = options_.enableEviction ? counters_.ptr[static_cast<uint32_t>( CounterIndex::EvictionCandidates )] : 0;
 
     {
@@ -475,6 +546,7 @@ void DemandTextureLoaderImpl::processRequestsCallback( Ticket ticket )
     if( aborted_.load() )
         return;
 
+    hipCalls_.faultPoint( internal::HipOperation::VmmPlanPass );
     planPageRuns( requestCount );
     requestProcessor_.submit( requestedResources_.ptr, requestCount, std::move( ticket ) );
 }
@@ -579,6 +651,62 @@ void DemandTextureLoaderImpl::reportOnce( uint32_t resourceId, const char* messa
             return;
     }
     logMessage( LogLevel::Error, "vmm loader: resource %u: %s", resourceId, message );
+}
+
+// Counts a request that a thread of the loader left with an error that is no failed read, and logs it the first
+// time for its resource. The caller leaves the resource not resident, so the next launch requests it again.
+void DemandTextureLoaderImpl::failRequest( uint32_t resourceId, const char* message ) noexcept
+{
+    // A request that abort() ended is no failure.
+    if( aborted_.load() )
+        return;
+    try
+    {
+        {
+            std::lock_guard lock( stats_.mutex );
+            stats_.failedRequests++;
+        }
+        reportOnce( resourceId, message );
+    }
+    catch( ... )
+    {
+    }
+}
+
+// Counts the resources of a last publication that failed on a worker. They stay in the list: they are resident on
+// the host, and the next launchPrepare() or processRequests() tells the device.
+void DemandTextureLoaderImpl::failPublication( const char* message ) noexcept
+{
+    if( aborted_.load() )
+        return;
+    try
+    {
+        uint32_t count = 0;
+        {
+            std::lock_guard lock( processed_.mutex );
+            count = processed_.count;
+        }
+        bool first = false;
+        {
+            std::lock_guard lock( stats_.mutex );
+            stats_.failedRequests += count;
+            first                      = !stats_.passFailureReported;
+            stats_.passFailureReported = true;
+        }
+        logMessage( first ? LogLevel::Error : LogLevel::Debug,
+                    "vmm loader: the device update at the end of a request pass failed, %u resources wait for the next "
+                    "launchPrepare(): %s",
+                    count, message );
+    }
+    catch( ... )
+    {
+    }
+}
+
+size_t DemandTextureLoaderImpl::failedRequestCount() const
+{
+    std::lock_guard lock( stats_.mutex );
+    return stats_.failedRequests;
 }
 
 void DemandTextureLoaderImpl::addTransferredBytes( size_t bytes )
@@ -715,7 +843,7 @@ void DemandTextureLoaderImpl::preloadTextures( hipStream_t stream, uint32_t firs
     }
 }
 
-void DemandTextureLoaderImpl::processRequest( hipStream_t stream, uint32_t resourceId )
+void DemandTextureLoaderImpl::processRequest( hipStream_t stream, uint32_t resourceId ) noexcept
 {
     if( aborted_.load() )
         return;
@@ -727,6 +855,7 @@ void DemandTextureLoaderImpl::processRequest( hipStream_t stream, uint32_t resou
     bool acquired = false;
     try
     {
+        hipCalls_.faultPoint( internal::HipOperation::VmmRequest );
         const Resource resource   = decodeResource( resourceId );
         const bool     needsPage  = resource.type == Resource::Type::Tile || resource.type == Resource::Type::MipTail;
         bool           mappedPage = needsPage;
@@ -769,11 +898,20 @@ void DemandTextureLoaderImpl::processRequest( hipStream_t stream, uint32_t resou
             success = true;
         }
     }
+    // The request owns its failures: each type of exception ends here, so that the worker ends the task of the
+    // ticket. The resource stays not resident. A read that the image source failed does not come here: the
+    // resource is then resident and reads as zero.
     catch( const std::exception& e )
     {
         if( acquired )
             releasePage();
-        reportOnce( resourceId, e.what() );
+        failRequest( resourceId, e.what() );
+    }
+    catch( ... )
+    {
+        if( acquired )
+            releasePage();
+        failRequest( resourceId, "an exception that is no std::exception" );
     }
 
     endLoading( resourceId, success );
@@ -928,6 +1066,10 @@ bool DemandTextureLoaderImpl::readOrReport( uint32_t textureId, const char* what
     catch( const std::exception& e )
     {
         error = e.what();
+    }
+    catch( ... )
+    {
+        error = "an exception that is no std::exception";
     }
 
     bool first = false;
@@ -1253,6 +1395,8 @@ void DemandTextureLoaderImpl::updateProcessedResources( hipStream_t stream )
     if( processed_.count == 0 )
         return;
 
+    // A failure leaves the list as it is: the count goes to 0 only after each HIP call of the publication.
+    hipCalls_.faultPoint( internal::HipOperation::VmmPublish );
     publishResources( stream, processed_.resources, processed_.count );
     processed_.count = 0;
 }

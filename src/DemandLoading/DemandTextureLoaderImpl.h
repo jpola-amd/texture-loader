@@ -52,6 +52,11 @@ public:
     void abort();
     bool isAborted() const;
 
+    /// The requests that a thread of the loader left with an error that is no failed read: the
+    /// loads that threw on a thread of the pool. One for each texture and pass. Such a texture is
+    /// not resident, and the next launch requests it again.
+    size_t failedRequestCount() const { return failedRequests_.load(std::memory_order_acquire); }
+
 private:
     void initialize();
     void releaseResources() noexcept;
@@ -127,6 +132,7 @@ private:
     // Statistics
     std::atomic<size_t> lastRequestCount_{0};
     std::atomic<bool> lastRequestOverflow_{false};
+    std::atomic<size_t> failedRequests_{0};  // See failedRequestCount().
 
     // The abort state of the loader. Each ticket of the loader shares it. abort() sets aborted_
     // first, for good, and isAborted() reads it: the loader has no other abort flag.

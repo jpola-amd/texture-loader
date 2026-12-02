@@ -734,16 +734,21 @@ void DemandTextureLoader::Impl::processRequestsHost(uint32_t requestCount, const
     // Load textures in parallel using thread pool
     std::atomic<size_t> loaded{0};
 
-    // The load on a thread of the loader. The thread pool has no handler, and an exception that
-    // leaves a task ends the process. So the task catches each type of exception.
+    // The load on a thread of the loader. This task owns the failures of its load: the thread pool
+    // has no handler, and an exception that leaves a task ends the process. So the task catches
+    // each type of exception, counts the failure and logs it one time for the texture. The pass
+    // waits for the pool, and then returns its complete ticket. A read that the image source
+    // failed does not come here: loadTexture() returns false for it.
     const auto loadOnLoaderThread = [this, &loaded](uint32_t texId) {
         try {
             if (loadTexture(texId)) {
                 loaded.fetch_add(1, std::memory_order_relaxed);
             }
         } catch (const std::exception& e) {
+            failedRequests_.fetch_add(1, std::memory_order_acq_rel);
             reportLoadFailureOnce(texId, e.what());
         } catch (...) {
+            failedRequests_.fetch_add(1, std::memory_order_acq_rel);
             reportLoadFailureOnce(texId, "an exception that is no std::exception");
         }
     };

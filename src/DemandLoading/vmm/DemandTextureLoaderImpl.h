@@ -1,5 +1,6 @@
 #pragma once
 
+#include "../Internal/HipCalls.h"
 #include "../Internal/HipCheck.h"
 #include "../Internal/Utils.h"
 #include "Lru.h"
@@ -171,10 +172,32 @@ class DemandTextureLoaderImpl : public DemandTextureLoader, NonCopyble
     void       abort() override;
     bool       isAborted() const override { return aborted_.load(); }
 
-    void processRequestsCallback( Ticket ticket );
-    void processRequest( hipStream_t stream, uint32_t resourceId );
+    // The boundaries of a request pass. Each one owns its failures: it catches each type of exception, logs, counts
+    // in failedRequestCount(), and brings the ticket of the pass to its end. No exception leaves a thread of the
+    // loader or goes into the HIP runtime.
+    /// The stream callback of a pass: it plans the pass and gives its requests to the workers. A failure ends the
+    /// ticket with the number of requests of the launch as its total and with none that remains, and counts that
+    /// number.
+    void processRequestsCallback( Ticket ticket ) noexcept;
+    /// One request, on a worker. A failure counts 1 and is logged the first time for the resource. The resource
+    /// stays not resident, and the next launch requests it again.
+    void processRequest( hipStream_t stream, uint32_t resourceId ) noexcept;
+    /// For a request that failed, also one that did not come to processRequest(). It throws nothing.
+    void failRequest( uint32_t resourceId, const char* message ) noexcept;
+    /// The last publication of a pass: it tells the device which resources the workers loaded. It throws for a HIP
+    /// error. The resources then stay in the list, and the next launchPrepare() or processRequests() publishes them.
     void updateProcessedResources( hipStream_t stream );
+    /// For a last publication that failed on a worker: it counts the resources of the list. It throws nothing.
+    void failPublication( const char* message ) noexcept;
     int  device() const { return pageSystem_.device(); }
+    const internal::HipCalls& hipCalls() const { return hipCalls_; }
+
+    /// Requests that a thread of the loader left with an error that is no failed read: a request that failed on a
+    /// worker (1), the requests of a pass whose stream callback failed, and the resources of a last publication
+    /// that failed. A request that fails with each launch counts with each launch.
+    size_t failedRequestCount() const;
+    /// The number of requests that wait for a worker.
+    size_t queuedRequestCount() const { return requestProcessor_.queuedRequestCount(); }
 
     Budget   budget() const { return budget_; }
     uint32_t physicalPageCount() const { return pageSystem_.physicalPageCount(); }
@@ -208,6 +231,8 @@ class DemandTextureLoaderImpl : public DemandTextureLoader, NonCopyble
     void          releasePage();
     void          notePagesInUse();
     void          reportOnce( uint32_t resourceId, const char* message );
+    void          planAndSubmitPass( uint32_t requestCount, Ticket ticket );
+    void          failPass( Ticket& ticket, uint32_t requestCount, const char* message ) noexcept;
     // Leaves a request, by an exception, when the loader is aborted. Called before each HIP call of a request.
     void          throwIfAborted() const;
     // Runs a read of an image source. One that fails or throws is counted, and logged for the first of its texture.
@@ -231,6 +256,9 @@ class DemandTextureLoaderImpl : public DemandTextureLoader, NonCopyble
     // Before pageSystem_: the tag and the budget are examined before the first HIP call, which the page system makes.
     Budget             budget_{};
     PageSystem         pageSystem_;
+    // The places of a request pass where a test makes a failure (Internal/HipCalls.h). Without the test hooks it
+    // has no state. Before requestProcessor_: a worker reads it when it starts.
+    internal::HipCalls hipCalls_;
 
     // The abort state of the loader. Each ticket of the loader shares it: a ticket that was complete before abort()
     // then records no event either. aborted_ is its flag, and the loader has no other one.
@@ -329,6 +357,10 @@ class DemandTextureLoaderImpl : public DemandTextureLoader, NonCopyble
         size_t             bytesTransferredToDevice = 0;
         size_t             deniedRequests           = 0;
         size_t             failedReads              = 0;
+        size_t             failedRequests           = 0;  // See failedRequestCount().
+        // A pass or a last publication that failed was logged as an error already. The next ones go to the debug
+        // log: a failure that comes again with each launch must not fill the log.
+        bool               passFailureReported      = false;
         size_t             unloadedPages            = 0;
         uint32_t           peakPagesInUse           = 0;
         bool               budgetExhausted          = false;

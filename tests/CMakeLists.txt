@@ -51,6 +51,7 @@ add_executable(texture_loader_tests
     VmmPreloadTests.cpp
     VmmPageRunTests.cpp
     VmmLifecycleTests.cpp
+    VmmPassFailureTests.cpp
     VmmBlockTests.cpp
     VmmSamplerTests.cpp
 )

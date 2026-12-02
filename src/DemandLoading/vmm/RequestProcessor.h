@@ -69,6 +69,13 @@ class RequestQueue : NonCopyble
         return true;
     }
 
+    // The number of requests that wait for a worker.
+    size_t size() const
+    {
+        std::lock_guard<std::mutex> lock( mutex_ );
+        return requests_.size();
+    }
+
     void close()
     {
         {
@@ -115,6 +122,8 @@ class RequestProcessor : NonCopyble
     void abort();
 
     uint32_t threadCount() const noexcept { return static_cast<uint32_t>( workers_.size() ); }
+    /// The number of requests that wait for a worker.
+    size_t queuedRequestCount() const { return queue_.size(); }
 
   private:
     void workerLoop();

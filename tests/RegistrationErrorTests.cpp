@@ -1039,6 +1039,97 @@ TEST_F(RegistrationErrors, APassWithTwoTexturesLogsTheHipErrorOfAPoolThreadOneTi
     EXPECT_EQ(loader.getResidentTextureCount(), 3u);
 }
 
+// The resident flag of a texture on the device, read through a block of the loader. A lookup of a launch
+// records a request for a texture whose flag is not set.
+bool residentFlag(const DeviceContextBlock& block, uint32_t id) {
+    uint32_t word = 0;
+    EXPECT_EQ(hipMemcpy(&word, deviceContext(block).residentFlags + id / 32, sizeof(word), hipMemcpyDeviceToHost),
+              hipSuccess);
+    return (word >> (id % 32)) & 1u;
+}
+
+// The ends of a pass, the load on a pool thread. The task of the pass owns the failure of its load: the
+// pass waits for the pool, and the call returns the complete ticket. A request that fails there, and is
+// not a failed read, is not resident after the pass, and the next launch requests it again. The log has
+// it one time.
+TEST_F(RegistrationErrors, ALoadThatFailsOnAPoolThreadLeavesACompleteTicket) {
+    ScopedFaults faults;
+    DemandTextureLoader loader(smallOptions());
+    const uint32_t a = loader.createTexture(std::make_shared<RegistrationSource>(), singleLevel());
+    const uint32_t b = loader.createTexture(std::make_shared<RegistrationSource>(), singleLevel());
+    const auto line = [](uint32_t id) { return "texture " + std::to_string(id) + " did not load"; };
+
+    LoaderLogCapture log;
+    DeviceContextBlock block;
+    for (int pass = 1; pass <= 2; ++pass) {
+        SCOPED_TRACE(testing::Message() << "pass " << pass);
+        // Both loads fail, each one on a thread of the pool.
+        faults.state->fail(HipOperation::AllocateArray, hipErrorOutOfMemory, 1);
+        faults.state->fail(HipOperation::AllocateArray, hipErrorOutOfMemory, 2);
+        ASSERT_NO_FATAL_FAILURE(recordRequests(loader, {a, b}, block));
+        Ticket ticket;
+        EXPECT_NO_THROW(ticket = loader.processRequests(nullptr, block));
+        EXPECT_EQ(ticket.numTasksTotal(), 2);
+        EXPECT_EQ(ticket.numTasksRemaining(), 0);
+        ticket.wait();
+
+        // Neither texture is resident. The device of the next launch has no flag and no texture object
+        // for them, so that launch requests them again.
+        loader.launchPrepare(nullptr, block);
+        ASSERT_EQ(hipDeviceSynchronize(), hipSuccess);
+        for (const uint32_t id : {a, b}) {
+            EXPECT_FALSE(residentFlag(block, id)) << "texture " << id;
+            EXPECT_EQ(textureObject(block, id), hipTextureObject_t{}) << "texture " << id;
+        }
+    }
+    const std::string logged = log.stop();
+    EXPECT_EQ(countLines(logged, line(a)), 1u) << logged;
+    EXPECT_EQ(countLines(logged, line(b)), 1u) << logged;
+
+    // The next pass completes. With no fault it loads both textures.
+    ASSERT_NO_FATAL_FAILURE(recordRequests(loader, {a, b}, block));
+    Ticket ticket = loader.processRequests(nullptr, block);
+    EXPECT_EQ(ticket.numTasksTotal(), 2);
+    EXPECT_EQ(ticket.numTasksRemaining(), 0);
+    loader.launchPrepare(nullptr, block);
+    ASSERT_EQ(hipDeviceSynchronize(), hipSuccess);
+    for (const uint32_t id : {a, b}) {
+        EXPECT_TRUE(residentFlag(block, id)) << "texture " << id;
+        EXPECT_NE(textureObject(block, id), hipTextureObject_t{}) << "texture " << id;
+    }
+}
+
+// The ends of a pass, the thread of the caller. The call throws and returns no ticket. The next pass
+// completes.
+TEST_F(RegistrationErrors, APassThatThrowsOnTheThreadOfTheCallerReturnsNoTicket) {
+    ScopedFaults faults;
+    DemandTextureLoader loader(smallOptions());
+    const uint32_t id = loader.createTexture(std::make_shared<RegistrationSource>(), singleLevel());
+    DeviceContextBlock block;
+
+    // The pass has one texture, so its load runs on the thread of the caller.
+    faults.state->fail(HipOperation::AllocateArray, hipErrorOutOfMemory);
+    ASSERT_NO_FATAL_FAILURE(recordRequests(loader, {id}, block));
+    Ticket ticket;
+    const std::string text =
+        thrownText<std::runtime_error>([&] { ticket = loader.processRequests(nullptr, block); });
+    EXPECT_TRUE(namesHipError(text, hipErrorOutOfMemory)) << text;
+    EXPECT_EQ(ticket.numTasksTotal(), 0) << "the call returned no ticket";
+    EXPECT_EQ(ticket.numTasksRemaining(), 0);
+    loader.launchPrepare(nullptr, block);
+    ASSERT_EQ(hipDeviceSynchronize(), hipSuccess);
+    EXPECT_FALSE(residentFlag(block, id));
+
+    ASSERT_NO_FATAL_FAILURE(recordRequests(loader, {id}, block));
+    ticket = loader.processRequests(nullptr, block);
+    EXPECT_EQ(ticket.numTasksTotal(), 1);
+    EXPECT_EQ(ticket.numTasksRemaining(), 0);
+    loader.launchPrepare(nullptr, block);
+    ASSERT_EQ(hipDeviceSynchronize(), hipSuccess);
+    EXPECT_TRUE(residentFlag(block, id));
+    EXPECT_NE(textureObject(block, id), hipTextureObject_t{});
+}
+
 // The eviction of a request pass runs on the thread of the caller. A HIP error of its cleanup throws
 // std::runtime_error, as each HIP error of the pass on that thread.
 TEST_F(RegistrationErrors, AnEvictionThatFailsThrowsOnTheThreadOfTheCaller) {
