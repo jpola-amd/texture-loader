@@ -954,12 +954,14 @@ TEST_F(RegistrationErrors, FaultStateFollowsParallelWorkerLoads) {
     // Two textures load on the threads of the loader. The error of one load does not throw.
     request(loader, {a, b}, 1);
     EXPECT_EQ(loader.getStatistics().numResidentTextures, 1u);
+    EXPECT_EQ(loader.getStatistics().numFailedRequests, 1u);
     size_t injected = 0;
     for (const auto& record : faults.state->records())
         if (record.operation == HipOperation::Upload && record.injected) ++injected;
     EXPECT_EQ(injected, 1u);
     request(loader, {a, b}, 1);
     EXPECT_EQ(loader.getStatistics().numResidentTextures, 2u);
+    EXPECT_EQ(loader.getStatistics().numFailedRequests, 1u);
 }
 
 // The error rule of a request pass, case 1: the pass has one texture. It loads on the thread of the
@@ -982,6 +984,8 @@ TEST_F(RegistrationErrors, APassWithOneTextureThrowsTheHipErrorOfItsLoad) {
     EXPECT_EQ(loader.getStatistics().numResidentTextures, 0u);
     EXPECT_EQ(loader.getStatistics().residentTextureBytes, 0u);
     EXPECT_EQ(textureObject(block, id), hipTextureObject_t{});
+    // A failure on the thread of the caller does not count: the caller has the exception.
+    EXPECT_EQ(loader.getStatistics().numFailedRequests, 0u);
 
     // The texture is not resident, so the next launch requests it again. With no fault it loads.
     request(loader, {id}, 1, block);
@@ -1005,6 +1009,7 @@ TEST_F(RegistrationErrors, APassWithTwoTexturesLogsTheHipErrorOfAPoolThreadOneTi
     DeviceContextBlock block;
     request(loader, {a, b}, 1, block);
     EXPECT_EQ(loader.getStatistics().numResidentTextures, 1u);
+    EXPECT_EQ(loader.getStatistics().numFailedRequests, 1u);
     const uint32_t failed = textureObject(block, a) == hipTextureObject_t{} ? a : b;
     const uint32_t loaded = failed == a ? b : a;
     EXPECT_NE(textureObject(block, loaded), hipTextureObject_t{});
@@ -1015,6 +1020,7 @@ TEST_F(RegistrationErrors, APassWithTwoTexturesLogsTheHipErrorOfAPoolThreadOneTi
     faults.state->fail(HipOperation::AllocateArray, hipErrorOutOfMemory, 2);
     request(loader, {failed, c}, 0);
     EXPECT_EQ(loader.getStatistics().numResidentTextures, 1u);
+    EXPECT_EQ(loader.getStatistics().numFailedRequests, 3u);
 
     // Pass 3: the same two textures, and both allocations fail again.
     faults.state->fail(HipOperation::AllocateArray, hipErrorOutOfMemory, 1);
@@ -1023,7 +1029,9 @@ TEST_F(RegistrationErrors, APassWithTwoTexturesLogsTheHipErrorOfAPoolThreadOneTi
     EXPECT_EQ(loader.getStatistics().numResidentTextures, 1u);
     const std::string logged = log.stop();
 
-    // Five loads failed. The log has one line for each of the two textures, with the HIP error.
+    // Five loads failed, and each one counts: 1 for each texture and pass. The log has one line for
+    // each of the two textures, with the HIP error.
+    EXPECT_EQ(loader.getStatistics().numFailedRequests, 5u);
     size_t injected = 0;
     for (const auto& record : faults.state->records())
         if (record.operation == HipOperation::AllocateArray && record.injected) ++injected;
@@ -1037,6 +1045,7 @@ TEST_F(RegistrationErrors, APassWithTwoTexturesLogsTheHipErrorOfAPoolThreadOneTi
     // The textures are not resident, so the next launch requests them again. With no fault they load.
     request(loader, {failed, c}, 2);
     EXPECT_EQ(loader.getStatistics().numResidentTextures, 3u);
+    EXPECT_EQ(loader.getStatistics().numFailedRequests, 5u) << "a pass with no failure adds no count";
 }
 
 // The resident flag of a texture on the device, read through a block of the loader. A lookup of a launch
@@ -1072,6 +1081,9 @@ TEST_F(RegistrationErrors, ALoadThatFailsOnAPoolThreadLeavesACompleteTicket) {
         EXPECT_EQ(ticket.numTasksTotal(), 2);
         EXPECT_EQ(ticket.numTasksRemaining(), 0);
         ticket.wait();
+        // 1 for each texture of a load that failed on a pool thread. A request that fails with each
+        // launch counts with each launch.
+        EXPECT_EQ(loader.getStatistics().numFailedRequests, 2u * pass);
 
         // Neither texture is resident. The device of the next launch has no flag and no texture object
         // for them, so that launch requests them again.
@@ -1097,6 +1109,7 @@ TEST_F(RegistrationErrors, ALoadThatFailsOnAPoolThreadLeavesACompleteTicket) {
         EXPECT_TRUE(residentFlag(block, id)) << "texture " << id;
         EXPECT_NE(textureObject(block, id), hipTextureObject_t{}) << "texture " << id;
     }
+    EXPECT_EQ(loader.getStatistics().numFailedRequests, 4u) << "a pass with no failure adds no count";
 }
 
 // The ends of a pass, the thread of the caller. The call throws and returns no ticket. The next pass
@@ -1116,6 +1129,8 @@ TEST_F(RegistrationErrors, APassThatThrowsOnTheThreadOfTheCallerReturnsNoTicket)
     EXPECT_TRUE(namesHipError(text, hipErrorOutOfMemory)) << text;
     EXPECT_EQ(ticket.numTasksTotal(), 0) << "the call returned no ticket";
     EXPECT_EQ(ticket.numTasksRemaining(), 0);
+    // A failure on the thread of the caller throws and does not count.
+    EXPECT_EQ(loader.getStatistics().numFailedRequests, 0u);
     loader.launchPrepare(nullptr, block);
     ASSERT_EQ(hipDeviceSynchronize(), hipSuccess);
     EXPECT_FALSE(residentFlag(block, id));
@@ -1161,6 +1176,7 @@ TEST_F(RegistrationErrors, AnEvictionThatFailsThrowsOnTheThreadOfTheCaller) {
     EXPECT_EQ(textureObject(block, a), hipTextureObject_t{});
     EXPECT_EQ(textureObject(block, b), hipTextureObject_t{});
     EXPECT_EQ(loader.getStatistics().residentTextureBytes, 16u);
+    EXPECT_EQ(loader.getStatistics().numFailedRequests, 0u) << "a failure on the thread of the caller does not count";
 
     // With no fault the next pass loads b. An unload of a then frees what the eviction did not.
     request(loader, {b}, 1, block);

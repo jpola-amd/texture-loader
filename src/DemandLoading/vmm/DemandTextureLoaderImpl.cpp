@@ -719,12 +719,6 @@ void DemandTextureLoaderImpl::failPublication( const char* message ) noexcept
     }
 }
 
-size_t DemandTextureLoaderImpl::failedRequestCount() const
-{
-    std::lock_guard lock( stats_.mutex );
-    return stats_.failedRequests;
-}
-
 void DemandTextureLoaderImpl::addTransferredBytes( size_t bytes )
 {
     std::lock_guard lock( stats_.mutex );

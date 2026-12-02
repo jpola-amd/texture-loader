@@ -173,8 +173,8 @@ class DemandTextureLoaderImpl : public DemandTextureLoader, NonCopyble
     bool       isAborted() const override { return aborted_.load(); }
 
     // The boundaries of a request pass. Each one owns its failures: it catches each type of exception, logs, counts
-    // in failedRequestCount(), and brings the ticket of the pass to its end. No exception leaves a thread of the
-    // loader or goes into the HIP runtime.
+    // in Statistics::numFailedRequests, and brings the ticket of the pass to its end. No exception leaves a thread
+    // of the loader or goes into the HIP runtime.
     /// The stream callback of a pass: it plans the pass and gives its requests to the workers. A failure ends the
     /// ticket with the number of requests of the launch as its total and with none that remains, and counts that
     /// number.
@@ -192,10 +192,6 @@ class DemandTextureLoaderImpl : public DemandTextureLoader, NonCopyble
     int  device() const { return pageSystem_.device(); }
     const internal::HipCalls& hipCalls() const { return hipCalls_; }
 
-    /// Requests that a thread of the loader left with an error that is no failed read: a request that failed on a
-    /// worker (1), the requests of a pass whose stream callback failed, and the resources of a last publication
-    /// that failed. A request that fails with each launch counts with each launch.
-    size_t failedRequestCount() const;
     /// The number of requests that wait for a worker.
     size_t queuedRequestCount() const { return requestProcessor_.queuedRequestCount(); }
 
@@ -357,7 +353,10 @@ class DemandTextureLoaderImpl : public DemandTextureLoader, NonCopyble
         size_t             bytesTransferredToDevice = 0;
         size_t             deniedRequests           = 0;
         size_t             failedReads              = 0;
-        size_t             failedRequests           = 0;  // See failedRequestCount().
+        // Statistics::numFailedRequests. Requests that a thread of the loader left with an error that is no failed
+        // read: a request that failed on a worker (1), the requests of a pass whose stream callback failed, and the
+        // resources of a last publication that failed. A request that fails with each launch counts with each launch.
+        size_t failedRequests = 0;
         // A pass or a last publication that failed was logged as an error already. The next ones go to the debug
         // log: a failure that comes again with each launch must not fill the log.
         bool               passFailureReported      = false;

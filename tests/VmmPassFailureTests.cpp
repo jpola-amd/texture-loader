@@ -8,7 +8,7 @@
 // state of the thread that makes it, as the hardware loader does. A fault point throws InjectedFault, which is no
 // std::exception. A HIP call with a fault returns the HIP error of the test, and the loader throws
 // std::runtime_error for it. No test gives the device a HIP call that fails.
-// The tests read the failure counter of the implementation, and no field of the public statistics.
+// Each test reads the count of the failures from the public statistics: Statistics::numFailedRequests.
 
 #include "TestUtils.h"
 #include "TicketTestUtils.h"
@@ -84,6 +84,9 @@ class VmmPassFailureTest : public VmmLoaderTest
         return ticket;
     }
 
+    // Statistics::numFailedRequests of the loader.
+    size_t failedRequests() const { return loader_->getStatistics().numFailedRequests; }
+
     // The number of retirements of an upload buffer that the test made fail.
     size_t failedRetirements() const
     {
@@ -120,7 +123,7 @@ TEST_F( VmmPassFailureTest, ARequestThatThrowsEndsItsTaskOfTheTicket )
     EXPECT_EQ( ticket.numTasksTotal(), 3 );
     EXPECT_EQ( ticket.numTasksRemaining(), 0 );
     EXPECT_EQ( residentCount( pages_ ), 2u ) << "the request that failed is not resident";
-    EXPECT_EQ( impl_->failedRequestCount(), 1u );
+    EXPECT_EQ( failedRequests(), 1u );
     EXPECT_EQ( countLines( logged, "vmm loader: resource" ), 1u ) << logged;
     EXPECT_EQ( impl_->passesInWork(), 0u );
 
@@ -129,7 +132,7 @@ TEST_F( VmmPassFailureTest, ARequestThatThrowsEndsItsTaskOfTheTicket )
     EXPECT_EQ( ticket.numTasksTotal(), 1 ) << "the device requests the one tile that is not resident";
     EXPECT_EQ( ticket.numTasksRemaining(), 0 );
     EXPECT_EQ( residentCount( pages_ ), 3u );
-    EXPECT_EQ( impl_->failedRequestCount(), 1u );
+    EXPECT_EQ( failedRequests(), 1u );
     for( uint32_t x = 0; x < 3; ++x )
         EXPECT_EQ( readPage( pages_[x], 4 ), TestImage::tileMarker( 0, x, 0 ) ) << "tile " << x;
 }
@@ -156,7 +159,7 @@ TEST_F( VmmPassFailureTest, ARequestOverALimitStaysNotResidentAndIsLoggedOneTime
         EXPECT_EQ( ticket.numTasksTotal(), 1 ) << "the launch requests the resource, also after it failed";
         EXPECT_EQ( ticket.numTasksRemaining(), 0 );
         EXPECT_FALSE( isResourceResident( resource ) );
-        EXPECT_EQ( impl_->failedRequestCount(), launch );
+        EXPECT_EQ( failedRequests(), launch );
     }
     const std::string logged = log.stop();
     EXPECT_EQ( countLines( logged, "vmm loader: resource " + std::to_string( resource ) ), 1u ) << logged;
@@ -169,7 +172,7 @@ TEST_F( VmmPassFailureTest, ARequestOverALimitStaysNotResidentAndIsLoggedOneTime
     EXPECT_EQ( ticket.numTasksTotal(), 1 );
     EXPECT_TRUE( isResident( tilePageId( info, 0, 0, 0 ) ) );
     EXPECT_EQ( pageValue( tilePageId( info, 0, 0, 0 ) ), 0x5A );
-    EXPECT_EQ( impl_->failedRequestCount(), 3u );
+    EXPECT_EQ( failedRequests(), 3u );
 }
 
 // A read that throws is a failed read, also when the exception is no std::exception: the tile is resident and
@@ -186,7 +189,8 @@ TEST_F( VmmPassFailureTest, AReadThatThrowsAnyTypeIsAFailedRead )
     EXPECT_EQ( ticket.numTasksRemaining(), 0 );
     EXPECT_TRUE( isResident( page ) );
     EXPECT_EQ( pageValue( page ), 0 );
-    EXPECT_EQ( impl_->failedRequestCount(), 0u );
+    EXPECT_EQ( failedRequests(), 0u );
+    EXPECT_EQ( loader_->getStatistics().numFailedReads, 1u ) << "a failed read has a count of its own";
     EXPECT_EQ( pass( { pageResourceId( page ) } ).numTasksTotal(), 0 ) << "the launch does not request the tile again";
 }
 
@@ -207,7 +211,7 @@ TEST_F( VmmPassFailureTest, ACallbackThatFailsEndsTheTicketWithTheNumberOfItsReq
     EXPECT_EQ( impl_->queuedRequestCount(), 0u ) << "the queue has no request of the pass";
     EXPECT_EQ( impl_->passesInWork(), 0u );
     EXPECT_EQ( residentCount( pages_ ), 0u );
-    EXPECT_EQ( impl_->failedRequestCount(), 3u );
+    EXPECT_EQ( failedRequests(), 3u );
     EXPECT_EQ( countLines( logged, "a request pass failed" ), 1u ) << logged;
 
     // The next pass completes: the launch requests the three tiles again, and the workers load them.
@@ -215,7 +219,7 @@ TEST_F( VmmPassFailureTest, ACallbackThatFailsEndsTheTicketWithTheNumberOfItsReq
     EXPECT_EQ( ticket.numTasksTotal(), 3 );
     EXPECT_EQ( ticket.numTasksRemaining(), 0 );
     EXPECT_EQ( residentCount( pages_ ), 3u );
-    EXPECT_EQ( impl_->failedRequestCount(), 3u );
+    EXPECT_EQ( failedRequests(), 3u );
 }
 
 // The submission of a pass is all or nothing. Here the memory of its entries fails, inside the submission. The
@@ -234,7 +238,7 @@ TEST_F( VmmPassFailureTest, ASubmissionThatFailsLeavesNoRequestInTheQueue )
     EXPECT_EQ( impl_->passesInWork(), 0u );
     EXPECT_EQ( residentCount( pages_ ), 0u ) << "no worker got a request of the pass";
     EXPECT_EQ( impl_->physicalPageCount(), 0u );
-    EXPECT_EQ( impl_->failedRequestCount(), 3u );
+    EXPECT_EQ( failedRequests(), 3u );
 
     // The next pass completes: the launch requests the three tiles again, and the workers load them.
     ticket = pass( tiles_ );
@@ -242,7 +246,7 @@ TEST_F( VmmPassFailureTest, ASubmissionThatFailsLeavesNoRequestInTheQueue )
     EXPECT_EQ( ticket.numTasksRemaining(), 0 );
     EXPECT_EQ( impl_->queuedRequestCount(), 0u );
     EXPECT_EQ( residentCount( pages_ ), 3u );
-    EXPECT_EQ( impl_->failedRequestCount(), 3u );
+    EXPECT_EQ( failedRequests(), 3u );
 }
 
 // The last publication of a pass, which tells the device what the workers loaded. When it fails, the worker
@@ -270,7 +274,7 @@ TEST_F( VmmPassFailureTest, APublicationThatFailsLeavesNoResourceResidentOnTheHo
         EXPECT_FALSE( isResident( pages_[0] ) ) << "the device does not know the tile";
         EXPECT_FALSE( isResident( pages_[1] ) );
         EXPECT_EQ( impl_->physicalPageCount(), 2u ) << "the workers loaded both tiles";
-        EXPECT_EQ( impl_->failedRequestCount(), 2u ) << "the resources of the publication";
+        EXPECT_EQ( failedRequests(), 2u ) << "the resources of the publication";
         EXPECT_EQ( countLines( logged, "the device update at the end of a request pass failed" ), 1u ) << logged;
 
         if( byLaunchPrepare )
@@ -298,7 +302,7 @@ TEST_F( VmmPassFailureTest, APublicationThatFailsLeavesNoResourceResidentOnTheHo
         EXPECT_EQ( ticket.numTasksRemaining(), 0 );
         EXPECT_EQ( residentCount( pages_ ), 3u );
         EXPECT_EQ( impl_->physicalPageCount(), 3u );
-        EXPECT_EQ( impl_->failedRequestCount(), 2u );
+        EXPECT_EQ( failedRequests(), 2u );
         loader_.reset();
     }
 }
@@ -314,13 +318,13 @@ TEST_F( VmmPassFailureTest, APublicationThatFailsAgainThrowsToTheCallerAndStays 
     Ticket ticket = pass( tiles_ );
     EXPECT_EQ( ticket.numTasksTotal(), 2 );
     EXPECT_EQ( ticket.numTasksRemaining(), 0 );
-    EXPECT_EQ( impl_->failedRequestCount(), 2u );
+    EXPECT_EQ( failedRequests(), 2u );
 
     // The second failure is on the thread of the caller. It does not count.
     EXPECT_ANY_THROW( loader_->launchPrepare( stream_, block_ ) );
     ASSERT_EQ( hipStreamSynchronize( stream_ ), hipSuccess );
     EXPECT_EQ( residentCount( pages_ ), 0u );
-    EXPECT_EQ( impl_->failedRequestCount(), 2u );
+    EXPECT_EQ( failedRequests(), 2u );
 
     loader_->launchPrepare( stream_, block_ );
     ASSERT_EQ( hipStreamSynchronize( stream_ ), hipSuccess );
@@ -344,7 +348,7 @@ TEST_F( VmmPassFailureTest, ARetirementThatFailsAtTheEndOfARequestFailsTheReques
     EXPECT_EQ( ticket.numTasksTotal(), 1 );
     EXPECT_EQ( ticket.numTasksRemaining(), 0 );
     EXPECT_EQ( impl_->passesInWork(), 0u );
-    EXPECT_EQ( impl_->failedRequestCount(), 1u );
+    EXPECT_EQ( failedRequests(), 1u );
     EXPECT_EQ( countLines( logged, "vmm loader: resource " + std::to_string( tiles_[0] ) ), 1u ) << logged;
     // What the failure leaves: the tile is not resident, and its page is mapped.
     EXPECT_FALSE( isResident( pages_[0] ) );
@@ -357,7 +361,7 @@ TEST_F( VmmPassFailureTest, ARetirementThatFailsAtTheEndOfARequestFailsTheReques
     EXPECT_TRUE( isResident( pages_[0] ) );
     EXPECT_EQ( readPage( pages_[0], 4 ), TestImage::tileMarker( 0, 0, 0 ) );
     EXPECT_EQ( impl_->physicalPageCount(), 1u );
-    EXPECT_EQ( impl_->failedRequestCount(), 1u );
+    EXPECT_EQ( failedRequests(), 1u );
 }
 
 // Here a request fails, and the retirement of its buffer fails during the unwinding, in the destructor of the
@@ -384,7 +388,7 @@ TEST_F( VmmPassFailureTest, ARetirementThatFailsDuringTheUnwindingEndsNothing )
     EXPECT_EQ( ticket.numTasksRemaining(), 0 );
     EXPECT_EQ( impl_->passesInWork(), 0u );
     EXPECT_FALSE( isResourceResident( resource ) );
-    EXPECT_EQ( impl_->failedRequestCount(), 1u ) << "the second failure adds no count";
+    EXPECT_EQ( failedRequests(), 1u ) << "the second failure adds no count";
     EXPECT_EQ( countLines( logged, "Maximum demand virtual page count exceeded" ), 1u ) << logged;
     EXPECT_EQ( countLines( logged, "did not go back into its pool" ), 1u ) << logged;
 
@@ -413,7 +417,7 @@ TEST_F( VmmPassFailureTest, ARetirementThatFailsInLaunchPrepareThrowsToTheCaller
         hip_demand::test::thrownText<std::runtime_error>( [&] { loader_->launchPrepare( stream_, block_ ); } );
     EXPECT_TRUE( hip_demand::test::namesHipError( text, hipErrorOutOfMemory ) ) << text;
     EXPECT_EQ( failedRetirements(), 1u );
-    EXPECT_EQ( impl_->failedRequestCount(), 0u );
+    EXPECT_EQ( failedRequests(), 0u );
 
     // The publication was queued before the retirement. The next launchPrepare() works.
     loader_->launchPrepare( stream_, block_ );
@@ -444,7 +448,7 @@ TEST_F( VmmPassFailureTest, AWorkerWithNoDeviceFailsEachRequestAndStaysInTheQueu
         EXPECT_EQ( ticket.numTasksTotal(), 1 );
         EXPECT_EQ( ticket.numTasksRemaining(), 0 );
         EXPECT_FALSE( isResourceResident( resource ) );
-        EXPECT_EQ( impl_->failedRequestCount(), launch );
+        EXPECT_EQ( failedRequests(), launch );
         EXPECT_EQ( impl_->passesInWork(), 0u );
     }
     const std::string logged = log.stop();
@@ -470,7 +474,7 @@ TEST_F( VmmPassFailureTest, AHipErrorOnTheThreadOfTheCallerThrowsAndReturnsNoTic
     EXPECT_EQ( impl_->passesInWork(), 0u );
     ASSERT_EQ( hipStreamSynchronize( stream_ ), hipSuccess );
     EXPECT_EQ( residentCount( pages_ ), 0u );
-    EXPECT_EQ( impl_->failedRequestCount(), 0u );
+    EXPECT_EQ( failedRequests(), 0u );
 
     // The next pass completes and loads the tiles.
     ticket = pass( tiles_ );
