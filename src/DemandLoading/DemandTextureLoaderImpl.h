@@ -46,13 +46,42 @@ public:
     void abort() override;
     bool isAborted() const override;
 
-    // The functions that only this backend has
-    uint32_t createTexture(const std::string& filename, const TextureDescriptor& desc);
-    uint32_t createTextureFromMemory(const void* data, int width, int height,
-                                     int channels, const TextureDescriptor& desc);
+    // The functions that only this backend has. The public class does not have them: Arnold
+    // calls none of them. The tests of the loader call them here, through LoaderTestAccess.h.
+    //
+    // The two functions below register a texture and return its id, as createTexture() of an
+    // image source does: the first id is 0, and each new id is the last one plus 1. The pixels
+    // are not loaded until a launch requests them. Each of them throws std::invalid_argument
+    // for a wrong argument or a wrong descriptor, and std::runtime_error when
+    // Options::maxTextures textures exist. A call that throws registers nothing and uses no id.
+    // Each texture starts with EvictionPriority::Normal: see updateEvictionPriority().
+
+    /// Registers the image of a file. The call does not open the file: a file that cannot be
+    /// read fails later, when a launch requests the texture.
+    /// The texture has one mip level. In a build with OpenImageIO it has the mip levels of the file.
+    /// Throws std::invalid_argument for a file name that is empty or has a NUL character.
+    /// The same file name gets the id of the first call.
+    uint32_t createTexture(const std::string& filename,
+                           const TextureDescriptor& desc = TextureDescriptor());
+
+    /// Registers pixels in memory: 8 bits for each channel, 1 to 4 channels. The loader copies them.
+    /// The texture has one mip level.
+    /// Throws std::invalid_argument for no data and for a width, a height or a channel count
+    /// that is not valid.
+    uint32_t createTextureFromMemory(const void* data, int width, int height, int channels,
+                                     const TextureDescriptor& desc = TextureDescriptor());
+
+    /// Turns the eviction of Options::enableEviction on or off after the creation.
     void enableEviction(bool enable);
+    /// Changes the budget of Options::maxTextureBytes after the creation. 0 is no limit.
     void setMaxTextureMemory(size_t bytes);
+    /// The budget now, in bytes. 0 is no limit.
     size_t getMaxTextureMemory() const;
+
+    /// Changes the eviction priority of a texture.
+    /// Use this to adjust priorities based on camera distance, LOD importance, etc.
+    /// The descriptor has no field for the priority: this function is the one way to set it.
+    /// An id that no texture has is ignored. The loader logs the first one.
     void updateEvictionPriority(uint32_t texId, EvictionPriority priority);
 
 private:

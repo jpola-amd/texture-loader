@@ -6,6 +6,7 @@
 #include <gtest/gtest.h>
 #include <hip/hip_runtime.h>
 #include <DemandLoading/DemandTextureLoader.h>
+#include <DemandLoading/LoaderTestAccess.h>
 #include <DemandLoading/Logging.h>
 #include "SamplingTestSupport.h"
 
@@ -70,14 +71,21 @@ protected:
         
         ASSERT_NO_THROW(loader_ = std::make_unique<DemandTextureLoader>(options));
         ASSERT_NE(loader_, nullptr);
+        hardware_ = hardwareImpl(*loader_);
+        ASSERT_NE(hardware_, nullptr);
     }
     
     void TearDown() override {
+        hardware_ = nullptr;
         loader_.reset();
         HipTestFixture::TearDown();
     }
     
     std::unique_ptr<DemandTextureLoader> loader_;
+    /// The implementation behind loader_, for the functions that the public class does not have:
+    /// createTexture() of a file name, createTextureFromMemory(), the eviction controls and
+    /// updateEvictionPriority().
+    hardware::DemandTextureLoaderImpl* hardware_ = nullptr;
 };
 
 /// The typed context of the next launch of a hardware loader: launchPrepare(stream, block), and

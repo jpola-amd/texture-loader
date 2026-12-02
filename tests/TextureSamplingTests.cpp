@@ -1073,7 +1073,7 @@ TEST_F(TextureSamplingTest, PagingMapOrRequestPublishesSamplerOnlyWhileResident)
     EXPECT_EQ(requested, pending);
 
     // Unloading retires the published sampler with the texture.
-    loader_->unloadTextureTiles(handle);
+    loader_->unloadTexture(handle);
     loader_->launchPrepare(nullptr, block);
     ASSERT_EQ(hipDeviceSynchronize(), hipSuccess);
     ASSERT_TRUE(matches(block, Backend::HardwareTextures));
@@ -1217,7 +1217,7 @@ TEST_F(TextureSamplingTest, IdThatNoTextureHasReadsAsZeroAndResident) {
 
     // A registration that failed adds no id. The first id that is not registered is still 1.
     const float texel[4]{};
-    ASSERT_THROW(loader_->createTextureFromMemory(texel, 0, 1, 4), std::invalid_argument);
+    ASSERT_THROW(hardware_->createTextureFromMemory(texel, 0, 1, 4), std::invalid_argument);
     ASSERT_NO_FATAL_FAILURE(expectZeroAndResident("after a registration that failed", 1));
 
     uint32_t handle = InvalidTextureId;

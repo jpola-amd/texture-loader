@@ -6,6 +6,7 @@
 #include <gtest/gtest.h>
 #include <hip/hip_runtime.h>
 #include <DemandLoading/VmmDemandTextureLoader.h>
+#include <DemandLoading/LoaderTestAccess.h>
 #include <DemandLoading/vmm/DemandTextureLoaderImpl.h>
 #include <ImageSource/ImageSource.h>
 #include <algorithm>

@@ -126,7 +126,7 @@ class HardwareTicketTest : public LoaderTestFixture {
 protected:
     uint32_t createTexture() {
         const auto imageData = generateTestImage(8, 8, 4);
-        return loader_->createTextureFromMemory(imageData.data(), 8, 8, 4);
+        return hardware_->createTextureFromMemory(imageData.data(), 8, 8, 4);
     }
 
     // The launchPrepare() of a launch, and the requests that the launch records.
@@ -222,7 +222,7 @@ TEST_F(HardwareTicketTest, TheTotalIsNotMoreThanMaxRequests) {
     const auto imageData = generateTestImage(8, 8, 4);
     std::vector<uint32_t> ids;
     for (int i = 0; i < 3; ++i)
-        ids.push_back(loader.createTextureFromMemory(imageData.data(), 8, 8, 4));
+        ids.push_back(hardwareImpl(loader)->createTextureFromMemory(imageData.data(), 8, 8, 4));
 
     // The launch had three requests. Its list has room for two, and the device counted three.
     DeviceContextBlock block;
@@ -244,7 +244,7 @@ TEST_F(HardwareTicketTest, APassStartsNoThread) {
         GTEST_SKIP() << "the test cannot count the threads of the process on this platform";
 
     const auto source = std::make_shared<ThreadRecordingSource>();
-    const uint32_t first = loader_->createTexture(source);
+    const uint32_t first = loader_->createTexture(source, TextureDescriptor{});
     const uint32_t second = createTexture();
     const uint32_t third = createTexture();
     DeviceContextBlock block;

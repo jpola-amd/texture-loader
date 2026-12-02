@@ -100,6 +100,7 @@ set(TEXTURE_LOADER_HEADERS
     src/DemandLoading/vmm/RequestProcessor.h
     src/DemandLoading/DemandTextureLoaderImpl.h
     src/DemandLoading/LoaderImpl.h
+    src/DemandLoading/LoaderTestAccess.h
     src/DemandLoading/TicketImpl.h
 )
 

@@ -16,6 +16,16 @@ static_assert(sizeof(hip_demand::TextureObject) == sizeof(hipTextureObject_t),
               "TextureObject must be binary-compatible with hipTextureObject_t");
 
 namespace hip_demand {
+
+/// The eviction priority of a texture of the hardware backend. Not a name of the public header:
+/// see hardware::DemandTextureLoaderImpl::updateEvictionPriority().
+enum class EvictionPriority {
+    Normal = 0,    // Default - standard LRU eviction
+    Low = 1,       // Evict first (temporary/preview textures)
+    High = 2,      // Evict last (important textures)
+    KeepResident = 3  // Never evict (UI, hero textures)
+};
+
 namespace internal {
 
 /// Per-texture metadata stored on the host.

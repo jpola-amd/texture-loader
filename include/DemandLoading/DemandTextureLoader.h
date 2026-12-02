@@ -27,19 +27,6 @@ namespace internal {
 struct LoaderAccess;  // In the source tree. For the implementations and the tests of the loader.
 }
 
-// Forward declarations
-class TextureRegistry;
-class RequestBuffer;
-class ImageReader;
-
-// Eviction priority for textures
-enum class EvictionPriority {
-    Normal = 0,    // Default - standard LRU eviction
-    Low = 1,       // Evict first (temporary/preview textures)
-    High = 2,      // Evict last (important textures)
-    KeepResident = 3  // Never evict (UI, hero textures)
-};
-
 /// Options of the hardware backend. The VMM backend ignores them.
 struct HardwareOptions
 {
@@ -305,8 +292,7 @@ public:
     /// Throws std::invalid_argument for an Options::backend that is not Backend::HardwareTextures,
     /// and for a maxTextures or a maxRequests of 0. It throws them before its first HIP call.
     /// The loader does not examine Options::vmm.
-    /// Options::maxTextureBytes is the budget at the start: 0 is no limit. See
-    /// setMaxTextureMemory().
+    /// Options::maxTextureBytes is the budget of the textures: 0 is no limit.
     /// Throws std::runtime_error for a HIP error. A constructor that throws leaves no HIP resource
     /// and no thread.
     explicit DemandTextureLoader(const Options& options = Options());
@@ -316,23 +302,13 @@ public:
     DemandTextureLoader(const DemandTextureLoader&) = delete;
     DemandTextureLoader& operator=(const DemandTextureLoader&) = delete;
 
-    // The three functions below register a texture and return its id. The first id is 0, and each
-    // new id is the last one plus 1. The pixels are not loaded until a launch requests them.
-    // Each of them throws std::invalid_argument for a wrong argument or a wrong descriptor, and
-    // std::runtime_error when Options::maxTextures textures exist. A call that throws
-    // registers nothing and uses no id.
-    // Each texture starts with EvictionPriority::Normal: see updateEvictionPriority().
-
-    /// Registers the image of a file. The call does not open the file: a file that cannot be
-    /// read fails later, when a launch requests the texture.
-    /// The texture has one mip level. In a build with OpenImageIO it has the mip levels of the file.
-    /// Throws std::invalid_argument for a file name that is empty or has a NUL character.
-    uint32_t createTexture(const std::string& filename,
-                           const TextureDescriptor& desc = TextureDescriptor());
-
-    /// Registers an image source. The call opens the image, and it throws std::runtime_error
-    /// when the image does not open or when getHash() of the source throws.
-    /// Throws std::invalid_argument for no image source and for metadata that is not valid.
+    /// Registers an image source and returns the id of its texture. The first id is 0, and each
+    /// new id is the last one plus 1. The pixels are not loaded until a launch requests them.
+    /// The call opens the image, and it throws std::runtime_error when the image does not open
+    /// or when getHash() of the source throws.
+    /// Throws std::invalid_argument for no image source, for metadata that is not valid and for
+    /// a wrong descriptor, and std::runtime_error when Options::maxTextures textures exist. A
+    /// call that throws registers nothing and uses no id.
     /// The same source object, or a source with the same nonzero getHash(), gets the id of the
     /// first call.
     /// The texture has the mip levels of the image source, and the loader builds no other level.
@@ -340,16 +316,7 @@ public:
     /// gives a texture with that part. A source that names more levels than the full chain of its
     /// size gives the full chain.
     /// The ImageSource is retained for the lifetime of the texture.
-    uint32_t createTexture(std::shared_ptr<ImageSource> imageSource,
-                           const TextureDescriptor& desc = TextureDescriptor());
-
-    /// Registers pixels in memory: 8 bits for each channel, 1 to 4 channels. The loader copies them.
-    /// The texture has one mip level.
-    /// Throws std::invalid_argument for no data and for a width, a height or a channel count
-    /// that is not valid.
-    uint32_t createTextureFromMemory(const void* data,
-                                     int width, int height, int channels,
-                                     const TextureDescriptor& desc = TextureDescriptor());
+    uint32_t createTexture(std::shared_ptr<ImageSource> imageSource, const TextureDescriptor& desc);
 
     /// Prepares the next launch and fills the block. Give the block to the shaders, and after
     /// the launch to processRequests(). The block holds device pointers: it is valid for the
@@ -398,29 +365,12 @@ public:
     /// work: the loader reads them one after the other.
     Statistics getStatistics() const;
 
-    // Eviction control
-    void enableEviction(bool enable);
-    /// Changes the budget of Options::maxTextureBytes after the creation. 0 is no limit.
-    void setMaxTextureMemory(size_t bytes);
-    /// The budget now, in bytes. 0 is no limit.
-    size_t getMaxTextureMemory() const;
-    
-    /// Update the eviction priority for a texture dynamically.
-    /// Use this to adjust priorities based on camera distance, LOD importance, etc.
-    /// The descriptor has no field for the priority: this function is the one way to set it.
-    /// An id that no texture has is ignored. The loader logs the first one.
-    void updateEvictionPriority(uint32_t textureId, EvictionPriority priority);
-
     /// Frees the device memory of one texture, in the call. The texture stays registered and
     /// keeps its id. A launch that samples it requests it again.
     /// An id that no texture has is ignored, with no HIP call. The loader logs the first one.
     void unloadTexture(uint32_t textureId);
     /// unloadTexture() for each texture that is registered now.
     void unloadAll();
-
-    /// OptiX Toolkit-style name for unloadTexture(). Unlike the OptiX Toolkit, which defers the
-    /// unload to the next launchPrepare(), the texture is unloaded immediately.
-    void unloadTextureTiles(unsigned int textureId) { unloadTexture(textureId); }
 
     /// Abort all pending operations and halt the loader gracefully.
     /// After calling abort(), no new requests will be processed.
