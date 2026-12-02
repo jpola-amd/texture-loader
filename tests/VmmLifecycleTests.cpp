@@ -570,6 +570,226 @@ TEST_F( VmmLifecycleTest, UnloadAllNamesTheTexturesThatAreRegistered )
     EXPECT_EQ( impl_->pendingUnloadCount(), 3u );
 }
 
+// --- two ids of one image source ---
+
+// The pages belong to the image, and no id owns them. unloadTexture() of one id frees the pages of its image: no
+// page of the image is resident, for no id. The pages count one time. The other id requests them again, and the
+// loader reads them again. The record of each id stays loaded. The call does the same for the first id and for
+// the second one.
+TEST_F( VmmLifecycleTest, AnUnloadOfOneIdFreesThePagesOfBothAndTheOtherRequestsThemAgain )
+{
+    for( const bool unloadTheFirst : { true, false } )
+    {
+        SCOPED_TRACE( unloadTheFirst ? "unloadTexture() of the first id" : "unloadTexture() of the second id" );
+        createLoader( defaultOptions() );
+        const auto        image = tilesImage();
+        TextureDescriptor clamp{};
+        clamp.addressMode[0] = clamp.addressMode[1] = hipAddressModeClamp;
+
+        const uint32_t          first      = loader_->createTexture( image, TextureDescriptor{} );
+        const uint32_t          second     = loader_->createTexture( image, clamp );
+        const DeviceTextureInfo firstInfo  = loadTextureInfo( first );
+        const DeviceTextureInfo secondInfo = loadTextureInfo( second );
+        loadWholeTexture( firstInfo );
+        const std::vector<uint32_t> pages = texturePages( firstInfo );
+        ASSERT_EQ( pages, texturePages( secondInfo ) ) << "the two ids have the same pages";
+        ASSERT_EQ( pages.size(), 22u );
+        ASSERT_EQ( residentCount( pages ), 22u );
+        ASSERT_EQ( image->getNumTilesRead(), 21u );
+        // Another image, with its pages loaded.
+        const DeviceTextureInfo     other      = loadTexture( tilesImage() );
+        const std::vector<uint32_t> otherPages = texturePages( other );
+        ASSERT_EQ( impl_->physicalPageCount(), 44u );
+
+        const uint32_t           unloaded = unloadTheFirst ? first : second;
+        const uint32_t           kept     = unloadTheFirst ? second : first;
+        const DeviceTextureInfo& keptInfo = unloadTheFirst ? secondInfo : firstInfo;
+        loader_->unloadTexture( unloaded );
+        prepareLaunch();
+        EXPECT_EQ( residentCount( pages ), 0u ) << "no page of the image is resident, for no id";
+        EXPECT_EQ( residentCount( otherPages ), 22u ) << "the memory of the other image stays";
+        EXPECT_EQ( impl_->physicalPageCount(), 22u );
+        EXPECT_EQ( loader_->getStatistics().numUnloadedPages, 22u ) << "the pages of the image, one time";
+
+        // Both records stay loaded, and they are as before.
+        EXPECT_TRUE( isTextureLoaded( first ) );
+        EXPECT_TRUE( isTextureLoaded( second ) );
+        const DeviceTextureInfo firstAfter  = readTextureInfo( first );
+        const DeviceTextureInfo secondAfter = readTextureInfo( second );
+        EXPECT_EQ( std::memcmp( &firstAfter, &firstInfo, sizeof( firstInfo ) ), 0 );
+        EXPECT_EQ( std::memcmp( &secondAfter, &secondInfo, sizeof( secondInfo ) ), 0 );
+
+        // The id that was not unloaded requests the pages again: each page is a request, and the loader reads it
+        // again.
+        std::vector<uint32_t> resources = resourceIds( texturePages( keptInfo ) );
+        resources.push_back( textureInfoResourceId( kept ) );
+        EXPECT_EQ( requestResources( resources ).numTasksTotal(), 22 );
+        EXPECT_EQ( residentCount( pages ), 22u );
+        EXPECT_EQ( image->getNumTilesRead(), 42u );
+        EXPECT_EQ( image->mipTailReads().size(), 2u );
+        for( uint32_t level = 0; level < 3; ++level )
+        {
+            const DeviceMipLevel mip = keptInfo.getMipLevel( level );
+            for( uint32_t y = 0; y < mip.tilesY; ++y )
+                for( uint32_t x = 0; x < mip.tilesX; ++x )
+                    EXPECT_EQ( readPage( tilePageId( keptInfo, level, x, y ), 4 ), TestImage::tileMarker( level, x, y ) )
+                        << "level " << level << " tile " << x << ", " << y;
+        }
+        EXPECT_EQ( pageValue( keptInfo.mipTailPage, 128 * 128 ), 3 );
+
+        // The pages are resident for the id that was unloaded too.
+        EXPECT_EQ( requestResources( resourceIds( texturePages( readTextureInfo( unloaded ) ) ) ).numTasksTotal(), 0 );
+        EXPECT_EQ( impl_->physicalPageCount(), 44u );
+        EXPECT_EQ( loader_->getStatistics().numUnloadedPages, 22u );
+        EXPECT_EQ( image->numOpens(), 1u ) << "the loader opened the image again";
+    }
+}
+
+// Two ids of one image in the list of one launchPrepare(): each page goes one time, and counts one time. The same
+// for unloadAll().
+TEST_F( VmmLifecycleTest, TwoIdsOfOneImageInOneUnloadCountThePagesOneTime )
+{
+    createLoader( defaultOptions() );
+    const auto              image  = tilesImage();
+    const uint32_t          first  = loader_->createTexture( image, TextureDescriptor{} );
+    const uint32_t          second = loader_->createTexture( image, TextureDescriptor{} );
+    const DeviceTextureInfo info   = loadTextureInfo( first );
+    loadTextureInfo( second );
+    loadWholeTexture( info );
+    const std::vector<uint32_t> pages = texturePages( info );
+    ASSERT_EQ( residentCount( pages ), 22u );
+
+    loader_->unloadTexture( first );
+    loader_->unloadTexture( second );
+    EXPECT_EQ( impl_->pendingUnloadCount(), 2u );
+    prepareLaunch();
+    EXPECT_EQ( impl_->pendingUnloadCount(), 0u );
+    EXPECT_EQ( residentCount( pages ), 0u );
+    EXPECT_EQ( impl_->physicalPageCount(), 0u );
+    Statistics stats = loader_->getStatistics();
+    EXPECT_EQ( stats.numUnloadedPages, 22u ) << "each page of the image counts one time";
+    EXPECT_EQ( stats.residentTileBytes, 0u );
+
+    // The pages load again, and unloadAll() frees them one time too, with the pages of another image.
+    loadWholeTexture( info );
+    const std::vector<uint32_t> otherPages = texturePages( loadTexture( tilesImage() ) );
+    ASSERT_EQ( residentCount( pages ), 22u );
+    ASSERT_EQ( impl_->physicalPageCount(), 44u );
+    loader_->unloadAll();
+    EXPECT_EQ( impl_->pendingUnloadCount(), 3u );
+    prepareLaunch();
+    EXPECT_EQ( residentCount( pages ), 0u );
+    EXPECT_EQ( residentCount( otherPages ), 0u );
+    EXPECT_EQ( impl_->physicalPageCount(), 0u );
+    stats = loader_->getStatistics();
+    EXPECT_EQ( stats.numUnloadedPages, 66u );
+    EXPECT_TRUE( isTextureLoaded( first ) );
+    EXPECT_TRUE( isTextureLoaded( second ) );
+}
+
+// An unload removes no image: the image keeps its addresses, the result of its open and its cascade level, also
+// after each of its ids was unloaded. An id that is registered after that with the same image source is one more
+// id of the image. Its record has the pages of the records of before, the loader does not open the image again,
+// and the id takes no address. The tiles are not resident: the first request reads them again, for each id.
+// With VmmOptions::preloadTextures the launchPrepare() that loads the record of the new id loads the mip tail
+// again.
+TEST_F( VmmLifecycleTest, AnIdThatIsRegisteredAfterTheUnloadOfEachIdSharesTheImage )
+{
+    struct Case
+    {
+        const char* name;
+        bool        cascades;
+        bool        preload;
+    };
+    for( const Case& c : { Case{ "each level has its pages", false, false }, Case{ "with cascades", true, false },
+                           Case{ "with the preload", false, true } } )
+    {
+        SCOPED_TRACE( c.name );
+        Options options             = defaultOptions();
+        options.vmm.enableCascades  = c.cascades;
+        options.vmm.preloadTextures = c.preload;
+        createLoader( options );
+        const auto        image = tilesImage();
+        const uint32_t    a     = loader_->createTexture( image, TextureDescriptor{} );
+        const uint32_t    b     = loader_->createTexture( image, TextureDescriptor{} );
+        DeviceTextureInfo infoA = loadTextureInfo( a );
+        loadTextureInfo( b );
+        if( c.cascades )
+        {
+            // The image starts with its mip tail. The levels 1 and 2 get pages. The level 0 has none.
+            ASSERT_EQ( infoA.cascadeLevel, 3u );
+            requestResources( { cascadeResourceId( a, 1 ) } );
+            infoA = readTextureInfo( a );
+            ASSERT_EQ( infoA.cascadeLevel, 1u );
+        }
+        loadWholeTexture( infoA );
+        const std::vector<uint32_t> pages = texturePages( infoA );
+        const uint32_t              level = c.cascades ? 1 : 0;
+        ASSERT_EQ( pages.size(), c.cascades ? 6u : 22u );
+        ASSERT_EQ( residentCount( pages ), pages.size() );
+        const unsigned long long tilesRead = image->getNumTilesRead();
+        ASSERT_EQ( tilesRead, c.cascades ? 5u : 21u );
+        ASSERT_EQ( image->mipTailReads().size(), 1u );
+
+        // Each id of the image is unloaded.
+        loader_->unloadTexture( a );
+        loader_->unloadTexture( b );
+        prepareLaunch();
+        ASSERT_EQ( residentCount( pages ), 0u );
+        ASSERT_EQ( impl_->physicalPageCount(), 0u );
+
+        // A third id with the same object.
+        TextureDescriptor clamp{};
+        clamp.addressMode[0] = clamp.addressMode[1] = hipAddressModeClamp;
+
+        const uint32_t idC = loader_->createTexture( image, clamp );
+        EXPECT_EQ( idC, 2u );
+        EXPECT_EQ( impl_->sharedIdCount( idC ), 3u );
+        EXPECT_EQ( image.use_count(), 2 );
+        DeviceTextureInfo infoC{};
+        if( c.preload )
+        {
+            prepareLaunch();
+            ASSERT_TRUE( isTextureLoaded( idC ) );
+            infoC = readTextureInfo( idC );
+        }
+        else
+            infoC = loadTextureInfo( idC );
+        EXPECT_TRUE( haveTheSameImage( infoA, infoC ) ) << "the record of the new id has the pages of the image";
+        EXPECT_EQ( infoC.cascadeLevel, c.cascades ? 1u : 0u );
+        EXPECT_EQ( infoC.addressMode( 0 ), static_cast<uint32_t>( hipAddressModeClamp ) );
+        EXPECT_EQ( image->numOpens(), 1u ) << "the loader opened the image again";
+
+        // The tiles are not resident. The mip tail is resident again with the preload only.
+        const uint32_t tile = tilePageId( infoC, level, 1, 1 );
+        EXPECT_FALSE( isResident( tile ) );
+        EXPECT_EQ( isResident( infoC.mipTailPage ), c.preload );
+        EXPECT_EQ( image->mipTailReads().size(), c.preload ? 2u : 1u );
+        EXPECT_EQ( image->getNumTilesRead(), tilesRead );
+
+        // A request of the new id reads the tile again, one time. It is resident for each id of the image.
+        EXPECT_EQ( requestResources( { pageResourceId( tile ) } ).numTasksTotal(), 1 );
+        EXPECT_EQ( image->getNumTilesRead(), tilesRead + 1 );
+        EXPECT_EQ( readPage( tile, 4 ), TestImage::tileMarker( level, 1, 1 ) );
+        for( uint32_t id : { a, b, idC } )
+        {
+            const uint32_t page = tilePageId( readTextureInfo( id ), level, 1, 1 );
+            EXPECT_EQ( page, tile ) << "id " << id;
+            EXPECT_TRUE( isResident( page ) ) << "id " << id;
+        }
+        EXPECT_EQ( requestResources( { pageResourceId( tilePageId( infoA, level, 1, 1 ) ) } ).numTasksTotal(), 0 );
+
+        // The new id took no address: the next image gets its pages right after those of this image.
+        const uint32_t          next     = loader_->createTexture( tilesImage(), TextureDescriptor{} );
+        const DeviceTextureInfo nextInfo = loadTextureInfo( next );
+        if( c.cascades )
+            EXPECT_EQ( nextInfo.mipTailPage, 6u );
+        else
+            EXPECT_EQ( nextInfo.getMipLevel( 0 ).startPage, 22u );
+        EXPECT_EQ( loader_->getStatistics().numImageSources, 2u );
+    }
+}
+
 TEST_F( VmmLifecycleTest, APassIsInWorkUntilItsTicketIsComplete )
 {
     createLoader( defaultOptions() );
@@ -694,6 +914,48 @@ TEST_F( VmmLifecycleTest, AbortDoesNotWaitForAWorkerInARead )
     EXPECT_FALSE( isResident( first ) );
     EXPECT_FALSE( isResident( second ) );
     EXPECT_EQ( loader_->getStatistics().bytesTransferredToDevice, 0u );
+}
+
+// abort() takes no lock of an image record. Here a worker is held inside open() of an image, with the lock of that
+// open. The pass has the record of a second id of the same image too, so the other worker waits for that lock.
+// abort() returns while the first worker is in open(), and the ticket of the pass is complete.
+// A request that abort() ended is no failed open, and it stores no result. After abort() a worker starts no call
+// of an image source: the image has its one call of open().
+TEST_F( VmmLifecycleTest, AbortDoesNotWaitForAWorkerInAnOpen )
+{
+    createLoader( defaultOptions() );
+    const auto image = std::make_shared<GatedImage>( GatedImage::Call::Open, 1024, 1024, 11, TestImage::Pattern::Tiles );
+    const OpenGateAtExit openAtExit{ image };
+    const uint32_t       first  = loader_->createTexture( image, TextureDescriptor{} );
+    const uint32_t       second = loader_->createTexture( image, TextureDescriptor{} );
+
+    Ticket ticket = startPass( { textureInfoResourceId( first ), textureInfoResourceId( second ) } );
+    ASSERT_TRUE( image->waitForCalls( 1 ) ) << "no worker came to open()";
+    ASSERT_EQ( ticket.numTasksRemaining(), 2 );
+
+    // abort() returns while the worker is in open(), and the ticket of the pass is complete.
+    DetachedCall aborter( [loader = loader_.get()] { loader->abort(); } );
+    ASSERT_TRUE( aborter.finished() ) << "abort() waits for the worker in open()";
+    DetachedCall waiter( [ticket]() mutable { ticket.wait(); } );
+    ASSERT_TRUE( waiter.finished() ) << "the ticket of the pass does not complete";
+    EXPECT_EQ( ticket.numTasksTotal(), 2 );
+    EXPECT_EQ( ticket.numTasksRemaining(), 0 );
+    EXPECT_EQ( impl_->passesInWork(), 0u );
+    EXPECT_EQ( image->numWaitingCalls(), 1u ) << "two workers are inside open() of one image";
+
+    // open() returns. The worker stores no result and uploads nothing: no record is loaded, and no open failed.
+    image->openGate();
+    ASSERT_TRUE( image->waitForReturns( 1 ) );
+    ASSERT_EQ( hipStreamSynchronize( stream_ ), hipSuccess );
+    EXPECT_EQ( image->numOpens(), 1u ) << "a worker opened the image after abort()";
+    EXPECT_FALSE( isResourceResident( textureInfoResourceId( first ) ) );
+    EXPECT_FALSE( isResourceResident( textureInfoResourceId( second ) ) );
+    EXPECT_FALSE( readTextureInfo( first ).isLoaded() );
+    EXPECT_FALSE( readTextureInfo( second ).isLoaded() );
+    const Statistics stats = loader_->getStatistics();
+    EXPECT_EQ( stats.numFailedOpens, 0u );
+    EXPECT_EQ( stats.numFailedRequests, 0u );
+    EXPECT_EQ( stats.bytesTransferredToDevice, 0u );
 }
 
 TEST_F( VmmLifecycleTest, AbortDropsTheRequestsInTheQueue )

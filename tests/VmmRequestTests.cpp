@@ -171,18 +171,26 @@ TEST_F( VmmRequestTest, PassProcessesAtMostMaxRequests )
             EXPECT_EQ( readPage( tilePageId( info, 0, x, y ), 4 ), TestImage::tileMarker( 0, x, y ) );
 }
 
-TEST_F( VmmRequestTest, TexturesOfOneImageLoadTheirOwnPages )
+// The ids of one image source share the image: the two records have the same pages, and a tile has one read, one
+// page and one mapping. A tile that one id requested is resident for the other.
+// Before L16 the name of the test was TexturesOfOneImageLoadTheirOwnPages: each id had pages of its own.
+TEST_F( VmmRequestTest, TexturesOfOneImageShareTheirPages )
 {
     createLoader( defaultOptions() );
     const auto              image = tilesImage();
     const DeviceTextureInfo a     = loadTextureInfo( loader_->createTexture( image, TextureDescriptor{} ) );
     const DeviceTextureInfo b     = loadTextureInfo( loader_->createTexture( image, TextureDescriptor{} ) );
-    EXPECT_NE( a.getMipLevel( 0 ).startPage, b.getMipLevel( 0 ).startPage );
+    EXPECT_EQ( a.getMipLevel( 0 ).startPage, b.getMipLevel( 0 ).startPage );
+    EXPECT_TRUE( haveTheSameImage( a, b ) );
 
     EXPECT_EQ( loadTile( a, 0, 1, 1 ), TestImage::tileMarker( 0, 1, 1 ) );
+    EXPECT_TRUE( isResident( tilePageId( b, 0, 1, 1 ) ) ) << "the tile that the first id loaded is resident for the "
+                                                             "second";
+    EXPECT_EQ( requestResources( { pageResourceId( tilePageId( b, 0, 1, 1 ) ) } ).numTasksTotal(), 0 );
     EXPECT_EQ( loadTile( b, 0, 1, 1 ), TestImage::tileMarker( 0, 1, 1 ) );
-    EXPECT_EQ( image->getNumTilesRead(), 2u );
-    EXPECT_EQ( impl_->physicalPageCount(), 2u );
+    EXPECT_EQ( image->getNumTilesRead(), 1u );
+    EXPECT_EQ( impl_->physicalPageCount(), 1u );
+    EXPECT_EQ( impl_->pageAllocationCount(), 1u );
     EXPECT_FALSE( isResident( tilePageId( a, 0, 0, 0 ) ) );
 }
 

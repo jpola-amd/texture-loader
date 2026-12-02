@@ -7,6 +7,11 @@
 
 namespace hip_demand::vmm::test {
 
+// The size of the device record of a texture: 18 words. Arnold compiles the header into its shaders, so a change
+// of this size is a change of the device layout. The ids of one image source share the image with no change of
+// the record: the records of the ids hold the same page numbers.
+static_assert( sizeof( DeviceTextureInfo ) == 72, "the device record of a texture has 18 words of 4 bytes" );
+
 namespace {
 
 constexpr uint32_t pageBytes   = 64 * 1024;

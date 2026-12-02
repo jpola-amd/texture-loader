@@ -58,6 +58,7 @@ add_executable(texture_loader_tests
     VmmPassFailureTests.cpp
     VmmBlockTests.cpp
     VmmSamplerTests.cpp
+    VmmSharedImageTests.cpp
 )
 
 target_include_directories(texture_loader_tests

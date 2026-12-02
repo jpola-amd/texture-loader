@@ -267,6 +267,39 @@ float4 referenceOf( const ContractImage& image, const ContractLookup& lookup )
     return make_float4( channels[0], channels[1], channels[2], channels[3] );
 }
 
+// The sample that the image gives for a lookup at the center of a texel that can be outside 0 to 1, with the point
+// filter and one address mode on both axes: wrap or clamp.
+float4 referenceOutside( const ContractImage& image, const ContractLookup& lookup, hipTextureAddressMode addressMode )
+{
+    const uint32_t level  = static_cast<uint32_t>( std::lround( lookup.lod ) );
+    const int      width  = static_cast<int>( image.levelWidth( level ) );
+    const int      height = static_cast<int>( image.levelHeight( level ) );
+    int            x      = static_cast<int>( std::floor( lookup.u * static_cast<float>( width ) ) );
+    int            y      = static_cast<int>( std::floor( lookup.v * static_cast<float>( height ) ) );
+    if( addressMode == hipAddressModeWrap )
+    {
+        x = ( ( x % width ) + width ) % width;
+        y = ( ( y % height ) + height ) % height;
+    }
+    else
+    {
+        x = std::clamp( x, 0, width - 1 );
+        y = std::clamp( y, 0, height - 1 );
+    }
+    float channels[4];
+    for( uint32_t channel = 0; channel < 4; ++channel )
+        channels[channel] =
+            static_cast<float>( image.texel( level, static_cast<uint32_t>( x ), static_cast<uint32_t>( y ), channel ) ) / 255.0f;
+    return make_float4( channels[0], channels[1], channels[2], channels[3] );
+}
+
+// The largest difference of a channel of two samples.
+float largestDifference( const float4& a, const float4& b )
+{
+    return std::max( std::max( std::fabs( a.x - b.x ), std::fabs( a.y - b.y ) ),
+                     std::max( std::fabs( a.z - b.z ), std::fabs( a.w - b.w ) ) );
+}
+
 // A part of the lookups of a launch.
 struct Range
 {
@@ -833,6 +866,156 @@ TEST_P( LoaderContractTest, OneImageObjectGoesThroughBothBackends )
     ASSERT_NO_FATAL_FAILURE( endOf( a ) );
     ASSERT_NO_FATAL_FAILURE( endOf( b ) );
     EXPECT_EQ( image.use_count(), 1 );
+}
+
+// createTexture(): two calls with one image source, the same ImageSource object.
+// What holds for both backends:
+//  - The second call throws nothing, and the loader opens the image one time.
+//  - Statistics::numImageSources is 1.
+//  - A lookup through each returned id has the texels of the image.
+//  - The image is read as for one texture: the reads are those of a loader with one call and the same lookups.
+//  - unloadTexture() of one returned id frees the memory that both ids use: the next launch finds the lookups of
+//    both ids not resident and requests them, and then they have the texels of the image again.
+// What holds for the VMM backend, and for the hardware backend after its task (L17):
+//  - "VMM: each call returns a new id, also for the same image source": the second id is the first plus 1, and
+//    Statistics::numTextures is 2.
+//  - Each id samples with its own descriptor: at points outside 0 to 1, the id with the wrap mode and the id with
+//    the clamp mode are each equal to their host reference, and the two differ.
+// Hardware textures today: "the same source object [...] gets the id of the first call, and that texture keeps
+// its descriptor". So the second id is the first one, numTextures is 1, and the test does not state the lookups
+// outside 0 to 1. This branch goes when the hardware backend has the rule.
+TEST_P( LoaderContractTest, TwoCallsWithOneImageSource )
+{
+    const Backend backend = GetParam();
+    // The branch of the hardware backend, until L17.
+    const bool eachCallGivesANewId = backend == Backend::Vmm;
+    Client&    client              = makeClient( optionsOf( backend ) );
+    ASSERT_NE( client.loader, nullptr );
+    DemandTextureLoader&    loader = *client.loader;
+    const auto              image  = std::make_shared<ContractImage>( 256, 256, 161 );
+    const TextureDescriptor wrap   = pointDescriptor();
+    TextureDescriptor       clamp  = pointDescriptor();
+    clamp.addressMode[0]           = hipAddressModeClamp;
+    clamp.addressMode[1]           = hipAddressModeClamp;
+
+    uint32_t first  = InvalidTextureId;
+    uint32_t second = InvalidTextureId;
+    ASSERT_NO_THROW( first = loader.createTexture( image, wrap ) );
+    ASSERT_NO_THROW( second = loader.createTexture( image, clamp ) ) << "the second call with the same image source";
+    EXPECT_EQ( first, 0u );
+    EXPECT_EQ( second, eachCallGivesANewId ? first + 1 : first );
+    Statistics statistics = loader.getStatistics();
+    EXPECT_EQ( statistics.numTextures, eachCallGivesANewId ? 2u : 1u );
+    EXPECT_EQ( statistics.numImageSources, 1u );
+
+    // Texel centers through each returned id.
+    std::vector<ContractLookup> lookups;
+    const Range                 ofFirst  = append( lookups, texelCenters( first, *image ) );
+    const Range                 ofSecond = append( lookups, texelCenters( second, *image ) );
+    Launch                      loaded;
+    ASSERT_NO_FATAL_FAILURE( loadUntilResident( client, lookups, loaded ) );
+    EXPECT_TRUE( haveTheTexelsOf( *image, loaded.samples, lookups, ofFirst ) );
+    EXPECT_TRUE( haveTheTexelsOf( *image, loaded.samples, lookups, ofSecond ) );
+    EXPECT_EQ( image->opens(), 1u ) << "the loader opens the image one time";
+    statistics = loader.getStatistics();
+    EXPECT_EQ( statistics.numImageSources, 1u );
+    EXPECT_EQ( statistics.numFailedRequests, 0u );
+
+    // The image was read as for one texture. The control is a loader with one call, an image with the same
+    // texels, and the same lookups through its one id.
+    {
+        Client& control = makeClient( optionsOf( backend ) );
+        ASSERT_NE( control.loader, nullptr );
+        const auto controlImage = std::make_shared<ContractImage>( 256, 256, 161 );
+        uint32_t   controlId    = InvalidTextureId;
+        ASSERT_NO_THROW( controlId = control.loader->createTexture( controlImage, wrap ) );
+        std::vector<ContractLookup> controlLookups = texelCenters( controlId, *controlImage );
+        append( controlLookups, texelCenters( controlId, *controlImage ) );
+        Launch controlLoaded;
+        ASSERT_NO_FATAL_FAILURE( loadUntilResident( control, controlLookups, controlLoaded ) );
+        EXPECT_EQ( image->tileReads(), controlImage->tileReads() ) << "the tiles of the image were read two times";
+        EXPECT_EQ( image->wholeLevelZeroReads(), controlImage->wholeLevelZeroReads() );
+        const Statistics controlStatistics = control.loader->getStatistics();
+        EXPECT_EQ( statistics.bytesTransferredToDevice, controlStatistics.bytesTransferredToDevice );
+        EXPECT_EQ( statistics.residentTileBytes, controlStatistics.residentTileBytes );
+        EXPECT_EQ( statistics.residentTextureBytes, controlStatistics.residentTextureBytes );
+        EXPECT_EQ( statistics.virtualTextureBytes, controlStatistics.virtualTextureBytes );
+        ASSERT_NO_FATAL_FAILURE( endOf( control ) );
+    }
+
+    // unloadTexture() of one returned id: the memory that goes is that of both ids. The next launch finds the
+    // lookups of both ids not resident and requests them. Then the texels are right again. The same for the
+    // other id.
+    for( const uint32_t unloaded : { second, first } )
+    {
+        SCOPED_TRACE( testing::Message() << "unloadTexture() of the id " << unloaded );
+        loader.unloadTexture( unloaded );
+        Launch afterUnload;
+        ASSERT_NO_FATAL_FAILURE( launch( client, lookups, afterUnload ) );
+        EXPECT_EQ( residentCount( afterUnload.samples, ofFirst ), 0u ) << "a lookup of the first id is resident";
+        EXPECT_EQ( residentCount( afterUnload.samples, ofSecond ), 0u ) << "a lookup of the second id is resident";
+        EXPECT_GT( afterUnload.ticket.numTasksTotal(), 0 ) << "the launch requests the image again";
+        Launch reloaded;
+        ASSERT_NO_FATAL_FAILURE( loadUntilResident( client, lookups, reloaded ) );
+        EXPECT_TRUE( haveTheTexelsOf( *image, reloaded.samples, lookups, ofFirst ) );
+        EXPECT_TRUE( haveTheTexelsOf( *image, reloaded.samples, lookups, ofSecond ) );
+    }
+    statistics = loader.getStatistics();
+    EXPECT_EQ( statistics.numTextures, eachCallGivesANewId ? 2u : 1u ) << "both ids stay registered";
+    EXPECT_EQ( statistics.numImageSources, 1u );
+
+    // Each id samples with its own descriptor: points outside 0 to 1, at centers of texels of the levels 0 and 1.
+    if( eachCallGivesANewId )
+    {
+        EXPECT_EQ( image->opens(), 1u ) << "the loader opened the image again after an unload";
+        const std::pair<float, float> shifts[] = { { 1.0f, 0.0f }, { 0.0f, -1.0f }, { -2.0f, 1.0f }, { 3.0f, 2.0f } };
+        std::vector<ContractLookup>   outside;
+        for( const uint32_t level : { 0u, 1u } )
+        {
+            const uint32_t width  = image->levelWidth( level );
+            const uint32_t height = image->levelHeight( level );
+            for( const auto& [shiftU, shiftV] : shifts )
+            {
+                for( uint32_t j = 0; j < 6; ++j )
+                {
+                    for( uint32_t i = 0; i < 6; ++i )
+                    {
+                        const uint32_t x = ( 2 * i + 1 ) * width / 12;
+                        const uint32_t y = ( 2 * j + 1 ) * height / 12;
+                        outside.push_back( { 0, ( static_cast<float>( x ) + 0.5f ) / static_cast<float>( width ) + shiftU,
+                                             ( static_cast<float>( y ) + 0.5f ) / static_cast<float>( height ) + shiftV,
+                                             static_cast<float>( level ) } );
+                    }
+                }
+            }
+        }
+        // The same points through the id with the wrap mode, and then through the id with the clamp mode.
+        std::vector<ContractLookup> lookupsOutside;
+        for( const uint32_t id : { first, second } )
+        {
+            for( ContractLookup lookup : outside )
+            {
+                lookup.textureId = id;
+                lookupsOutside.push_back( lookup );
+            }
+        }
+        Launch sampled;
+        ASSERT_NO_FATAL_FAILURE( loadUntilResident( client, lookupsOutside, sampled ) );
+        size_t wrong = 0, different = 0;
+        for( size_t i = 0; i < outside.size(); ++i )
+        {
+            const float4          ofWrap      = referenceOutside( *image, outside[i], hipAddressModeWrap );
+            const float4          ofClamp     = referenceOutside( *image, outside[i], hipAddressModeClamp );
+            const ContractSample& wrapSample  = sampled.samples[i];
+            const ContractSample& clampSample = sampled.samples[outside.size() + i];
+            wrong += wrapSample.resident == 1 && largestDifference( wrapSample.value, ofWrap ) <= 1e-6f ? 0 : 1;
+            wrong += clampSample.resident == 1 && largestDifference( clampSample.value, ofClamp ) <= 1e-6f ? 0 : 1;
+            different += largestDifference( wrapSample.value, clampSample.value ) > 1e-3f ? 1 : 0;
+        }
+        EXPECT_EQ( wrong, 0u ) << "lookups that are not equal to the host reference of the address mode of their id";
+        EXPECT_GT( different, outside.size() / 2 ) << "the id with the wrap mode and the id with the clamp mode differ";
+    }
+    ASSERT_NO_FATAL_FAILURE( endOf( client ) );
 }
 
 // createTexture(): "The call can open the image, and it throws when that fails. A backend that opens the image

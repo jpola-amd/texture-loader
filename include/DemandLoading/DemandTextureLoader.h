@@ -185,6 +185,8 @@ struct Statistics
     /// Reads that the image source failed. What failed is resident and reads as zero.
     /// VMM: tiles and mip tails. Hardware textures: textures, 1 for each load of a texture whose
     /// read failed. The log of the loader has the failure one time for each texture.
+    /// VMM: a read that fails for a tile or a mip tail that the ids of one image source share
+    /// counts 1, and the log has it for each of these ids.
     size_t numFailedReads = 0;
     /// Requests that a thread of the loader left with another error: a HIP error or a limit.
     /// Such a request is not resident. The next launch requests it again, and it counts again.
@@ -345,13 +347,16 @@ class DemandTextureLoader
     /// The call can open the image, and it throws when that fails. A backend that opens the image
     /// later logs the failure one time and makes the texture empty: a lookup returns zero and
     /// says "resident".
-    /// VMM: each call returns a new id, also for the same image source. The call does not open
-    /// the image: the loader opens it when a launch first samples the texture, or in
-    /// launchPrepare() with VmmOptions::preloadTextures. An image does not open when open() of
-    /// the source throws, when the source is not open after it, or when its info is not one
-    /// that the loader serves. The texture is then empty until the loader is destroyed: no
-    /// launch requests it again, and the loader does not open the image again, also not after
-    /// unloadTexture(). See Statistics::numFailedOpens.
+    /// VMM: each call returns a new id, also for the same image source. The ids of one image
+    /// source share the image: the loader reads, copies and maps each tile and the mip tail one
+    /// time, and a tile that one id loaded is resident for the other. The same image source is
+    /// the same ImageSource object. getHash() has no part. The loader opens the image one time.
+    /// The call does not open the image: the loader opens it when a launch first samples one of
+    /// its textures, or in launchPrepare() with VmmOptions::preloadTextures. An image does not
+    /// open when open() of the source throws, when the source is not open after it, or when its
+    /// info is not one that the loader serves. Each texture of the image is then empty until
+    /// the loader is destroyed: no launch requests it again, and the loader does not open the
+    /// image again, also not after unloadTexture(). See Statistics::numFailedOpens.
     /// Hardware textures: the same source object, or a source with the same nonzero getHash(),
     /// gets the id of the first call, and that texture keeps its descriptor. The call opens the
     /// image. It throws std::runtime_error when the image does not open or when getHash() of the
@@ -409,7 +414,9 @@ class DemandTextureLoader
     /// VMM: the call makes no HIP call. The next launchPrepare() clears the residence on the
     /// device and frees the memory. While a ticket is not complete, the unload waits for a later
     /// launchPrepare(). The metadata of the texture stays loaded.
-    /// The call unloads the texture of this id only.
+    /// Hardware textures: the call unloads the texture of this id only.
+    /// VMM: with two ids of one image source, the memory that goes is that of both ids. The other
+    /// id requests it again. The memory of each other image source stays.
     /// An id that no texture has is ignored, with no HIP call. The loader logs the first one.
     /// Complete the ticket of the last pass before the launchPrepare() that follows, and have no
     /// launch in work that samples the textures of this loader.
