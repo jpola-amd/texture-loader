@@ -11,9 +11,9 @@
 /// std::bad_alloc leaves each function as it is: the loader does not change it into another type.
 
 #include "DemandLoading/DeviceContext.h"
-#include "DemandLoading/Ticket.h"
 #include <string>
 #include <memory>
+#include <utility>
 #include <vector>
 #include <cstddef>
 #include <cstdint>
@@ -21,6 +21,7 @@
 namespace hip_demand {
 
 class ImageSource;  // Forward declaration
+class TicketImpl;   // In the source tree.
 
 // Forward declarations
 class TextureRegistry;
@@ -179,6 +180,31 @@ inline bool operator!=( const TextureDescriptor& a, const TextureDescriptor& b )
 /// The loader gives this id to no texture. createTexture() never returns it.
 inline constexpr uint32_t InvalidTextureId = UINT32_MAX;
 
+/// The state of one request pass. A copy shares the state.
+/// A ticket with no pass has both counts at 0, and wait() returns at once.
+class Ticket
+{
+  public:
+    Ticket() = default;
+
+    /// The number of requests of the pass. 0: the launch asked for nothing.
+    /// -1 while the pass does not know the number yet (VMM).
+    int numTasksTotal() const;
+    /// The number of requests that are not done. 0: the ticket is complete.
+    int numTasksRemaining() const;
+    /// Waits until the pass is complete. With an event, it then records the event on the stream
+    /// of the pass. A ticket with no pass records nothing.
+    void wait( hipEvent_t* event = nullptr );
+
+  private:
+    std::shared_ptr<TicketImpl> impl_;
+    friend class TicketImpl;
+    explicit Ticket( std::shared_ptr<TicketImpl> impl )
+        : impl_( std::move( impl ) )
+    {
+    }
+};
+
 class DemandTextureLoader {
 public:
     /// Creates the loader on the HIP device that is current.
@@ -260,14 +286,6 @@ public:
     ///    is not resident, and the next launch requests it again.
     /// After abort() the call returns 0, and the loader does not examine the block.
     size_t processRequests(hipStream_t stream, const DeviceContextBlock& block);
-
-    /// Processes the texture requests on a background thread, and returns a Ticket for the wait.
-    /// deviceContext is the context of the block of the launch: deviceContext(block) of
-    /// DeviceContext.h. This function has no block to refuse: compare the block with matches()
-    /// before the call.
-    /// Throws std::runtime_error for a HIP error on the thread of the caller. An error on the
-    /// background thread goes to the log of the loader.
-    Ticket processRequestsAsync(hipStream_t stream, const DeviceContext& deviceContext);
 
     // Statistics
     size_t getResidentTextureCount() const;

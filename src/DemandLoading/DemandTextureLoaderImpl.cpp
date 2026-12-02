@@ -9,7 +9,6 @@
 #include "Internal/ImageData.h"
 
 #include <DemandLoading/Logging.h>
-#include <DemandLoading/Ticket.h>
 #include <ImageSource/ImageSource.h>
 #include <ImageSource/TextureInfo.h>
 
@@ -146,7 +145,6 @@ void DemandTextureLoader::Impl::initialize() {
 
     check(hipCalls_.call(HipOperation::GetDevice, [&] { return hipGetDevice(&device_); }), "hipGetDevice");
     deviceKnown_ = true;
-    check(hipStreamCreateWithFlags(&requestCopyStream_, hipStreamNonBlocking), "hipStreamCreateWithFlags");
 
     check(hipCalls_.call(HipOperation::DeviceAllocation, [&] {
         return hipMalloc(&deviceContext_.requests, options_.maxRequests * sizeof(uint32_t));
@@ -219,25 +217,13 @@ void DemandTextureLoader::Impl::initialize() {
     }
     threadPool_ = std::make_unique<internal::ThreadPool>(numThreads);
     logMessage(LogLevel::Debug, "Impl: created thread pool with %u threads", threadPool_->size());
-
-    // Create pinned memory pool for async request processing
-    pinnedMemoryPool_ = std::make_unique<internal::PinnedMemoryPool>(4);
-
-    // Create HIP event pool for async operations (pre-allocate 4 events)
-    hipEventPool_ = std::make_unique<internal::HipEventPool>(4);
     // deviceContext_.maxTextures stays 0 here. launchContext() writes the limit of the ids into its copy.
     deviceContext_.maxRequests = options_.maxRequests;
 }
 
 DemandTextureLoader::Impl::~Impl() {
-    // Ensure any async request-processing tasks complete before we start tearing down
-    // resources they might touch (e.g., mutex_, textures_, options_, logging).
-    // Use seq_cst to establish a total order with the check in processRequestsAsync.
-    destroying_.store(true, std::memory_order_seq_cst);
-    {
-        std::unique_lock<std::mutex> lock(asyncMutex_);
-        asyncCv_.wait(lock, [&] { return inFlightAsync_.load(std::memory_order_acquire) == 0; });
-    }
+    // The request pass does its work in the call of processRequests(), and its ticket is complete
+    // when that call returns. So no pass is in work here: the destructor waits for none.
     releaseResources();
 }
 
@@ -255,17 +241,6 @@ void DemandTextureLoader::Impl::releaseResources() noexcept {
 
         // Destroy thread pool first - ensures all loading tasks complete
         threadPool_.reset();
-
-        // Destroy pinned memory pool
-        pinnedMemoryPool_.reset();
-
-        // Destroy HIP event pool
-        hipEventPool_.reset();
-
-        if (requestCopyStream_) {
-            warn(hipStreamDestroy(requestCopyStream_), "hipStreamDestroy");
-            requestCopyStream_ = nullptr;
-        }
 
         unloadAll();
     } catch (const std::exception& e) {
@@ -298,15 +273,6 @@ void DemandTextureLoader::Impl::releaseResources() noexcept {
     freeDevice(d_requestStats_, "hipFree(requestStats)");
     deviceContext_ = DeviceContext{};
     d_requestStats_ = nullptr;
-}
-
-// AsyncGuard destructor
-DemandTextureLoader::Impl::AsyncGuard::~AsyncGuard() {
-    if (!committed) {
-        self->inFlightAsync_.fetch_sub(1, std::memory_order_acq_rel);
-        std::lock_guard<std::mutex> lock(self->asyncMutex_);
-        self->asyncCv_.notify_all();
-    }
 }
 
 // -----------------------------------------------------------------------------
@@ -701,148 +667,14 @@ size_t DemandTextureLoader::Impl::processRequests(hipStream_t stream, const Devi
     }
 
     requestCount = std::min(requestCount, copyCount);
-    return processRequestsHost(requestCount, h_requests_, true);
+    return processRequestsHost(requestCount, h_requests_);
 }
 
-Ticket DemandTextureLoader::Impl::processRequestsAsync(hipStream_t stream, const DeviceContext& deviceContext) {
-    // Increment in-flight counter FIRST to prevent race with destructor.
-    inFlightAsync_.fetch_add(1, std::memory_order_seq_cst);
-
-    // RAII guard to decrement inFlightAsync_ on any early return
-    AsyncGuard asyncGuard{this};
-
-    if (destroying_.load(std::memory_order_seq_cst)) {
-        return Ticket{};
-    }
-
-    // Early exit if aborted
-    if (aborted_.load(std::memory_order_acquire)) {
-        return Ticket{};
-    }
-
-    // Acquire pinned buffers from pool (reuses existing allocations when possible)
-    const size_t requestsBufferSize = options_.maxRequests * sizeof(uint32_t);
-    auto statsBuffer = pinnedMemoryPool_->acquire(sizeof(RequestStats));
-    auto requestsBuffer = pinnedMemoryPool_->acquire(requestsBufferSize);
-    if (!statsBuffer || !requestsBuffer)
-        throw std::runtime_error("hip_demand: processRequestsAsync: hipHostMalloc of the request buffers failed");
-    auto* statsPinned = statsBuffer.as<RequestStats>();
-    auto* requestsPinned = requestsBuffer.as<uint32_t>();
-
-    statsPinned->count = 0;
-    statsPinned->overflow = 0;
-
-    const uint32_t copyCount = std::min<uint32_t>(options_.maxRequests, deviceContext.maxRequests);
-
-    // A HIP call on the thread of the caller that fails throws. The events go back to their pool first.
-    hipEvent_t depsReady = nullptr;
-    hipEvent_t copyDone = nullptr;
-    const auto check = [&](hipError_t error, const char* step) {
-        if (error == hipSuccess)
-            return;
-        hipEventPool_->release(depsReady);
-        hipEventPool_->release(copyDone);
-        throw std::runtime_error(hipFailureText("processRequestsAsync", step, error));
-    };
-
-    // Acquire HIP events from pool (avoids expensive hipEventCreate calls)
-    depsReady = hipEventPool_->acquire();
-    if (!depsReady)
-        throw std::runtime_error("hip_demand: processRequestsAsync: hipEventCreateWithFlags failed");
-    check(hipEventRecord(depsReady, stream), "hipEventRecord");
-
-    hipStream_t copyStream = requestCopyStream_ ? requestCopyStream_ : stream;
-    if (copyStream != stream)
-        check(hipStreamWaitEvent(copyStream, depsReady, 0), "hipStreamWaitEvent");
-
-    check(hipMemcpyAsync(&statsPinned->count, deviceContext.requestCount, sizeof(uint32_t),
-                         hipMemcpyDeviceToHost, copyStream), "hipMemcpyAsync(requestCount)");
-
-    check(hipMemcpyAsync(&statsPinned->overflow, deviceContext.requestOverflow, sizeof(uint32_t),
-                         hipMemcpyDeviceToHost, copyStream), "hipMemcpyAsync(requestOverflow)");
-
-    check(hipMemcpyAsync(requestsPinned, deviceContext.requests,
-                         copyCount * sizeof(uint32_t),
-                         hipMemcpyDeviceToHost, copyStream), "hipMemcpyAsync(requests)");
-
-    copyDone = hipEventPool_->acquire();
-    if (!copyDone) {
-        hipEventPool_->release(depsReady);
-        throw std::runtime_error("hip_demand: processRequestsAsync: hipEventCreateWithFlags failed");
-    }
-    check(hipEventRecord(copyDone, copyStream), "hipEventRecord");
-
-    // Bundle resources into a single shared allocation to reduce overhead
-    struct AsyncResources {
-        internal::PinnedMemoryPool::BufferHandle statsBuffer;
-        internal::PinnedMemoryPool::BufferHandle requestsBuffer;
-        AsyncResources(internal::PinnedMemoryPool::BufferHandle&& s, 
-                       internal::PinnedMemoryPool::BufferHandle&& r)
-            : statsBuffer(std::move(s)), requestsBuffer(std::move(r)) {}
-    };
-    auto resources = std::make_shared<AsyncResources>(std::move(statsBuffer), std::move(requestsBuffer));
-
-    // Capture event pool pointer for returning events
-    auto* eventPool = hipEventPool_.get();
-
-    auto task = [this, eventPool, depsReady, copyDone, copyCount, resources]() {
-        struct InFlightGuard {
-            DemandTextureLoader::Impl* self;
-            ~InFlightGuard() {
-                self->inFlightAsync_.fetch_sub(1, std::memory_order_acq_rel);
-                std::lock_guard<std::mutex> lock(self->asyncMutex_);
-                self->asyncCv_.notify_all();
-            }
-        } guard{this};
-
-        // Always clean up HIP events - return to pool
-        HIP_CHECK(hipEventSynchronize(copyDone));
-        eventPool->release(copyDone);
-        eventPool->release(depsReady);
-
-        // Check if we're being destroyed - if so, skip processing
-        if (destroying_.load(std::memory_order_acquire)) {
-            return;
-        }
-
-        auto* statsPinned = resources->statsBuffer.as<RequestStats>();
-        auto* requestsPinned = resources->requestsBuffer.as<uint32_t>();
-
-        uint32_t requestCount = statsPinned->count;
-        uint32_t overflow = statsPinned->overflow;
-        lastRequestOverflow_.store(overflow != 0, std::memory_order_release);
-        lastRequestCount_.store(static_cast<size_t>(requestCount), std::memory_order_release);
-        if (overflow) {
-            logMessage(LogLevel::Warn, "processRequestsAsync: overflow flagged (count=%u, cap=%zu)", requestCount, static_cast<size_t>(options_.maxRequests));
-        }
-        if (requestCount == 0) {
-            return;
-        }
-
-        requestCount = std::min(requestCount, copyCount);
-        // This is a thread of the loader: an error here cannot reach the caller of the pass. The
-        // load of each texture logs its own failure. What is left goes to the log here.
-        try {
-            processRequestsHost(requestCount, requestsPinned, false);
-        } catch (const std::exception& e) {
-            logMessage(LogLevel::Error, "processRequestsAsync: the request pass failed: %s", e.what());
-        } catch (...) {
-            logMessage(LogLevel::Error, "processRequestsAsync: the request pass failed with an exception that is no std::exception");
-        }
-    };
-
-    // Mark guard as committed - the task will handle decrementing inFlightAsync_
-    asyncGuard.committed = true;
-
-    auto impl = createTicketImpl(std::move(task), stream);
-    return Ticket(std::move(impl));
-}
-
-// Loads the textures of the requests. callerThread says that the thread is that of the client: an
-// error of a load on that thread throws. A load on a thread of the loader cannot reach the client:
-// its error goes to the log, one time for each texture, and the pass goes on.
-size_t DemandTextureLoader::Impl::processRequestsHost(uint32_t requestCount, const uint32_t* requests,
-                                                      bool callerThread) {
+// Loads the textures of the requests, on the thread of the client or on the threads of the pool.
+// The thread of this call is that of the client: an error of a load on that thread throws. A load
+// on a thread of the loader cannot reach the client: its error goes to the log, one time for each
+// texture, and the pass goes on.
+size_t DemandTextureLoader::Impl::processRequestsHost(uint32_t requestCount, const uint32_t* requests) {
     // Deduplicate requests and gather texture info under lock
     std::unordered_set<uint32_t> uniqueRequests;
     std::vector<uint32_t> toLoad;
@@ -914,9 +746,7 @@ size_t DemandTextureLoader::Impl::processRequestsHost(uint32_t requestCount, con
     if (toLoad.size() == 1 || !threadPool_) {
         // Single texture or no pool - load directly, on the thread of this call
         for (uint32_t texId : toLoad) {
-            if (!callerThread) {
-                loadOnLoaderThread(texId);
-            } else if (loadTexture(texId)) {
+            if (loadTexture(texId)) {
                 loaded.fetch_add(1, std::memory_order_relaxed);
             }
         }
@@ -1552,25 +1382,9 @@ void DemandTextureLoader::Impl::abort() {
     
     logMessage(LogLevel::Info, "abort: halting all operations");
     
-    // Wait for all in-flight async operations to complete
-    {
-        std::unique_lock<std::mutex> lock(asyncMutex_);
-        asyncCv_.wait(lock, [&] { return inFlightAsync_.load(std::memory_order_acquire) == 0; });
-    }
-    
     // Stop thread pool from accepting new work and wait for current tasks
     if (threadPool_) {
         threadPool_.reset();
-    }
-    
-    // Release pinned memory pool (frees all pooled pinned buffers)
-    if (pinnedMemoryPool_) {
-        pinnedMemoryPool_.reset();
-    }
-    
-    // Release HIP event pool (destroys all pooled events)
-    if (hipEventPool_) {
-        hipEventPool_.reset();
     }
     
     // Unload all textures to free GPU resources

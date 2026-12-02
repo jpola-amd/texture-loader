@@ -2,7 +2,6 @@
 // Unit tests for Ticket
 
 #include "TestUtils.h"
-#include <DemandLoading/Ticket.h>
 
 #include <chrono>
 #include <thread>
@@ -16,7 +15,7 @@ namespace test {
 
 TEST(TicketTest, DefaultConstruction) {
     Ticket ticket;
-    // Default ticket should report -1 for "not started"
+    // A ticket with no pass has both counts at 0.
     EXPECT_EQ(ticket.numTasksTotal(), 0);
     EXPECT_EQ(ticket.numTasksRemaining(), 0);
 }

@@ -5,7 +5,7 @@
 #include "VmmLoaderTestUtils.h"
 #include <DemandLoading/DemandTextureLoader.h>
 #include <DemandLoading/DeviceContextBlock.h>
-#include <DemandLoading/vmm/TicketImpl.h>
+#include <DemandLoading/TicketImpl.h>
 #include <cstddef>
 #include <stdexcept>
 #include <string>

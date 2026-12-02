@@ -23,25 +23,8 @@ namespace hip_demand::vmm {
 //    values for it.
 // The texture has the mip levels of its image source. The loader builds no level.
 
-// Declared here, so that the names in Ticket mean this class also where hip_demand::TicketImpl of Ticket.h is visible.
-class TicketImpl;
-
-class Ticket
-{
-  public:
-    Ticket() {}
-    int  numTasksTotal() const;
-    int  numTasksRemaining() const;
-    void wait( hipEvent_t* event = nullptr );
-
-  private:
-    std::shared_ptr<TicketImpl> impl_;
-    friend class TicketImpl;
-    Ticket( std::shared_ptr<TicketImpl>&& impl )
-        : impl_( std::move( impl ) )
-    {
-    }
-};
+// The ticket of a request pass is hip_demand::Ticket of DemandTextureLoader.h, for this loader and for the hardware
+// loader. Both counts of the ticket are -1 from processRequests() until the stream reaches the pass.
 
 // The options of this loader are hip_demand::Options of DemandTextureLoader.h, for this loader and for the hardware
 // loader. This loader takes options with Options::backend = Backend::Vmm. The default tag is the hardware backend, so

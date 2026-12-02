@@ -1,15 +1,19 @@
 #pragma once
 
-#include "../Internal/HipCheck.h"
-#include <DemandLoading/VmmDemandTextureLoader.h>
+// The one implementation of hip_demand::Ticket, for both loaders. This header is not installed.
+
+#include "Internal/HipCheck.h"
+#include <DemandLoading/DemandTextureLoader.h>
 #include <cassert>
 #include <condition_variable>
-#include <exception>
+#include <memory>
 #include <mutex>
 #include <utility>
 
-namespace hip_demand::vmm {
+namespace hip_demand {
 
+// The state of one request pass, which each copy of its Ticket shares. The pass counts its requests here: the VMM
+// loader counts them down as its workers end them.
 class TicketImpl
 {
   public:
@@ -126,4 +130,4 @@ class TicketImpl
     std::condition_variable isDone_;
 };
 
-}  // namespace hip_demand::vmm
+}  // namespace hip_demand

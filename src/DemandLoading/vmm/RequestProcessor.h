@@ -1,8 +1,8 @@
 #pragma once
 
 #include "../Internal/Utils.h"
+#include "../TicketImpl.h"
 #include "HipEventPool.h"
-#include "TicketImpl.h"
 #include <algorithm>
 #include <atomic>
 #include <condition_variable>

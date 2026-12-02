@@ -75,7 +75,6 @@ set(TEXTURE_LOADER_SOURCES
     src/DemandLoading/vmm/DemandTextureLoaderImpl.cpp
     src/DemandLoading/vmm/PageSystem.cpp
     src/DemandLoading/vmm/RequestProcessor.cpp
-    src/DemandLoading/vmm/Ticket.cpp
     src/DemandLoading/DemandTextureLoader.cpp
     src/DemandLoading/DemandTextureLoaderImpl.cpp
     src/DemandLoading/Ticket.cpp
@@ -101,8 +100,8 @@ set(TEXTURE_LOADER_HEADERS
     src/DemandLoading/vmm/PageSystem.h
     src/DemandLoading/vmm/PinnedUploadPool.h
     src/DemandLoading/vmm/RequestProcessor.h
-    src/DemandLoading/vmm/TicketImpl.h
     src/DemandLoading/DemandTextureLoaderImpl.h
+    src/DemandLoading/TicketImpl.h
 )
 
 hip_add_executable(

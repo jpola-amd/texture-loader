@@ -39,10 +39,6 @@ size_t DemandTextureLoader::processRequests(hipStream_t stream, const DeviceCont
     return impl_->processRequests(stream, block);
 }
 
-Ticket DemandTextureLoader::processRequestsAsync(hipStream_t stream, const DeviceContext& deviceContext) {
-    return impl_->processRequestsAsync(stream, deviceContext);
-}
-
 size_t DemandTextureLoader::getResidentTextureCount() const {
     return impl_->getResidentTextureCount();
 }
