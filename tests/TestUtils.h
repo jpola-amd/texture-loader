@@ -48,12 +48,24 @@ protected:
     }
     
     void TearDown() override {
-        if (initialized_)
+        if (initialized_ && resetsDevice_)
             EXPECT_EQ(hipDeviceReset(), hipSuccess) << "Failed to reset device";
     }
 
     int device_ = 0;
     bool initialized_ = false;
+    /// False for a fixture whose tests leave an aborted loader alive: see NoDeviceReset.
+    bool resetsDevice_ = true;
+};
+
+/// A fixture of the hardware loader for the tests that abort a loader. An aborted loader is not
+/// destroyed: it stays alive with its device memory and its threads. So the fixture does not reset
+/// the device at its end. Give the suite a name that starts with "VmmRun": it then runs with the
+/// tests of the VMM loader ("--gtest_filter=Vmm*"), and no test of that run resets the device.
+template <class Fixture>
+class NoDeviceReset : public Fixture {
+protected:
+    NoDeviceReset() { this->resetsDevice_ = false; }
 };
 
 /// Test fixture with a DemandTextureLoader instance

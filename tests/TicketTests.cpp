@@ -288,6 +288,7 @@ TEST_F(HardwareTicketTest, APassStartsNoThread) {
 // and makes no HIP call, also for a ticket that was complete before abort(), and for each copy.
 // Each ticket of the hardware loader is complete when processRequests() returns.
 // RecordDetector says whether a record came to an event.
+// The tests that abort the loader are in the suite VmmRunHardwareTicketTest: see NoDeviceReset.
 
 // A ticket with no pass records nothing: wait( &event ) makes no HIP call.
 TEST_F(HardwareTicketTest, ATicketWithNoPassRecordsNothing) {
@@ -386,7 +387,10 @@ TEST_F(HardwareTicketTest, ATicketAndItsCopyLiveLongerThanTheirLoader) {
     EXPECT_EQ(hipStreamDestroy(stream), hipSuccess);
 }
 
-TEST_F(HardwareTicketTest, AfterAbortACompleteTicketAndItsCopyRecordNothing) {
+// The fixture of the ticket tests, for the tests that abort the loader: see NoDeviceReset.
+class VmmRunHardwareTicketTest : public NoDeviceReset<HardwareTicketTest> {};
+
+TEST_F(VmmRunHardwareTicketTest, AfterAbortACompleteTicketAndItsCopyRecordNothing) {
     Ticket ticket = completePass();
     ticket.wait();
     Ticket copy = ticket;
@@ -414,7 +418,7 @@ TEST_F(HardwareTicketTest, AfterAbortACompleteTicketAndItsCopyRecordNothing) {
 }
 
 // Thread A calls abort(). Then thread B waits with an event, on a complete ticket and on its copy.
-TEST_F(HardwareTicketTest, AfterAbortAWaitOnAnotherThreadRecordsNothing) {
+TEST_F(VmmRunHardwareTicketTest, AfterAbortAWaitOnAnotherThreadRecordsNothing) {
     Ticket ticket = completePass();
     Ticket copy = ticket;
 
@@ -437,7 +441,7 @@ TEST_F(HardwareTicketTest, AfterAbortAWaitOnAnotherThreadRecordsNothing) {
 // work when abort() comes can record its event. abort() does not wait for that thread. A hook holds
 // thread A between its read of the abort state and its record. abort() returns while thread A is
 // held: wait() holds no lock there that abort() takes.
-TEST_F(HardwareTicketTest, AbortReturnsWhileAWaiterIsHeldBeforeItsRecord) {
+TEST_F(VmmRunHardwareTicketTest, AbortReturnsWhileAWaiterIsHeldBeforeItsRecord) {
     Ticket ticket = completePass();
 
     const auto hold = std::make_shared<HoldPoint>();

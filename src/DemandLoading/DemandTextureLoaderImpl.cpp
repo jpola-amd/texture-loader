@@ -226,6 +226,8 @@ void DemandTextureLoaderImpl::initialize() {
 DemandTextureLoaderImpl::~DemandTextureLoaderImpl() {
     // The request pass does its work in the call of processRequests(), and its ticket is complete
     // when that call returns. So no pass is in work here: the destructor waits for none.
+    // The one loader class does not destroy an aborted implementation: this destructor joins the
+    // threads of the pool and makes HIP calls, and after a GPU fault neither can have an end.
     releaseResources();
 }
 
@@ -244,7 +246,11 @@ void DemandTextureLoaderImpl::releaseResources() noexcept {
         // Destroy thread pool first - ensures all loading tasks complete
         threadPool_.reset();
 
-        unloadAll();
+        // Not unloadAll(): that function does nothing for an aborted loader, and this function
+        // frees each texture in each state of the loader.
+        std::lock_guard<std::mutex> lock(mutex_);
+        for (uint32_t i = 0; i < nextTextureId_; ++i)
+            destroyTexture(i);
     } catch (const std::exception& e) {
         logMessage(LogLevel::Error, "Loader teardown: %s", e.what());
     } catch (...) {
@@ -601,6 +607,10 @@ DeviceContext DemandTextureLoaderImpl::launchContext() const {
 }
 
 void DemandTextureLoaderImpl::launchPrepare(hipStream_t stream, DeviceContextBlock& block) {
+    // An aborted loader makes no HIP call and leaves the block as it is. The read comes before the
+    // lock of the loader: a thread can hold that lock inside a HIP call that has no end.
+    if (aborted_.load(std::memory_order_acquire))
+        return;
     queueLaunchUploads(stream);
     // The one place that writes the number of registered textures for the device: the context in
     // the block has the number of this moment. A block of before does not follow a registration.
@@ -1319,6 +1329,10 @@ void DemandTextureLoaderImpl::evictIfNeeded(size_t requiredMemory) {
 }
 
 void DemandTextureLoaderImpl::unloadTexture(uint32_t texId) {
+    // An aborted loader frees nothing and makes no HIP call. The read comes before the lock, as in
+    // launchPrepare().
+    if (aborted_.load(std::memory_order_acquire))
+        return;
     std::lock_guard<std::mutex> lock(mutex_);
     if (texId >= nextTextureId_) {
         // No texture has this id. The call does nothing and makes no HIP call. The loader logs
@@ -1332,6 +1346,9 @@ void DemandTextureLoaderImpl::unloadTexture(uint32_t texId) {
 }
 
 void DemandTextureLoaderImpl::unloadAll() {
+    // An aborted loader frees nothing and makes no HIP call.
+    if (aborted_.load(std::memory_order_acquire))
+        return;
     std::lock_guard<std::mutex> lock(mutex_);
     for (uint32_t i = 0; i < nextTextureId_; ++i) {
         destroyTexture(i);

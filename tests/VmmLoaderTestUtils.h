@@ -415,7 +415,7 @@ class VmmLoaderTest : public ::testing::Test
     std::unique_ptr<DemandTextureLoader> loader_;
     // The implementation behind loader_: the inner state of the VMM loader, and createUdimTexture(), which the
     // public class does not have. After abort() it stays valid when loader_ is destroyed: the public class leaves an
-    // aborted VMM implementation alive.
+    // aborted implementation alive.
     DemandTextureLoaderImpl* impl_ = nullptr;
     // The block of the last launchPrepare() of the fixture: what the loader fills, and what a kernel and
     // processRequests() take.

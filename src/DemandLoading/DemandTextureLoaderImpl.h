@@ -39,7 +39,8 @@ public:
     /// Throws std::runtime_error for a HIP error. A constructor that throws leaves no HIP resource
     /// and no thread.
     explicit DemandTextureLoaderImpl(const Options& options);
-    /// Frees each resource of the loader, with HIP calls, also after abort().
+    /// Frees each resource of the loader, with HIP calls, and waits for the threads of the pool.
+    /// The one loader class does not call it for an aborted loader: see abort().
     ~DemandTextureLoaderImpl() override;
 
     // Non-copyable
@@ -60,6 +61,8 @@ public:
     /// gives a texture with that part. A source that names more levels than the full chain of its
     /// size gives the full chain.
     /// The ImageSource is retained for the lifetime of the texture.
+    /// After abort() the call still registers the image, and it makes no HIP call, as before
+    /// abort(). The texture does not become resident.
     uint32_t createTexture(std::shared_ptr<ImageSource> imageSource, const TextureDescriptor& desc) override;
 
     /// Prepares the next launch and fills the block.
@@ -71,7 +74,7 @@ public:
     /// launch after the last registration.
     /// Throws std::runtime_error for a HIP error. The block is then as it was before the call,
     /// and the next call queues the uploads again.
-    /// After abort() the call still does its work and fills the block.
+    /// After abort() the call makes no HIP call and leaves the block as it is.
     void launchPrepare(hipStream_t stream, DeviceContextBlock& block) override;
 
     /// Processes the texture requests of the launch that used this block, and returns the ticket
@@ -100,7 +103,8 @@ public:
     /// Returns the counters of the loader. The call makes no HIP call.
     /// The call takes the lock of the loader. So it waits while another thread is inside a
     /// function of the loader that holds the lock during its HIP calls: launchPrepare(), an
-    /// eviction of processRequests(), unloadTexture() and unloadAll().
+    /// eviction of processRequests(), unloadTexture(), unloadAll(), and the test of the mip
+    /// support in the first load of a texture with mip levels. That holds after abort() too.
     /// This loader fills the fields of both backends and the fields of the hardware backend. It
     /// gives 0 and false for the fields of the VMM backend, and 0 for numFailedOpens and
     /// numFailedReads.
@@ -111,18 +115,37 @@ public:
     /// Frees the device memory of one texture, in the call. The texture stays registered and
     /// keeps its id. A launch that samples it requests it again.
     /// An id that no texture has is ignored, with no HIP call. The loader logs the first one.
+    /// After abort() the call does nothing: it frees nothing and logs nothing.
     void unloadTexture(uint32_t texId) override;
-    /// unloadTexture() for each texture that is registered now.
+    /// unloadTexture() for each texture that is registered now. After abort() it does nothing.
     void unloadAll() override;
 
     /// Stops the loader after a GPU fault, when a HIP call can never return. The call sets the
     /// abort flag of the loader, which each ticket of the loader shares. It makes no HIP call, it
     /// waits for no thread and for no lock that a thread holds during a HIP call, and it frees
-    /// nothing. The threads of the pool stay.
-    /// After it, processRequests() returns a complete ticket with no request, and no load of a
-    /// texture starts. launchPrepare(), unloadTexture() and unloadAll() still do their work.
-    /// A load that a thread has in work when abort() comes goes on to its end.
-    /// Safe to call from any thread. A second call does nothing.
+    /// nothing. The threads of the pool stay. A second call does nothing.
+    /// The loader has no ticket to complete: the ticket of a pass is complete when
+    /// processRequests() returns.
+    ///
+    /// After it, each function of the loader reads the flag at its start and returns with no HIP
+    /// call. launchPrepare() leaves its block as it is, processRequests() returns a complete
+    /// ticket with no request, unloadTexture() and unloadAll() do nothing, and Ticket::wait()
+    /// records no event. No load of a texture starts, and nothing is freed.
+    /// getStatistics(), createTexture() and the functions that only this backend has make no HIP
+    /// call before abort() and after it. They take the lock of the loader, so they wait for a
+    /// thread that holds it inside a HIP call.
+    ///
+    /// What abort() cannot stop: a thread that is inside a function of the loader when abort()
+    /// comes. The thread ends that function, and it makes each HIP call that the function has
+    /// left. A load of a texture goes on to its end: the texture becomes resident in the host
+    /// state of the loader, with its device memory. No launchPrepare() comes after abort(), so
+    /// the device does not get it. A pool thread reads the flag before its next load.
+    ///
+    /// The destructor of the one loader class does not destroy an aborted implementation. So it
+    /// makes no HIP call and waits for no thread. It frees nothing: the textures, the device
+    /// buffers and the pinned buffers, the threads of the pool and the host state with the image
+    /// sources all stay.
+    /// Safe to call from any thread.
     void abort() override;
     bool isAborted() const override;
 

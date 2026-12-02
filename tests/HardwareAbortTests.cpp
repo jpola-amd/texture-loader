@@ -186,5 +186,178 @@ TEST_F( VmmRunHardwareAbortTest, AbortMakesNoHipCallAndFreesNothing )
     EXPECT_EQ( freeDeviceMemory(), freeBefore );
 }
 
+// After abort() each function of the class returns with no HIP call. Nothing becomes resident, and nothing is freed.
+// wait( &event ) records nothing, on a ticket that was complete before abort(), on its copy, and on the ticket of a
+// processRequests() of after abort().
+TEST_F( VmmRunHardwareAbortTest, AfterAbortEachFunctionMakesNoHipCall )
+{
+    std::unique_ptr<DemandTextureLoader> loader = makeLoader();
+    ASSERT_NE( loader, nullptr );
+    // A texture that is resident: one level of 1024 x 1024 texels. A texture that is not: two levels.
+    const auto waiting = std::make_shared<AbortTestImage>( 64, 64, 2 );
+    const uint32_t residentId = loader->createTexture( std::make_shared<AbortTestImage>( 1024, 1024, 1 ), TextureDescriptor{} );
+    const uint32_t     waitingId = loader->createTexture( waiting, TextureDescriptor{} );
+    DeviceContextBlock block;
+    ASSERT_NO_FATAL_FAILURE( launchWithRequests( *loader, block, { residentId } ) );
+    Ticket ticket = loader->processRequests( stream_, block );
+    ASSERT_EQ( ticket.numTasksTotal(), 1 );
+    ASSERT_EQ( ticket.numTasksRemaining(), 0 );
+    Ticket copy = ticket;
+
+    // The controls, before abort(). The hook has the HIP calls of a launchPrepare(), and a wait with an event on
+    // the complete ticket records the event.
+    const size_t hipCallsOfBefore = hipCallCount();
+    // The block of the last launch before abort(). The launch has a request for the texture that is not resident,
+    // and the loader has the texture of the pass above to upload.
+    ASSERT_NO_FATAL_FAILURE( launchWithRequests( *loader, block, { waitingId } ) );
+    EXPECT_GT( hipCallCount(), hipCallsOfBefore ) << "the control: the hook has the HIP calls of launchPrepare()";
+    {
+        RecordDetector control;
+        ticket.wait( control.event() );
+        EXPECT_TRUE( control.recorded() ) << "the control: before abort() a wait with an event records";
+        ASSERT_EQ( hipStreamSynchronize( stream_ ), hipSuccess );
+    }
+    const Statistics before = loader->getStatistics();
+    ASSERT_EQ( before.numTextures, 2u );
+    ASSERT_EQ( before.numResidentTextures, 1u );
+    const size_t freeBefore = freeDeviceMemory();
+    const size_t hipCalls   = hipCallCount();
+
+    loader->abort();
+    ASSERT_TRUE( loader->isAborted() );
+
+    // launchPrepare() leaves the block as it is: a block with bytes of before, and the block of the last launch.
+    DeviceContextBlock used;
+    std::memset( static_cast<void*>( &used ), 0xA5, sizeof( used ) );
+    const DeviceContextBlock usedBefore  = used;
+    const DeviceContextBlock blockBefore = block;
+    EXPECT_NO_THROW( loader->launchPrepare( stream_, used ) );
+    EXPECT_NO_THROW( loader->launchPrepare( stream_, block ) );
+    EXPECT_EQ( std::memcmp( &used, &usedBefore, sizeof( used ) ), 0 );
+    EXPECT_EQ( std::memcmp( &block, &blockBefore, sizeof( block ) ), 0 );
+    EXPECT_EQ( hipCallCount(), hipCalls ) << "launchPrepare() made a HIP call";
+
+    // processRequests() returns a complete ticket with no request. It does not read the block: the request of the
+    // last launch loads nothing, and an empty block is no error.
+    Ticket afterAbort;
+    EXPECT_NO_THROW( afterAbort = loader->processRequests( stream_, block ) );
+    EXPECT_EQ( afterAbort.numTasksTotal(), 0 );
+    EXPECT_EQ( afterAbort.numTasksRemaining(), 0 );
+    Ticket ofEmptyBlock;
+    EXPECT_NO_THROW( ofEmptyBlock = loader->processRequests( stream_, DeviceContextBlock{} ) );
+    EXPECT_EQ( ofEmptyBlock.numTasksTotal(), 0 );
+    EXPECT_EQ( ofEmptyBlock.numTasksRemaining(), 0 );
+    EXPECT_EQ( waiting->reads(), 0u ) << "the pass read the image of a texture";
+    EXPECT_EQ( hipCallCount(), hipCalls ) << "processRequests() made a HIP call";
+
+    // unloadTexture() and unloadAll() do nothing, also for an id that no texture has.
+    EXPECT_NO_THROW( loader->unloadTexture( residentId ) );
+    EXPECT_NO_THROW( loader->unloadTexture( waitingId ) );
+    EXPECT_NO_THROW( loader->unloadTexture( 7 ) );
+    EXPECT_NO_THROW( loader->unloadTexture( InvalidTextureId ) );
+    EXPECT_NO_THROW( loader->unloadAll() );
+    EXPECT_EQ( hipCallCount(), hipCalls ) << "an unload made a HIP call";
+
+    // createTexture() still registers, with no HIP call. The functions that only this backend has make none either.
+    uint32_t later = InvalidTextureId;
+    EXPECT_NO_THROW( later = loader->createTexture( std::make_shared<AbortTestImage>( 8, 8, 1 ), TextureDescriptor{} ) );
+    EXPECT_EQ( later, 2u );
+    hardware::DemandTextureLoaderImpl* hardware = hardwareImpl( *loader );
+    ASSERT_NE( hardware, nullptr );
+    const unsigned char pixel[4] = { 1, 2, 3, 4 };
+    EXPECT_EQ( hardware->createTextureFromMemory( pixel, 1, 1, 4 ), 3u );
+    hardware->enableEviction( false );
+    hardware->setMaxTextureMemory( 1 );
+    EXPECT_EQ( hardware->getMaxTextureMemory(), 1u );
+    hardware->updateEvictionPriority( residentId, EvictionPriority::Low );
+    EXPECT_EQ( hipCallCount(), hipCalls ) << "a registration or an eviction control made a HIP call";
+
+    // getStatistics(), isAborted() and a second abort(). Nothing became resident, and nothing is freed.
+    const Statistics after = loader->getStatistics();
+    EXPECT_EQ( after.numTextures, 4u );
+    EXPECT_EQ( after.numResidentTextures, 1u );
+    EXPECT_EQ( after.residentTextureBytes, before.residentTextureBytes );
+    EXPECT_EQ( after.numRequests, before.numRequests ) << "processRequests() read the request count of the device";
+    EXPECT_TRUE( loader->isAborted() );
+    loader->abort();
+    EXPECT_TRUE( loader->isAborted() );
+    EXPECT_EQ( hipCallCount(), hipCalls );
+    EXPECT_EQ( freeDeviceMemory(), freeBefore ) << "a function changed the free memory of the device";
+
+    // wait( &event ) records nothing. A wait with no event returns.
+    RecordDetector ofTicket, ofCopy, ofLaterCopy, ofTicketAfterAbort;
+    ticket.wait( ofTicket.event() );
+    copy.wait( ofCopy.event() );
+    Ticket laterCopy = ticket;
+    laterCopy.wait( ofLaterCopy.event() );
+    afterAbort.wait( ofTicketAfterAbort.event() );
+    ticket.wait();
+    afterAbort.wait();
+    EXPECT_FALSE( ofTicket.recorded() ) << "the ticket was complete before abort()";
+    EXPECT_FALSE( ofCopy.recorded() ) << "a copy of before abort()";
+    EXPECT_FALSE( ofLaterCopy.recorded() ) << "a copy of after abort()";
+    EXPECT_FALSE( ofTicketAfterAbort.recorded() ) << "the ticket of a processRequests() of after abort()";
+    EXPECT_EQ( ticket.numTasksTotal(), 1 ) << "abort() does not change the counts of a complete ticket";
+    EXPECT_EQ( ticket.numTasksRemaining(), 0 );
+    EXPECT_EQ( hipCallCount(), hipCalls );
+}
+
+// The destructor of an aborted loader makes no HIP call, frees nothing and stops no thread: the implementation stays
+// alive, with the image sources, the device memory and the threads of the loader. The control is a loader that is not
+// aborted: its destructor makes HIP calls, releases the image source and frees the memory of the texture.
+TEST_F( VmmRunHardwareAbortTest, TheDestructorOfAnAbortedLoaderFreesNothing )
+{
+    for( bool aborted : { true, false } )
+    {
+        SCOPED_TRACE( aborted ? "aborted" : "not aborted" );
+        const size_t                         freeAtStart = freeDeviceMemory();
+        std::unique_ptr<DemandTextureLoader> loader      = makeLoader();
+        ASSERT_NE( loader, nullptr );
+        std::weak_ptr<ImageSource> kept;
+        uint32_t                   id = InvalidTextureId;
+        {
+            // One level of 1024 x 1024 texels: 4 MiB on the device.
+            auto image = std::make_shared<AbortTestImage>( 1024, 1024, 1 );
+            kept       = image;
+            id         = loader->createTexture( std::move( image ), TextureDescriptor{} );
+        }
+        DeviceContextBlock block;
+        ASSERT_NO_FATAL_FAILURE( launchWithRequests( *loader, block, { id } ) );
+        const Ticket ticket = loader->processRequests( stream_, block );
+        ASSERT_EQ( ticket.numTasksRemaining(), 0 );
+        ASSERT_EQ( loader->getStatistics().numResidentTextures, 1u );
+        // The end of a loader: the ticket is complete, and the stream ran the work of the loader.
+        ASSERT_EQ( hipStreamSynchronize( stream_ ), hipSuccess );
+        const size_t freeLoaded = freeDeviceMemory();
+        ASSERT_LT( freeLoaded, freeAtStart ) << "the control: the free memory of the device shows the texture";
+        ASSERT_FALSE( kept.expired() ) << "the loader keeps the image source";
+
+        if( aborted )
+            loader->abort();
+        const size_t hipCalls = hipCallCount();
+        const int    threads  = processThreadCount();
+
+        loader.reset();
+
+        if( aborted )
+        {
+            EXPECT_EQ( hipCallCount(), hipCalls ) << "the destructor of an aborted loader made a HIP call";
+            EXPECT_FALSE( kept.expired() ) << "the destructor of an aborted loader released the image source";
+            EXPECT_EQ( freeDeviceMemory(), freeLoaded ) << "the destructor of an aborted loader freed device memory";
+            if( threads >= 0 )
+                EXPECT_EQ( processThreadCount(), threads ) << "the destructor of an aborted loader stopped a thread";
+        }
+        else
+        {
+            EXPECT_GT( hipCallCount(), hipCalls ) << "the control: the hook has the HIP calls of a destructor";
+            EXPECT_TRUE( kept.expired() );
+            EXPECT_GT( freeDeviceMemory(), freeLoaded ) << "the control: a destructor frees the memory of the texture";
+            if( threads >= 0 )
+                EXPECT_EQ( processThreadCount(), threads - 2 ) << "the control: a destructor ends the two threads of "
+                                                                  "the pool";
+        }
+    }
+}
+
 }  // namespace test
 }  // namespace hip_demand

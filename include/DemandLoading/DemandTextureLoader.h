@@ -335,10 +335,8 @@ class DemandTextureLoader
     /// Frees each resource of the loader.
     /// It waits for the threads of the loader. It does not wait for a ticket, and it does not
     /// synchronize a stream: see "The end of a loader" above.
-    /// After abort() the two backends differ.
-    /// VMM: the destructor frees nothing, makes no HIP call and waits for no thread. See abort().
-    /// Hardware textures: the destructor frees each resource with HIP calls, and it waits for
-    /// the threads of the loader.
+    /// After abort() it frees nothing. It then makes no HIP call and waits for no thread: see
+    /// abort().
     ~DemandTextureLoader();
     DemandTextureLoader( const DemandTextureLoader& )            = delete;
     DemandTextureLoader& operator=( const DemandTextureLoader& ) = delete;
@@ -358,6 +356,9 @@ class DemandTextureLoader
     /// maxAnisotropy outside 1 to 16. A call that throws registers nothing and uses no id.
     /// Throws std::runtime_error when Options::maxTextures textures exist.
     /// The loader keeps the image source until the loader is destroyed.
+    /// After abort() the call still registers the image and returns its id, with no HIP call.
+    /// The texture does not become resident. The call takes a lock of the loader, as
+    /// getStatistics() does.
     uint32_t createTexture( std::shared_ptr<ImageSource> image, const TextureDescriptor& desc );
 
     /// Prepares the next launch and fills the block. Give the block to the shaders, and after
@@ -368,9 +369,7 @@ class DemandTextureLoader
     /// VMM: the call does the unloads of unloadTexture() that wait, and it takes the tiles that
     /// the last pass evicted out of the device state. Hardware textures: the call queues the
     /// uploads of the device state that changed.
-    /// Throws std::runtime_error for a HIP error.
-    /// After abort() the two backends differ. VMM: the call makes no HIP call and leaves the
-    /// block as it is. Hardware textures: the call still fills the block.
+    /// Throws std::runtime_error for a HIP error. After abort() it leaves the block as it is.
     void launchPrepare( hipStream_t stream, DeviceContextBlock& block );
 
     /// Starts the request pass for the launch that used this block, and returns its ticket.
@@ -394,7 +393,7 @@ class DemandTextureLoader
 
     /// Returns the counters. The call makes no HIP call.
     /// The call takes a lock of the loader. So it waits while another thread is inside a
-    /// function of the loader that holds that lock during its HIP calls.
+    /// function of the loader that holds that lock during its HIP calls, also after abort().
     /// The fields are not one moment of the loader while a request pass is in work: the loader
     /// reads them one after the other.
     Statistics getStatistics() const;
@@ -414,34 +413,22 @@ class DemandTextureLoader
     /// unloadTexture() for each texture that is registered now.
     void unloadAll();
 
-    /// Stops the loader after a GPU fault, when a HIP call can never return. A second call does
-    /// nothing. After abort() of each backend, processRequests() returns a complete ticket with
-    /// no request, nothing becomes resident, and Ticket::wait() records no event.
-    /// The two backends differ in the other rules.
-    ///
-    /// VMM. abort() makes no HIP call, waits for no thread and for no lock that a thread holds
-    /// during a HIP call, and frees nothing. It drops the requests that wait for a thread of the
-    /// loader, cancels the unloads that wait, and completes each ticket, so that Ticket::wait()
-    /// returns.
+    /// Stops the loader after a GPU fault, when a HIP call can never return. abort() makes no HIP
+    /// call, waits for no thread and frees nothing. It completes each ticket, so that
+    /// Ticket::wait() returns. A second call does nothing.
     /// After it, each function returns with no HIP call: launchPrepare() leaves the block as it
     /// is, processRequests() returns a complete ticket, and unloadTexture() and unloadAll() do
-    /// nothing. Nothing is freed.
-    /// The destructor of an aborted loader frees nothing: the memory of the loader is lost. The
-    /// tiles and their mappings, the reserved addresses, the buffers, the kernels, the threads
-    /// and the image sources all stay, because a thread of the loader or the stream can still
-    /// use them. A program that only wants the memory back destroys the loader and does not call
-    /// abort().
+    /// nothing. Nothing becomes resident, and nothing is freed.
+    /// The destructor of an aborted loader frees nothing: the memory of the loader is lost. A
+    /// program that only wants the memory back destroys the loader and does not call abort().
     /// abort() cannot stop a thread that is inside a HIP call or inside a read of an image
-    /// source. A thread of the loader ends that call and then leaves its request. A caller that
-    /// is inside launchPrepare() or processRequests() when abort() comes ends that function.
-    /// abort() does not wait for it. getStatistics() and createTexture() make no HIP call, but
-    /// they wait for such a caller.
-    ///
-    /// Hardware textures. abort() makes no HIP call, waits for no thread and frees nothing.
-    /// After it, launchPrepare() still fills the block, and unloadTexture() and unloadAll()
-    /// still make their HIP calls. The destructor frees each resource of the loader, with HIP
-    /// calls. A load of a texture that a thread has in work when abort() comes goes on to its
-    /// end.
+    /// source.
+    /// A thread that is inside a function of the loader when abort() comes ends that function.
+    /// It can make each HIP call that its function has left. abort() does not wait for it.
+    /// The block of such a launchPrepare() is not for a launch. The ticket of such a
+    /// processRequests() is complete.
+    /// A Ticket::wait( event ) that another thread has in work when abort() comes can still
+    /// record its event: see Ticket::wait(). abort() does not wait for it either.
     void abort();
     /// True after abort().
     bool isAborted() const;
