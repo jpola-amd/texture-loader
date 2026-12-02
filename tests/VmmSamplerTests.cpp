@@ -414,10 +414,24 @@ class VmmSamplerTest : public VmmLoaderTest
     // kernel takes a DeviceContextBlock as its first argument, and takes the typed context out of it.
     std::vector<SampleResult> sampleVmmOnce( hipFunction_t kernel, uint32_t textureId, const std::vector<SamplePoint>& points, uint32_t argument = 0 )
     {
+        return sampleBlockOnce( block_, kernel, textureId, points, argument );
+    }
+
+    // sampleVmmOnce() with a block that the test gives: the block of a launchPrepare(), or an empty block. Each
+    // result starts as 0xEE bytes, so a lookup that writes no result does not look like "zero".
+    std::vector<SampleResult> sampleBlockOnce( const DeviceContextBlock&       block,
+                                               hipFunction_t                   kernel,
+                                               uint32_t                        textureId,
+                                               const std::vector<SamplePoint>& points,
+                                               uint32_t                        argument = 0 )
+    {
         Launch launch;
         upload( launch, points );
-        void* plainArgs[]    = { &block_, &textureId, &launch.points, &launch.count, &launch.results };
-        void* argumentArgs[] = { &block_, &textureId, &argument, &launch.points, &launch.count, &launch.results };
+        EXPECT_EQ( hipMemset( launch.results, 0xEE, points.size() * sizeof( SampleResult ) ), hipSuccess );
+        DeviceContextBlock blockArgument = block;
+        void*              plainArgs[] = { &blockArgument, &textureId, &launch.points, &launch.count, &launch.results };
+        void*              argumentArgs[] = { &blockArgument, &textureId,    &argument,
+                                              &launch.points, &launch.count, &launch.results };
         launchKernel( kernel, takesArgument( kernel ) ? argumentArgs : plainArgs, launch.count );
         EXPECT_EQ( hipStreamSynchronize( stream_ ), hipSuccess );
         return download( launch );
@@ -520,6 +534,69 @@ class VmmSamplerTest : public VmmLoaderTest
         return ( word >> ( resourceId % 32 ) ) & 1u;
     }
 
+    // The number of resources that the launches since the last launchPrepare() referenced: the bits of the
+    // reference words of the block. A lookup records a request with such a bit.
+    uint32_t numReferencedResources()
+    {
+        std::vector<uint32_t> words( context_.referenceBits.len );
+        EXPECT_EQ( hipMemcpy( words.data(), context_.referenceBits.ptr, words.size() * sizeof( uint32_t ), hipMemcpyDeviceToHost ),
+                   hipSuccess );
+        uint32_t count = 0;
+        for( uint32_t word : words )
+            count += static_cast<uint32_t>( std::bitset<32>( word ).count() );
+        return count;
+    }
+
+    // Each result is zero in each channel and says "resident". A value that is not a number is not zero.
+    static testing::AssertionResult areZeroAndResident( const std::vector<SampleResult>& results )
+    {
+        if( results.empty() )
+            return testing::AssertionFailure() << "no result";
+        for( size_t i = 0; i < results.size(); ++i )
+        {
+            const float4 value = results[i].value;
+            if( results[i].resident == 1u && value.x == 0.0f && value.y == 0.0f && value.z == 0.0f && value.w == 0.0f )
+                continue;
+            return testing::AssertionFailure() << "point " << i << ": resident " << results[i].resident << ", value "
+                                               << value.x << " " << value.y << " " << value.z << " " << value.w;
+        }
+        return testing::AssertionSuccess();
+    }
+
+    // A public lookup of the sampler through its kernel. The argument is the filter mode of tex2DCubic() or the
+    // channel of tex2DGradUdim().
+    struct PublicLookup
+    {
+        const char*   name     = "";
+        hipFunction_t kernel   = nullptr;
+        uint32_t      argument = 0;
+    };
+    // Each public lookup, and tex2DCubic() with each filter.
+    std::vector<PublicLookup> publicLookups() const;
+
+    // Points inside a texture, at its edge and outside it, with footprints of 1, 8 and 64 texels of a texture of
+    // 256 x 256 texels, and one footprint of 16 x 1 texels. The lod of tex2DLod() is 0, 2.5 or 5.
+    static std::vector<SamplePoint> pointsOfEachFootprint()
+    {
+        const std::pair<float, float> positions[] = { { 0.5f, 0.5f }, { 0.01f, 0.99f }, { 1.75f, -0.25f } };
+        std::vector<SamplePoint>      points;
+        for( float texels : { 1.0f, 8.0f, 64.0f } )
+        {
+            for( const auto& [x, y] : positions )
+            {
+                SamplePoint point = pointAt( x, y, texels / 256.0f );
+                point.lod         = 2.5f * static_cast<float>( points.size() % 3 );
+                points.push_back( point );
+            }
+        }
+        SamplePoint anisotropic = pointAt( 0.3f, 0.7f );
+        anisotropic.ddx         = { 16.0f / 256.0f, 0.0f };
+        points.push_back( anisotropic );
+        return points;
+    }
+
+    void expectAnIdThatNoTextureHasIsZeroAndResident( const Options& options );
+
     // The number of pages of a texture, tiles and mip tail, that the last launch referenced.
     uint32_t numReferencedPages( const DeviceTextureInfo& info )
     {
@@ -603,6 +680,88 @@ constexpr float srgbHardwareTolerance = filterTolerance + 1.0f / 512.0f;
 // Distances from an edge, in texels of the finest level, that put the taps of a filter inside, across and outside the
 // edge on several levels. None of them is on a texel boundary of a level.
 const std::vector<float> edgeDistances{ -21.3f, -5.7f, -2.2f, -1.3f, -0.8f, -0.3f, 0.3f, 0.8f, 1.3f, 5.7f };
+
+std::vector<VmmSamplerTest::PublicLookup> VmmSamplerTest::publicLookups() const
+{
+    return { { "tex2DLod", vmmLod_, 0 },
+             { "tex2DGrad", vmmGrad_, 0 },
+             { "tex2DGradLinearMip", vmmGradLinearMip_, 0 },
+             { "tex2DCubic, bicubic", vmmCubic_, bicubic },
+             { "tex2DCubic, smart bicubic", vmmCubic_, smartBicubic },
+             { "tex2DCubic, another filter mode", vmmCubic_, 1 },
+             { "tex2DGradUdim", vmmUdim_, 0 } };
+}
+
+// The rule of the sampler for an id that no texture has: each public lookup returns zero, says "resident" and
+// records no request, so that nothing waits for such an id.
+// A renderer depends on the rule when it has no loader. Its block is then empty: a block of zeros has no texture.
+// So each id is an id that no texture has, and the lookup reads no pointer of the block.
+// The ids: one above the last texture, 0xFFFFFFFF and some between, and each of them through an empty block.
+void VmmSamplerTest::expectAnIdThatNoTextureHasIsZeroAndResident( const Options& options )
+{
+    createLoader( options );
+    // Two textures: the ids 0 and 1 have a texture, and 2 is one above the last texture.
+    const uint32_t first = loader_->createTexture( uniformImage( 255 ), TextureDescriptor{} );
+    const uint32_t last  = loader_->createTexture( uniformImage( 200 ), TextureDescriptor{} );
+    ASSERT_EQ( first, 0u );
+    ASSERT_EQ( last, 1u );
+    const std::vector<SamplePoint> points = pointsOfEachFootprint();
+
+    // The block of the launch has the two textures. launchPrepare() cleared the reference bits, and no pass runs
+    // between the lookups: a bit that one lookup sets stays until the count below.
+    loader_->launchPrepare( stream_, block_ );
+    ASSERT_EQ( hipStreamSynchronize( stream_ ), hipSuccess );
+    ASSERT_TRUE( matches( block_, Backend::Vmm ) );
+    ASSERT_EQ( context_.textureInfos.len, 2u );
+    ASSERT_EQ( numReferencedResources(), 0u );
+    const DeviceContextBlock emptyBlock{};
+    ASSERT_FALSE( matches( emptyBlock, Backend::Vmm ) );
+    ASSERT_EQ( vmm::deviceContext( emptyBlock ).textureInfos.len, 0u );
+    ASSERT_EQ( vmm::deviceContext( emptyBlock ).referenceBits.ptr, nullptr );
+
+    for( const PublicLookup& lookup : publicLookups() )
+    {
+        SCOPED_TRACE( lookup.name );
+        for( uint32_t id : { last + 1, last + 2, static_cast<uint32_t>( options.maxTextures ), 0x7FFFFFFFu, 0xFFFFFFFEu, 0xFFFFFFFFu } )
+        {
+            SCOPED_TRACE( testing::Message() << "id " << id );
+            EXPECT_TRUE( areZeroAndResident( sampleBlockOnce( block_, lookup.kernel, id, points, lookup.argument ) ) )
+                << "through the block of the loader";
+            EXPECT_TRUE( areZeroAndResident( sampleBlockOnce( emptyBlock, lookup.kernel, id, points, lookup.argument ) ) )
+                << "through an empty block";
+        }
+        // An empty block has no texture: there the ids of the two textures are ids that no texture has too.
+        for( uint32_t id : { first, last } )
+        {
+            SCOPED_TRACE( testing::Message() << "id " << id << " through an empty block" );
+            EXPECT_TRUE( areZeroAndResident( sampleBlockOnce( emptyBlock, lookup.kernel, id, points, lookup.argument ) ) );
+        }
+    }
+    EXPECT_EQ( numReferencedResources(), 0u ) << "a lookup with an id that no texture has recorded a request";
+    Ticket ticket = loader_->processRequests( stream_, block_ );
+    ticket.wait();
+    EXPECT_EQ( hipStreamSynchronize( stream_ ), hipSuccess );
+    EXPECT_EQ( ticket.numTasksTotal(), 0 ) << "the pass of these launches has a request";
+
+    // The control of the detectors: a lookup with the id of the last texture is not resident, and it records the
+    // request for the metadata of that texture.
+    for( const PublicLookup& lookup : publicLookups() )
+    {
+        SCOPED_TRACE( lookup.name );
+        loader_->launchPrepare( stream_, block_ );
+        ASSERT_EQ( hipStreamSynchronize( stream_ ), hipSuccess );
+        const std::vector<SampleResult> results = sampleBlockOnce( block_, lookup.kernel, last, points, lookup.argument );
+        for( size_t i = 0; i < results.size(); ++i )
+            EXPECT_EQ( results[i].resident, 0u ) << "point " << i;
+        EXPECT_EQ( numReferencedResources(), 1u );
+        EXPECT_TRUE( isReferenced( textureInfoResourceId( last ) ) );
+    }
+    ticket = loader_->processRequests( stream_, block_ );
+    ticket.wait();
+    EXPECT_EQ( hipStreamSynchronize( stream_ ), hipSuccess );
+    EXPECT_EQ( ticket.numTasksTotal(), 1 );
+    EXPECT_EQ( loader_->getStatistics().numFailedRequests, 0u );
+}
 
 }  // namespace
 
@@ -1430,6 +1589,24 @@ TEST_F( VmmSamplerTest, UdimSamplerReadsAPlainTextureDirectly )
     EXPECT_EQ( udim[0].resident, 1u );
     EXPECT_NEAR( udim[0].value.x, 200.0f / 255.0f, 1.0f / 255.0f );
     EXPECT_EQ( maxChannelDifference( udim[0].value, grad[0].value ), 0.0f );
+}
+
+// --- an id that no texture has ---
+
+TEST_F( VmmSamplerTest, ALookupWithAnIdThatNoTextureHasIsZeroAndResident )
+{
+    expectAnIdThatNoTextureHasIsZeroAndResident( defaultOptions() );
+}
+
+// With the eviction on, a lookup of a resident resource records a reference too. A lookup with an id that no
+// texture has still records nothing.
+TEST_F( VmmSamplerTest, ALookupWithAnIdThatNoTextureHasRecordsNothingWithTheEvictionOn )
+{
+    Options options             = defaultOptions();
+    options.enableEviction      = true;
+    options.vmm.maxEvictedPages = 64;
+    expectAnIdThatNoTextureHasIsZeroAndResident( options );
+    EXPECT_TRUE( context_.requestIfResident );
 }
 
 // --- sRGB textures ---
