@@ -1675,6 +1675,133 @@ TEST_F(TextureSamplingTest, LinearMipAveragesAnisotropicTapsAlongTheMajorAxis) {
     expectSample(results[4], {0, 0, 0, 0}, {tolerance, tolerance, tolerance, tolerance});
 }
 
+// The sampler record has the maxAnisotropy of the descriptor: on the device, where a kernel reads it,
+// and in the table of the context. The texture object keeps no anisotropic filter, and no lookup
+// of TextureSampling.h reads the value of the record: the same image with 1 and with another value
+// gives the same bits for each lookup.
+TEST_F(TextureSamplingTest, SamplerRecordHasTheMaxAnisotropyOfTheDescriptor) {
+    // 8 x 8 texels that all differ, in a MipMapImageSource: a chain of 4 levels.
+    constexpr int size = 8;
+    const auto makeImage = [&] {
+        auto source = std::make_shared<TypedImageSource>();
+        source->info.width = source->info.height = size;
+        source->info.numChannels = 4;
+        source->info.numMipLevels = 1;
+        source->info.format = HIP_AD_FORMAT_FLOAT;
+        source->info.isValid = true;
+        std::vector<float> texels(size * size * 4);
+        for (int y = 0; y < size; ++y)
+            for (int x = 0; x < size; ++x)
+                for (int c = 0; c < 4; ++c)
+                    texels[(y * size + x) * 4 + c] = ((x * 7 + y * 13 + c * 5) % 11) / 10.f;
+        source->pixels.resize(texels.size() * sizeof(float));
+        std::memcpy(source->pixels.data(), texels.data(), source->pixels.size());
+        return createMipMapImageSource(source);
+    };
+
+    const std::array<unsigned int, 4> values{1, 2, 7, 16};
+    std::vector<uint32_t> handles;
+    for (unsigned int value : values) {
+        SCOPED_TRACE(testing::Message() << "maxAnisotropy=" << value);
+        TextureDescriptor desc;
+        desc.addressMode[0] = desc.addressMode[1] = hipAddressModeClamp;
+        desc.maxAnisotropy = value;
+        uint32_t handle = InvalidTextureId;
+        hipTextureObject_t texture{};
+        ASSERT_NO_FATAL_FAILURE(requestAndLoad(makeImage(), desc, handle, texture));
+        handles.push_back(handle);
+        // The texture object has no anisotropic filter, with each value.
+        hipTextureDesc returned{};
+        ASSERT_EQ(hipGetTextureObjectTextureDesc(&returned, texture), hipSuccess);
+        EXPECT_EQ(returned.maxAnisotropy, 0u);
+    }
+    DeviceContext context{};
+    ASSERT_TRUE(loader_->launchPrepare(nullptr, context));
+    ASSERT_EQ(hipDeviceSynchronize(), hipSuccess);
+
+    // The record: a kernel reads it, and the host reads the table of the context.
+    std::vector<SamplingInput> inputs;
+    for (uint32_t handle : handles)
+        inputs.push_back(inputFor(handle, SamplingPath::PagingSamplerDesc, 0, 0));
+    std::vector<SamplingResult> results;
+    ASSERT_EQ(harness_.sample(context, inputs, results), hipSuccess);
+    ASSERT_EQ(results.size(), handles.size());
+    TextureSampler first{};
+    for (size_t i = 0; i < handles.size(); ++i) {
+        SCOPED_TRACE(testing::Message() << "maxAnisotropy=" << values[i]);
+        EXPECT_EQ(results[i].resident, 1u);
+        EXPECT_EQ(components(results[i].value),
+                  (std::array<float, 4>{static_cast<float>(values[i]), static_cast<float>(hipAddressModeClamp),
+                                        1.f, 1.f}));
+        TextureSampler record{};
+        ASSERT_EQ(hipMemcpy(&record, context.samplers + handles[i], sizeof(record), hipMemcpyDeviceToHost),
+                  hipSuccess);
+        EXPECT_EQ(record.desc.maxAnisotropy, values[i]);
+        // No other field of the record changes with the value.
+        if (i == 0)
+            first = record;
+        EXPECT_EQ(record.desc.isInitialized, 1u);
+        EXPECT_EQ(record.desc.numMipLevels, 4u);
+        EXPECT_EQ(record.desc.numMipLevels, first.desc.numMipLevels);
+        EXPECT_EQ(record.desc.wrapMode0, first.desc.wrapMode0);
+        EXPECT_EQ(record.desc.wrapMode1, first.desc.wrapMode1);
+        EXPECT_EQ(record.desc.mipmapFilterMode, first.desc.mipmapFilterMode);
+        EXPECT_EQ(record.width, first.width);
+        EXPECT_EQ(record.height, first.height);
+        EXPECT_EQ(record.mipTailFirstLevel, first.mipTailFirstLevel);
+        EXPECT_EQ(record.filterMode, first.filterMode);
+    }
+
+    // Each lookup of TextureSampling.h, with footprints of one texel, of four texels, and with a
+    // long and a short axis. tex2DGradLinearMip() takes the anisotropy as an argument: 1 and 16.
+    struct Footprint { float2 ddx, ddy; };
+    const std::array<Footprint, 4> footprints{{{{1.f / size, 0}, {0, 1.f / size}},
+                                               {{4.f / size, 0}, {0, 4.f / size}},
+                                               {{4.f / size, 0}, {0, 1.f / size}},
+                                               {{1.f / size, 1.f / size}, {-3.f / size, 3.f / size}}}};
+    const std::array<std::array<float, 2>, 3> coordinates{{{.4375f, .4375f}, {.3f, .71f}, {.02f, .93f}}};
+    std::vector<std::vector<SamplingResult>> lookups;
+    for (uint32_t handle : handles) {
+        inputs.clear();
+        for (SamplingPath path : LookupPaths) {
+            for (const Footprint& footprint : footprints) {
+                for (const auto& uv : coordinates) {
+                    SamplingInput input = lookupInput(handle, path);
+                    input.u = uv[0];
+                    input.v = uv[1];
+                    input.ddx = footprint.ddx;
+                    input.ddy = footprint.ddy;
+                    if (path == SamplingPath::Lod || path == SamplingPath::OtkLod)
+                        input.lod = 1.5f;
+                    inputs.push_back(input);
+                    if (path == SamplingPath::LinearMip) {
+                        input.lod = 16;
+                        inputs.push_back(input);
+                    }
+                }
+            }
+        }
+        ASSERT_LE(inputs.size(), size_t{TextureSamplingHarness::MaxSamples});
+        ASSERT_EQ(harness_.sample(context, inputs, lookups.emplace_back()), hipSuccess);
+        ASSERT_EQ(lookups.back().size(), inputs.size());
+    }
+    bool anyTexel = false;
+    for (size_t i = 1; i < lookups.size(); ++i) {
+        for (size_t sample = 0; sample < lookups[i].size(); ++sample) {
+            SCOPED_TRACE(testing::Message() << "maxAnisotropy=" << values[i] << " path="
+                                            << static_cast<int>(inputs[sample].path) << " sample=" << sample);
+            EXPECT_EQ(lookups[i][sample].resident, 1u);
+            EXPECT_EQ(lookups[0][sample].resident, 1u);
+            EXPECT_EQ(std::memcmp(&lookups[i][sample].value, &lookups[0][sample].value, sizeof(float4)), 0)
+                << "The lookup changed with the maxAnisotropy of the record";
+            anyTexel = anyTexel || lookups[0][sample].value.x != 0;
+        }
+    }
+    // The lookups read texels: they are not all zero.
+    EXPECT_TRUE(anyTexel);
+    EXPECT_EQ(readRequestCount(context), 0u);
+}
+
 TEST_F(SamplingHarnessDeviceTest, GetMipLevelMatchesOptixToolkitFootprint) {
     TextureSamplingHarness harness;
     std::filesystem::path module;

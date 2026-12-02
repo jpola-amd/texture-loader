@@ -250,12 +250,14 @@ TEST_F(RegistrationErrors, InvalidDataMetadataAndDescriptorsDoNotConsumeCapacity
         }
         EXPECT_THROW(loader.createTexture(source), std::invalid_argument);
     }
-    for (int invalid = 0; invalid < 3; ++invalid) {
+    for (int invalid = 0; invalid < 5; ++invalid) {
         SCOPED_TRACE(testing::Message() << "descriptor " << invalid);
         TextureDescriptor desc;
         if (invalid == 0) desc.filterMode = static_cast<hipTextureFilterMode>(-1);
         if (invalid == 1) desc.mipmapFilterMode = static_cast<hipTextureFilterMode>(-1);
         if (invalid == 2) desc.addressMode[1] = static_cast<hipTextureAddressMode>(-1);
+        if (invalid == 3) desc.maxAnisotropy = 0;
+        if (invalid == 4) desc.maxAnisotropy = 17;
         EXPECT_THROW(loader.createTexture("lazy", desc), std::invalid_argument);
         EXPECT_THROW(loader.createTexture(std::make_shared<RegistrationSource>(), desc), std::invalid_argument);
         EXPECT_THROW(loader.createTextureFromMemory(pixel, 1, 1, 4, desc), std::invalid_argument);

@@ -58,7 +58,9 @@ struct TextureDescriptor
     /// VMM: only for images of HIP_AD_FORMAT_UNSIGNED_INT8.
     bool sRGB = false;
     /// The most samples along the long axis of the footprint of a pixel, 1 to 16.
-    /// 1 selects isotropic filtering. The hardware loader does not use the value yet.
+    /// 1 selects isotropic filtering. Hardware textures: the loader stores the value in the
+    /// sampler record.
+    /// createTexture() of the hardware loader refuses another value. It does not clamp it.
     unsigned int maxAnisotropy = 1;
 };
 

@@ -56,14 +56,16 @@ bool validDescriptor(const TextureDescriptor& desc) {
     const auto validFilter = [](hipTextureFilterMode mode) {
         return mode == hipFilterModePoint || mode == hipFilterModeLinear;
     };
+    // The sampler record has 5 bits for maxAnisotropy. A value outside 1 to 16 is refused, not clamped.
     return validAddress(desc.addressMode[0]) && validAddress(desc.addressMode[1]) &&
-           validFilter(desc.filterMode) && validFilter(desc.mipmapFilterMode);
+           validFilter(desc.filterMode) && validFilter(desc.mipmapFilterMode) &&
+           desc.maxAnisotropy >= 1 && desc.maxAnisotropy <= 16;
 }
 
 void requireValidDescriptor(const TextureDescriptor& desc) {
     if (!validDescriptor(desc))
         throw std::invalid_argument("hip_demand: createTexture: the descriptor has an address mode or a filter "
-                                    "mode that is not valid");
+                                    "mode that is not valid, or a maxAnisotropy outside 1 to 16");
 }
 
 // The number of mip levels of a texture: that of its image source. The loader builds no level.
@@ -92,8 +94,10 @@ TextureSampler makeSampler(const TextureMetadata& info) {
     sampler.desc.wrapMode0 = static_cast<unsigned int>(info.desc.addressMode[0]);
     sampler.desc.wrapMode1 = static_cast<unsigned int>(info.desc.addressMode[1]);
     sampler.desc.mipmapFilterMode = info.desc.mipmapFilterMode == hipFilterModeLinear ? 1u : 0u;
-    // The hardware sampler is created without anisotropy, so report isotropic filtering.
-    sampler.desc.maxAnisotropy = 1;
+    // The value of the descriptor, 1 to 16. The texture object has no anisotropic filter, and no
+    // lookup of TextureSampling.h reads this field: a client reads it, and gives it to
+    // tex2DGradLinearMip().
+    sampler.desc.maxAnisotropy = info.desc.maxAnisotropy;
     sampler.width = static_cast<unsigned int>(info.width);
     sampler.height = static_cast<unsigned int>(info.height);
     sampler.mipTailFirstLevel = 0;
