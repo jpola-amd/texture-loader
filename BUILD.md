@@ -432,6 +432,7 @@ The test suite covers:
 |------------|-------------|
 | `TextureInfoTests` | `TextureInfo` struct, `getBytesPerChannel()`, `getTextureSizeInBytes()` |
 | `DemandTextureLoaderTests` | Loader creation, texture creation, device context, statistics, abort |
+| `LoaderClassTests` | The one loader class: its constructor makes the backend of `Options::backend`, it refuses options with no backend and a client that was compiled with another header, and its destructor keeps only an aborted VMM implementation alive. `LoaderHeaderAlone.cpp` is the code of a client with the HIP header and `DemandTextureLoader.h` only |
 | `TextureLevelsTests` | The mip levels of a texture of the hardware loader: one level, the full chain, a part of the chain, and an image in a `MipMapImageSource` |
 | `ThreadPoolTests` | Thread pool construction, task execution, concurrency, shutdown |
 | `TicketTests` | A ticket with no pass, and the ticket of the request pass of the hardware loader: its counts, `wait()`, `abort()`, and no thread for a pass |

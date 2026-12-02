@@ -20,6 +20,9 @@
 #include <string>
 #include <type_traits>
 
+// LoaderHeaderAlone.cpp: the code of a client, with the HIP header and the header of the loader class only.
+int loaderHeaderAloneClient( bool useVmm, hipStream_t stream );
+
 namespace hip_demand {
 namespace test {
 namespace {
@@ -224,6 +227,19 @@ TEST_F( LoaderClassTest, TheConstructorMakesTheBackendOfTheOptions )
             // The end of a loader: each ticket is complete, and the stream is synchronized.
             ASSERT_EQ( hipStreamSynchronize( stream_ ), hipSuccess );
         }
+    }
+}
+
+// A client includes the HIP header and DemandTextureLoader.h, and no other header of the loader. Its code is the same
+// for both backends: the tag of the options is the one difference.
+TEST_F( LoaderClassTest, AClientNeedsTheHipHeaderAndTheLoaderHeaderOnly )
+{
+    for( bool useVmm : { false, true } )
+    {
+        SCOPED_TRACE( useVmm ? "Backend::Vmm" : "Backend::HardwareTextures" );
+        int failedStep = -1;
+        ASSERT_NO_THROW( failedStep = loaderHeaderAloneClient( useVmm, stream_ ) );
+        EXPECT_EQ( failedStep, 0 );
     }
 }
 

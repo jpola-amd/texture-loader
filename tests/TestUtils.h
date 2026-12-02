@@ -6,6 +6,7 @@
 #include <gtest/gtest.h>
 #include <hip/hip_runtime.h>
 #include <DemandLoading/DemandTextureLoader.h>
+#include <DemandLoading/DeviceContext.h>
 #include <DemandLoading/LoaderTestAccess.h>
 #include <DemandLoading/Logging.h>
 #include "SamplingTestSupport.h"

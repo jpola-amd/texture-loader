@@ -5,6 +5,7 @@
 
 #include <hip/hip_runtime.h>
 #include <DemandLoading/DemandTextureLoader.h>
+#include <DemandLoading/DeviceContext.h>  // TextureObject
 #include <ImageSource/ImageSource.h>
 
 #include <atomic>

@@ -1,31 +1,29 @@
 #pragma once
 
 /// @file DemandTextureLoader.h
-/// @brief Demand texture loading API for HIP applications.
-/// @note This header requires HIP types. Include <hip/hip_runtime.h> before this header.
-///
-/// Errors. The constructor, createTexture(), launchPrepare() and processRequests() throw
-/// std::invalid_argument for a wrong option or argument, and std::runtime_error for a HIP error or
-/// a limit. An error on a thread of the loader cannot reach the caller: it goes to the log of the
-/// loader, one time for each texture, and into Statistics::numFailedRequests. The loader has no
-/// error code and no "last error".
-/// std::bad_alloc leaves each function as it is: the loader does not change it into another type.
+/// The host interface of the demand texture loader. One class serves both backends.
+/// Include <hip/hip_runtime.h> before this header.
 
-#include "DemandLoading/DeviceContext.h"
-#include <string>
-#include <memory>
-#include <utility>
-#include <vector>
+#include <DemandLoading/DeviceContextBlock.h>  // Backend, DeviceContextBlock, matches()
 #include <cstddef>
 #include <cstdint>
+#include <memory>
+#include <utility>
 
 namespace hip_demand {
 
-class ImageSource;  // Forward declaration
+class ImageSource;  // ImageSource/ImageSource.h
 class TicketImpl;   // In the source tree.
 namespace internal {
 struct LoaderAccess;  // In the source tree. For the implementations and the tests of the loader.
 }
+
+/// The loader gives this id to no texture. createTexture() never returns it.
+inline constexpr uint32_t InvalidTextureId = UINT32_MAX;
+
+/// The version of the structs and of the defaults of this header. The constructor of the loader
+/// refuses a client that was compiled with another version.
+inline constexpr uint32_t InterfaceVersion = 1;
 
 /// Options of the hardware backend. The VMM backend ignores them.
 struct HardwareOptions
@@ -84,11 +82,12 @@ struct VmmOptions
 /// The options of a loader, for both backends. The first six fields are common. Each of the
 /// groups `hardware` and `vmm` has the fields that only one backend has: the other backend
 /// ignores that group.
+/// A change of this struct, of a default, of TextureDescriptor or of Statistics needs a new
+/// InterfaceVersion.
 struct Options
 {
-    /// The backend of the loader: the constructor of DemandTextureLoader makes the loader of
-    /// this backend. Backend::None is an error, and so is a value that names no backend: the
-    /// constructor throws std::invalid_argument before it calls HIP.
+    /// The backend of the loader. Backend::None is an error, and so is a value that names no
+    /// backend: the constructor of the loader throws std::invalid_argument before it calls HIP.
     Backend backend = Backend::HardwareTextures;
 
     /// The most textures that the loader can register. 1 or more.
@@ -167,15 +166,8 @@ inline bool operator==( const TextureDescriptor& a, const TextureDescriptor& b )
 }
 inline bool operator!=( const TextureDescriptor& a, const TextureDescriptor& b ) { return !( a == b ); }
 
-/// The loader gives this id to no texture. createTexture() never returns it.
-inline constexpr uint32_t InvalidTextureId = UINT32_MAX;
-
-/// The version of the structs and of the defaults of this header. The constructor of the loader
-/// refuses a client that was compiled with another version.
-inline constexpr uint32_t InterfaceVersion = 1;
-
-/// The counters of one loader, from getStatistics(). Each loader returns this struct. A field
-/// that a backend does not count is 0 or false for that backend.
+/// Counters of one loader, from getStatistics(). A field that a backend does not count is 0 or
+/// false for that backend.
 struct Statistics
 {
     // Both backends.
@@ -250,8 +242,7 @@ struct Statistics
     size_t numUnloadedPages = 0;
 };
 
-/// The state of one request pass. A copy shares the state. Each loader returns this type from
-/// processRequests().
+/// The state of one request pass. A copy shares the state.
 /// A ticket with no pass has both counts at 0, and wait() returns at once.
 /// A complete ticket says that the pass is at its end. It does not say that a texture is
 /// resident: a request can fail, or wait for a later pass. Each ticket completes, also when its
@@ -290,10 +281,46 @@ class Ticket
 };
 
 /// Loads textures on demand for the shaders of a client. Options::backend selects hardware
-/// textures or the VMM backend.
-class DemandTextureLoader {
-public:
-    /// Creates the loader of options.backend, on the HIP device that is current.
+/// textures or the VMM backend. The client code is the same for both.
+///
+/// For each launch:
+///     loader.launchPrepare( stream, block );             // The loader fills the block.
+///     if( !matches( block, backend ) ) ...               // The client compares it.
+///     ... the launch: the shaders sample through the block ...
+///     ticket = loader.processRequests( stream, block );  // The loader loads what was missing.
+///     ticket.wait();                                     // Before the next launchPrepare().
+///
+/// Errors. A function throws std::invalid_argument for a wrong option or argument, and
+/// std::runtime_error for a HIP error or a limit. An error on a thread of the loader cannot reach
+/// the caller. It goes to the log of the loader one time for each texture, and into the
+/// statistics. The loader has no error code and no "last error".
+/// std::bad_alloc leaves each function as it is: the loader does not change it into another type.
+///
+/// An id that no texture has. unloadTexture() ignores it. On the device, a lookup with such an
+/// id returns zero and says "resident", and records no request. Both samplers do this. The
+/// OptiX Toolkit has no such rule: this is a deliberate difference.
+///
+/// The loader uses the HIP device that is current when it is created.
+///
+/// One stream. Give the same stream to each launchPrepare() and to each processRequests() of
+/// one loader. The loader is not made for more than one stream: the work that it queues for
+/// one pass must run before the work of the next pass.
+///
+/// The end of a loader. Do these steps before the destructor of a loader that is not aborted:
+///  - Complete the ticket of each pass with Ticket::wait().
+///  - Synchronize the stream of the loader. The loader queues copies and kernels of its own on
+///    that stream. A complete ticket does not say that this work ran.
+///  - Make sure that no other thread is inside a function of the loader.
+/// The destructor does not make sure of these steps. Without them, work that is still queued
+/// uses memory that the destructor frees.
+/// The code of each image source must stay loaded until the loader is destroyed: the loader
+/// keeps the image sources. The DLL of the loader must stay loaded until the loader and each
+/// ticket are destroyed. After abort() the threads of the loader are not stopped. Then the DLL
+/// and the code of the image sources must stay loaded until the process ends.
+class DemandTextureLoader
+{
+  public:
+    /// Creates the loader of options.backend.
     /// Throws std::invalid_argument for Backend::None, for maxTextures or maxRequests of 0, for a
     /// field of the selected backend outside its range, and for a client that was compiled with
     /// another InterfaceVersion. It throws each of them before its first HIP call. The loader
@@ -301,106 +328,132 @@ public:
     /// Throws std::runtime_error for a HIP error, and for a device with no virtual memory
     /// management when the backend is Backend::Vmm. A constructor that throws leaves no HIP
     /// resource and no thread.
-    explicit DemandTextureLoader(const Options& options)
-        : DemandTextureLoader(options, InterfaceVersion, sizeof(Options))
+    explicit DemandTextureLoader( const Options& options )
+        : DemandTextureLoader( options, InterfaceVersion, sizeof( Options ) )
     {
     }
-    /// Frees each resource of the loader, and waits for the threads of the loader.
-    /// VMM: after abort() it frees nothing, makes no HIP call and waits for no thread. The
-    /// implementation stays alive, with all that it holds: see abort().
+    /// Frees each resource of the loader.
+    /// It waits for the threads of the loader. It does not wait for a ticket, and it does not
+    /// synchronize a stream: see "The end of a loader" above.
+    /// After abort() the two backends differ.
+    /// VMM: the destructor frees nothing, makes no HIP call and waits for no thread. See abort().
+    /// Hardware textures: abort() freed the textures, and the destructor frees the other
+    /// resources with HIP calls.
     ~DemandTextureLoader();
+    DemandTextureLoader( const DemandTextureLoader& )            = delete;
+    DemandTextureLoader& operator=( const DemandTextureLoader& ) = delete;
 
-    // Disable copy
-    DemandTextureLoader(const DemandTextureLoader&) = delete;
-    DemandTextureLoader& operator=(const DemandTextureLoader&) = delete;
-
-    /// Registers an image source and returns the id of its texture. The first id is 0, and each
-    /// new id is the last one plus 1. The pixels are not loaded until a launch requests them.
-    /// The call opens the image, and it throws std::runtime_error when the image does not open
-    /// or when getHash() of the source throws.
-    /// Throws std::invalid_argument for no image source, for metadata that is not valid and for
-    /// a wrong descriptor, and std::runtime_error when Options::maxTextures textures exist. A
-    /// call that throws registers nothing and uses no id.
-    /// The same source object, or a source with the same nonzero getHash(), gets the id of the
-    /// first call.
-    /// The texture has the mip levels of the image source, and the loader builds no other level.
-    /// A source with one level gives a texture with one level. A source with a part of the chain
-    /// gives a texture with that part. A source that names more levels than the full chain of its
-    /// size gives the full chain.
-    /// The ImageSource is retained for the lifetime of the texture.
-    uint32_t createTexture(std::shared_ptr<ImageSource> imageSource, const TextureDescriptor& desc);
+    /// Registers an image and returns the id of its texture. The first id is 0, and each new id
+    /// is the last one plus 1. The pixels are not loaded until a launch requests them.
+    /// VMM: each call returns a new id, also for the same image source. The call does not open
+    /// the image: the loader opens it when a launch first samples the texture, or in
+    /// launchPrepare() with VmmOptions::preloadTextures. An image that does not open is a failed
+    /// request: see Statistics::numFailedRequests.
+    /// Hardware textures: the same source object, or a source with the same nonzero getHash(),
+    /// gets the id of the first call, and that texture keeps its descriptor. The call opens the
+    /// image. It throws std::runtime_error when the image does not open or when getHash() of the
+    /// source throws, and std::invalid_argument for metadata of the image that is not valid.
+    /// Throws std::invalid_argument for no image source and for a wrong descriptor. A wrong
+    /// descriptor has an address mode or a filter mode that HIP does not name, or a
+    /// maxAnisotropy outside 1 to 16. A call that throws registers nothing and uses no id.
+    /// Throws std::runtime_error when Options::maxTextures textures exist.
+    /// The loader keeps the image source until the loader is destroyed.
+    uint32_t createTexture( std::shared_ptr<ImageSource> image, const TextureDescriptor& desc );
 
     /// Prepares the next launch and fills the block. Give the block to the shaders, and after
     /// the launch to processRequests(). The block holds device pointers: it is valid for the
     /// launch that follows, and for no other.
-    /// The call queues the uploads of the device state on the stream.
-    /// The context in the block is a hip_demand::DeviceContext: see deviceContext() of
-    /// DeviceContext.h. Its maxTextures is the number of textures that are registered at this
-    /// call, not Options::maxTextures. On the device, an id at or above that number is an id that
-    /// no texture has. So a block of before a registration does not have the new id: prepare the
-    /// launch after the last registration.
-    /// Throws std::runtime_error for a HIP error. The block is then as it was before the call,
-    /// and the next call queues the uploads again.
-    void launchPrepare(hipStream_t stream, DeviceContextBlock& block);
+    /// The block has the textures that are registered at this call. So prepare the launch after
+    /// the last createTexture().
+    /// VMM: the call does the unloads of unloadTexture() that wait, and it takes the tiles that
+    /// the last pass evicted out of the device state. Hardware textures: the call queues the
+    /// uploads of the device state that changed.
+    /// Throws std::runtime_error for a HIP error.
+    /// After abort() the two backends differ. VMM: the call makes no HIP call and leaves the
+    /// block as it is. Hardware textures: the call still fills the block.
+    void launchPrepare( hipStream_t stream, DeviceContextBlock& block );
 
-    /// Processes the texture requests of the launch that used this block, and returns the ticket
-    /// of the pass. The pass does its work in the call: the ticket is complete when the call
-    /// returns, and the loader starts no thread for it. Its numTasksTotal() is the number of
-    /// requests that the pass took from the launch: 0 says that the launch asked for nothing.
-    /// A request is one entry of the request list of the launch, and two entries can name one
-    /// texture. The number is not the number of textures that the pass loaded.
+    /// Starts the request pass for the launch that used this block, and returns its ticket.
+    /// Hardware textures: the pass does its work in the call, and the ticket is complete.
+    /// VMM: the pass runs on the threads of the loader.
     /// Throws std::invalid_argument for a block that is empty, that has another layout version or
     /// that the other backend filled. The loader then reads no pointer of the block.
-    /// Throws std::runtime_error for a HIP error on the thread of the caller. The pass evicts on
-    /// that thread, and it loads one texture on that thread: a HIP error of the eviction or of
-    /// that load throws too. The texture of that load is then not resident, and the next launch
-    /// requests it again.
+    /// Throws std::runtime_error for a HIP error or a limit on the thread of the caller. Hardware
+    /// textures: the pass evicts on that thread, and it can load a texture on that thread, so an
+    /// error of the eviction or of that load throws too.
     /// Two failures do not make the call throw:
-    ///  - A read that the image source failed. The texture is not resident, and the loader logs
-    ///    the failure one time for the texture.
-    ///  - An error on a thread of the loader. The pass loads two or more textures on these
-    ///    threads. The error goes to the log of the loader one time for each texture, and into
-    ///    Statistics::numFailedRequests. The texture is not resident, and the next launch
-    ///    requests it again.
-    /// After abort() the call returns a complete ticket with no request, and the loader does not
-    /// examine the block.
-    Ticket processRequests(hipStream_t stream, const DeviceContextBlock& block);
+    ///  - A read that the image source failed. VMM: what failed is resident and reads as zero.
+    ///    See Statistics::numFailedReads. Hardware textures: the texture is not resident, the
+    ///    loader logs the failure one time for the texture, and the next launch requests it
+    ///    again.
+    ///  - An error on a thread of the loader. It goes to the log of the loader one time for each
+    ///    texture, and into Statistics::numFailedRequests. The request is not resident, and
+    ///    the next launch requests it again.
+    /// After abort(): a complete ticket with no request. The loader does not read the block.
+    Ticket processRequests( hipStream_t stream, const DeviceContextBlock& block );
 
-    /// Returns the counters of the loader. The call makes no HIP call.
-    /// The call takes the lock of the loader. So it waits while another thread is inside a
-    /// function of the loader that holds the lock during its HIP calls: launchPrepare(), an
-    /// eviction of processRequests(), unloadTexture() and unloadAll().
-    /// This loader fills the fields of both backends and the fields of the hardware backend. It
-    /// gives 0 and false for the fields of the VMM backend, and 0 for numFailedOpens and
-    /// numFailedReads.
-    /// The fields are not one moment of the loader when another thread has a request pass in
-    /// work: the loader reads them one after the other.
+    /// Returns the counters. The call makes no HIP call.
+    /// The call takes a lock of the loader. So it waits while another thread is inside a
+    /// function of the loader that holds that lock during its HIP calls.
+    /// The fields are not one moment of the loader while a request pass is in work: the loader
+    /// reads them one after the other.
     Statistics getStatistics() const;
 
-    /// Frees the device memory of one texture, in the call. The texture stays registered and
-    /// keeps its id. A launch that samples it requests it again.
+    /// Frees the memory of one texture: the pixels (hardware textures), or the tiles and the mip
+    /// tail (VMM). The memory is free at the latest after the next launchPrepare(). The texture
+    /// stays registered and keeps its id. A launch that samples it requests it again.
+    /// Hardware textures: the call frees the memory, with HIP calls.
+    /// VMM: the call makes no HIP call. The next launchPrepare() clears the residence on the
+    /// device and frees the memory. While a ticket is not complete, the unload waits for a later
+    /// launchPrepare(). The metadata of the texture stays loaded.
+    /// The call unloads the texture of this id only, also in a UDIM grid.
     /// An id that no texture has is ignored, with no HIP call. The loader logs the first one.
-    void unloadTexture(uint32_t textureId);
+    /// Complete the ticket of the last pass before the launchPrepare() that follows, and have no
+    /// launch in work that samples the textures of this loader.
+    void unloadTexture( uint32_t textureId );
     /// unloadTexture() for each texture that is registered now.
     void unloadAll();
 
-    /// Abort all pending operations and halt the loader gracefully.
-    /// After calling abort(), no new requests will be processed.
-    /// Safe to call from any thread. Blocks until all in-flight operations complete.
+    /// Stops the loader after a GPU fault, when a HIP call can never return. A second call does
+    /// nothing. After abort() of each backend, processRequests() returns a complete ticket with
+    /// no request, nothing becomes resident, and Ticket::wait() records no event.
+    /// The two backends differ in the other rules.
+    ///
+    /// VMM. abort() makes no HIP call, waits for no thread and for no lock that a thread holds
+    /// during a HIP call, and frees nothing. It drops the requests that wait for a thread of the
+    /// loader, cancels the unloads that wait, and completes each ticket, so that Ticket::wait()
+    /// returns.
+    /// After it, each function returns with no HIP call: launchPrepare() leaves the block as it
+    /// is, processRequests() returns a complete ticket, and unloadTexture() and unloadAll() do
+    /// nothing. Nothing is freed.
+    /// The destructor of an aborted loader frees nothing: the memory of the loader is lost. The
+    /// tiles and their mappings, the reserved addresses, the buffers, the kernels, the threads
+    /// and the image sources all stay, because a thread of the loader or the stream can still
+    /// use them. A program that only wants the memory back destroys the loader and does not call
+    /// abort().
+    /// abort() cannot stop a thread that is inside a HIP call or inside a read of an image
+    /// source. A thread of the loader ends that call and then leaves its request. A caller that
+    /// is inside launchPrepare() or processRequests() when abort() comes ends that function.
+    /// abort() does not wait for it. getStatistics() and createTexture() make no HIP call, but
+    /// they wait for such a caller.
+    ///
+    /// Hardware textures. abort() waits for the threads of the loader, and it frees the memory
+    /// of each texture with HIP calls. So it can wait for a HIP call that does not return.
+    /// After it, launchPrepare() still fills the block, and unloadTexture() and unloadAll()
+    /// still make their HIP calls. The destructor frees the other resources of the loader.
     void abort();
-
-    /// Check if the loader has been aborted.
+    /// True after abort().
     bool isAborted() const;
 
-private:
+  private:
     /// The constructor inside the library. The inline constructor gives it the InterfaceVersion
-    /// and the sizeof( Options ) of the header of the client, and it refuses other values than
-    /// its own with std::invalid_argument.
-    DemandTextureLoader(const Options& options, uint32_t interfaceVersion, size_t optionsBytes);
+    /// and the sizeof( Options ) of the header of the client. It throws std::invalid_argument
+    /// for a value that is not its own.
+    DemandTextureLoader( const Options& options, uint32_t interfaceVersion, size_t optionsBytes );
 
     class Impl;  // The hardware implementation or the VMM implementation, inside the library.
     std::unique_ptr<Impl> impl_;
     friend struct internal::LoaderAccess;
 };
 
-} // namespace hip_demand
+}  // namespace hip_demand
