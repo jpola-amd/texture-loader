@@ -3,7 +3,8 @@
 //
 // Each test shows a rule that the comments of DemandTextureLoader.h state for both backends. One body runs for each
 // backend: the backend is the parameter of the test. A test is the code of a client. It uses the public class and
-// the block, and no function of an implementation.
+// the block, and no function of an implementation. One part is not of a client: two tests read the count of the hook
+// of the library for HIP calls (LoaderHipRecords).
 //
 // One stream. A test gives each loader one stream, for each launchPrepare() and each processRequests(). The launch of
 // the test is on that stream too.
@@ -834,9 +835,9 @@ TEST_P( LoaderContractTest, AnUnloadedTextureIsRequestedAgainAndKeepsItsId )
 // the hook counts no call of that function.
 TEST_P( LoaderContractTest, UnloadTextureIgnoresAnIdThatNoTextureHas )
 {
-    const Backend      backend = GetParam();
-    LoaderHipRecords   records;
-    Client&            client = makeClient( optionsOf( backend ) );
+    const Backend    backend = GetParam();
+    LoaderHipRecords records;
+    Client&          client = makeClient( optionsOf( backend ) );
     ASSERT_NE( client.loader, nullptr );
     DemandTextureLoader& loader = *client.loader;
     const auto           image  = std::make_shared<ContractImage>( 256, 256, 81 );
