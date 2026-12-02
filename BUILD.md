@@ -525,7 +525,7 @@ ls build\Release\render_kernel.co
 
 **Solution**: Increase buffer size:
 ```cpp
-options.maxRequestsPerLaunch = renderWidth * renderHeight;
+options.maxRequests = renderWidth * renderHeight;
 ```
 
 ### Slow Loading

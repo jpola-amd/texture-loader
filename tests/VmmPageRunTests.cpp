@@ -132,6 +132,8 @@ TEST_F( VmmPageRunTest, WithABudgetEveryTileHasItsOwnMapping )
 // Each budget above zero is a limit, also one that no device can reach. The loader does not try to map that memory:
 // the test loads 16 tiles. A loader with a limit gives each tile a mapping of its own. A loader with no limit maps
 // the 16 neighbours of one pass in one run.
+// The limit is strict here: the loader refuses each tile that does not fit. With these budgets each tile fits. A page
+// count that lost its upper 32 bits is 0 pages for 2^48 bytes, and the loader then refuses each tile.
 TEST_F( VmmPageRunTest, AVeryLargeBudgetIsStillALimit )
 {
     static_assert( sizeof( size_t ) >= 8, "the test gives budgets of 2^48 bytes and more" );
@@ -140,8 +142,9 @@ TEST_F( VmmPageRunTest, AVeryLargeBudgetIsStillALimit )
     for( size_t bytes : { oldNoLimit, size_t{ 1 } << 48, size_t{ SIZE_MAX } } )
     {
         SCOPED_TRACE( testing::Message() << bytes << " bytes" );
-        Options options         = unlimitedOptions();
-        options.maxTextureBytes = bytes;
+        Options options                 = unlimitedOptions();
+        options.maxTextureBytes         = bytes;
+        options.vmm.strictPhysicalLimit = true;
         createLoader( options );
         EXPECT_TRUE( impl_->budget().limited );
         EXPECT_EQ( impl_->budget().pages, bytes / pageBytes );
