@@ -1,8 +1,10 @@
 #pragma once
 
+#include "../Internal/HipCalls.h"
 #include "../Internal/HipCheck.h"
 #include "../Internal/Utils.h"
 #include "HipEventPool.h"
+#include <DemandLoading/Logging.h>
 #include <DemandLoading/VmmDeviceContext.h>
 #include <algorithm>
 #include <atomic>
@@ -22,15 +24,25 @@ namespace hip_demand::vmm {
 class PinnedUploadPool : NonCopyble
 {
   public:
-    PinnedUploadPool( size_t maxPendingUploads )
+    // faults is the place where a test makes a retirement fail. It can be null.
+    PinnedUploadPool( size_t maxPendingUploads, const internal::HipCalls* faults = nullptr )
         : maxPendingUploads_( std::max<size_t>( maxPendingUploads, 1 ) )
+        , faults_( faults )
         , eventPool_( 10 )
     {
     }
 
     ~PinnedUploadPool()
     {
-        drain();
+        // A destructor throws nothing.
+        try
+        {
+            drain();
+        }
+        catch( ... )
+        {
+            logMessage( LogLevel::Error, "vmm loader: the upload pool did not wait for each of its uploads" );
+        }
 
         for( auto& [size, buffers] : available_ )
         {
@@ -43,6 +55,8 @@ class PinnedUploadPool : NonCopyble
     /// copy from it may still be queued, and its memory is not used again. Takes no lock.
     void abandon() { abandoned_.store( true ); }
 
+    // A pinned buffer for one upload. Its owner calls retire() at the end of its normal path: a retirement can
+    // fail, and that failure is one of the owner. The destructor is for the unwinding only.
     template <typename T>
     class Buffer
     {
@@ -53,13 +67,29 @@ class PinnedUploadPool : NonCopyble
             , stream_( stream )
         {
         }
+        // For a buffer that its owner did not retire: the owner left by an exception. The destructor retires the
+        // buffer and throws nothing. A retirement that fails here goes to the log, and the memory of the buffer
+        // does not go back into the pool, as after abandon().
         ~Buffer()
         {
             if( pool_ && memory_.ptr )
-                pool_->retire( memory_, stream_ );
+                pool_->retireQuietly( memory_, stream_ );
             pool_   = nullptr;
             memory_ = {};
             stream_ = nullptr;
+        }
+
+        // Gives the buffer back to the pool. The pool uses the memory again after the stream ran the copies that
+        // were queued before this call.
+        // Throws for a HIP error. The memory then does not go back into the pool, as after abandon(). In each case
+        // the buffer is empty after the call, and its destructor does nothing more.
+        void retire()
+        {
+            if( !pool_ || !memory_.ptr )
+                return;
+            HostSpan<T> memory = memory_;
+            memory_            = {};
+            pool_->retire( memory, stream_ );
         }
 
         Buffer( const Buffer& )                      = delete;
@@ -87,27 +117,62 @@ class PinnedUploadPool : NonCopyble
         return Buffer<T>( this, HostSpan<T>( reinterpret_cast<T*>( bytes.ptr ), count ), stream );
     }
 
+    // Takes the memory of a buffer back. The memory waits for an event on the stream, behind the copies that were
+    // queued from it, and then goes into the pool again.
+    // Throws when a step fails: the event, its record, or the memory of the entry. The memory then does not go
+    // back into the pool: a copy from it can still be queued, and without the event the pool does not know when
+    // that copy ran. In each case span is empty after the call.
     template <typename T>
     void retire( HostSpan<T>& span, hipStream_t stream )
     {
         assert( span.ptr );
+        const HostSpan<uint8_t> memory( reinterpret_cast<uint8_t*>( span.ptr ), span.sizeInBytes() );
+        span = {};
 
         if( abandoned_.load() )
-        {
-            span = {};
             return;
-        }
 
         std::lock_guard<std::mutex> lock( mutex_ );
 
-        Pending async = {
-            HostSpan<uint8_t>( reinterpret_cast<uint8_t*>( span.ptr ), span.sizeInBytes() ),
-            eventPool_.acquire()
-        };
-        HIP_CHECK( hipEventRecord( async.event, stream ) );
-        pendingQueue_.push_back( async );
+        const hipEvent_t event = eventPool_.acquire();
+        try
+        {
+            if( faults_ )
+                HIP_CHECK( faults_->call( internal::HipOperation::VmmRetireUpload, [&] { return hipEventRecord( event, stream ); } ) );
+            else
+                HIP_CHECK( hipEventRecord( event, stream ) );
+            pendingQueue_.push_back( Pending{ memory, event } );
+        }
+        catch( ... )
+        {
+            eventPool_.release( event );
+            throw;
+        }
+    }
 
-        span = {};
+    // retire() for a destructor: it throws nothing. A retirement that fails goes to the log.
+    template <typename T>
+    void retireQuietly( HostSpan<T>& span, hipStream_t stream ) noexcept
+    {
+        const size_t bytes = span.sizeInBytes();
+        try
+        {
+            try
+            {
+                retire( span, stream );
+            }
+            catch( const std::exception& e )
+            {
+                logMessage( LogLevel::Error, "vmm loader: an upload buffer of %zu bytes did not go back into its pool: %s", bytes, e.what() );
+            }
+            catch( ... )
+            {
+                logMessage( LogLevel::Error, "vmm loader: an upload buffer of %zu bytes did not go back into its pool", bytes );
+            }
+        }
+        catch( ... )
+        {
+        }
     }
 
     void drain()
@@ -173,6 +238,7 @@ class PinnedUploadPool : NonCopyble
     }
 
     const size_t                                     maxPendingUploads_;
+    const internal::HipCalls* const                  faults_;
     std::atomic<bool>                                abandoned_{ false };
     std::mutex                                       mutex_;
     HipEventPool                                     eventPool_;

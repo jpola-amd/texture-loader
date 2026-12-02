@@ -177,7 +177,7 @@ DemandTextureLoaderImpl::DemandTextureLoaderImpl( const Options& options )
     , resourceTable_( resourceTableOf( options_ ) )
     , pageTable_( createPageTable( options_ ) )
     , requestProcessor_( this, options_.maxThreads, options_.maxRequests )
-    , uploadPool_( requestProcessor_.threadCount() * 3 )
+    , uploadPool_( requestProcessor_.threadCount() * 3, &hipCalls_ )
     , bits_( resourceTable_.count() )
 {
     // Before the first pass has planned, preloadTextures() may map up to the budget.
@@ -231,8 +231,20 @@ void DemandTextureLoaderImpl::init()
 
 DemandTextureLoaderImpl::~DemandTextureLoaderImpl()
 {
-    requestProcessor_.stop();
-    uploadPool_.drain();
+    // A destructor throws nothing. What follows frees with calls that only warn.
+    try
+    {
+        requestProcessor_.stop();
+        uploadPool_.drain();
+    }
+    catch( const std::exception& e )
+    {
+        logMessage( LogLevel::Error, "vmm loader: the end of the loader did not wait for its workers and its uploads: %s", e.what() );
+    }
+    catch( ... )
+    {
+        logMessage( LogLevel::Error, "vmm loader: the end of the loader did not wait for its workers and its uploads" );
+    }
 
     if( kernels_.module )
     {
@@ -788,6 +800,11 @@ void DemandTextureLoaderImpl::preloadTextures( hipStream_t stream, uint32_t firs
         {
             reportOnce( resourceId, e.what() );
         }
+        catch( ... )
+        {
+            // Each type ends here: the claim of the resource must end below.
+            reportOnce( resourceId, "an exception that is no std::exception" );
+        }
         endLoading( resourceId, resident );
         if( resident )
             loaded.push_back( resourceId );
@@ -840,6 +857,8 @@ void DemandTextureLoaderImpl::preloadTextures( hipStream_t stream, uint32_t firs
         auto           upload = uploadPool_.acquire<uint32_t>( chunkSize, stream );
         std::copy_n( loaded.data() + first, count, upload.span().ptr );
         publishResources( stream, upload.span(), count );
+        // On the thread of the caller: a retirement that fails throws to the caller of launchPrepare().
+        upload.retire();
     }
 }
 
@@ -947,6 +966,7 @@ void DemandTextureLoaderImpl::processTextureInfo( hipStream_t stream, DemandText
         texture.info = info;
         *upload      = info;
         memcpyHtoD( deviceContext_.textureInfos.subspan( textureId, 1 ), upload.span(), stream );
+        upload.retire();
         return;
     }
 
@@ -992,6 +1012,8 @@ void DemandTextureLoaderImpl::processTextureInfo( hipStream_t stream, DemandText
 
     *upload = texture.info;
     memcpyHtoD( deviceContext_.textureInfos.subspan( textureId, 1 ), upload.span(), stream );
+    // The end of the normal path. A retirement that fails is a failure of this request.
+    upload.retire();
 }
 
 void DemandTextureLoaderImpl::assignLevelPages( DemandTextureImpl& texture, uint32_t firstLevel, uint32_t endLevel )
@@ -1047,11 +1069,15 @@ void DemandTextureLoaderImpl::processCascade( hipStream_t stream, const Resource
 
     // The requests of one pass are processed in any order: a coarser one may find the texture extended already.
     if( cascade.level >= texture.info.cascadeLevel )
+    {
+        upload.retire();
         return;
+    }
 
     assignLevelPages( texture, cascade.level, texture.info.cascadeLevel );
     *upload = texture.info;
     memcpyHtoD( deviceContext_.textureInfos.subspan( cascade.textureId, 1 ), upload.span(), stream );
+    upload.retire();
 }
 
 template <class Read>
@@ -1124,6 +1150,7 @@ bool DemandTextureLoaderImpl::processTile( hipStream_t stream, const Resource::T
         if( shared != whiteBlack_.pages.end() )
         {
             pageSystem_.mapAlias( t.pageId, shared->second );
+            pageBuffer.retire();
             return false;
         }
 
@@ -1137,6 +1164,7 @@ bool DemandTextureLoaderImpl::processTile( hipStream_t stream, const Resource::T
             memcpyHtoD( pageSystem_.page( t.pageId ).subspan( 0, tileBytes ), tileSpan, stream );
             addTransferredBytes( tileBytes );
             whiteBlack_.pages.emplace( std::move( key ), physicalPageId );
+            pageBuffer.retire();
             return true;
         }
     }
@@ -1145,6 +1173,9 @@ bool DemandTextureLoaderImpl::processTile( hipStream_t stream, const Resource::T
     throwIfAborted();
     memcpyHtoD( pageSystem_.page( t.pageId ).subspan( 0, tileBytes ), tileSpan, stream );
     addTransferredBytes( tileBytes );
+    // The end of the normal path. A retirement that fails is a failure of this request: the tile stays not
+    // resident, with its page mapped, and the next request for it uses that page.
+    pageBuffer.retire();
     return true;
 }
 
@@ -1174,6 +1205,7 @@ void DemandTextureLoaderImpl::processMipTail( hipStream_t stream, const DemandTe
     throwIfAborted();
     memcpyHtoD( pageSystem_.page( pageId ), pageBuffer.span(), stream );
     addTransferredBytes( pageBuffer.span().sizeInBytes() );
+    pageBuffer.retire();
 }
 
 Statistics DemandTextureLoaderImpl::getStatistics() const
@@ -1317,6 +1349,8 @@ void DemandTextureLoaderImpl::unloadPendingTextures( hipStream_t stream )
             void*          args[]             = { &deviceContext_, &count };
             memcpyHtoD( deviceContext_.processedResources, upload.span(), count, stream );
             HIP_CHECK( hipModuleLaunchKernel( kernels_.updateUnloadedResources, gridSize, 1, 1, blockSize, 1, 1, 0, stream, args, nullptr ) );
+            // On the thread of the caller: a retirement that fails throws to the caller of launchPrepare().
+            upload.retire();
         }
         // The pages go in this call, so the device must not see them resident when it returns.
         HIP_CHECK( hipStreamSynchronize( stream ) );

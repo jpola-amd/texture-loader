@@ -84,6 +84,15 @@ class VmmPassFailureTest : public VmmLoaderTest
         return ticket;
     }
 
+    // The number of retirements of an upload buffer that the test made fail.
+    size_t failedRetirements() const
+    {
+        size_t count = 0;
+        for( const auto& record : faults_->records() )
+            count += record.operation == HipOperation::VmmRetireUpload && record.injected ? 1 : 0;
+        return count;
+    }
+
     uint32_t residentCount( const std::vector<uint32_t>& pageIds )
     {
         uint32_t count = 0;
@@ -316,6 +325,99 @@ TEST_F( VmmPassFailureTest, APublicationThatFailsAgainThrowsToTheCallerAndStays 
     ASSERT_EQ( hipStreamSynchronize( stream_ ), hipSuccess );
     EXPECT_EQ( residentCount( pages_ ), 2u );
     EXPECT_EQ( pass( tiles_ ).numTasksTotal(), 0 );
+}
+
+// The cleanup of a request throws nothing. A worker retires its upload buffer at the end of its request, and that
+// step can fail: it records an event. Here it fails for a request that had no other error. The failure is one of
+// the request: it counts 1, the log has it, and the task of the ticket ends. Before, the destructor of the buffer
+// did this step, and an exception there ended the process.
+TEST_F( VmmPassFailureTest, ARetirementThatFailsAtTheEndOfARequestFailsTheRequest )
+{
+    ASSERT_NO_FATAL_FAILURE( createLoaderAndTexture( defaultOptions(), 1 ) );
+
+    faults_->fail( HipOperation::VmmRetireUpload, hipErrorOutOfMemory );
+    LoaderLogCapture log;
+    Ticket           ticket = pass( tiles_ );
+    const std::string logged = log.stop();
+    EXPECT_EQ( failedRetirements(), 1u );
+    EXPECT_EQ( ticket.numTasksTotal(), 1 );
+    EXPECT_EQ( ticket.numTasksRemaining(), 0 );
+    EXPECT_EQ( impl_->passesInWork(), 0u );
+    EXPECT_EQ( impl_->failedRequestCount(), 1u );
+    EXPECT_EQ( countLines( logged, "vmm loader: resource " + std::to_string( tiles_[0] ) ), 1u ) << logged;
+    // What the failure leaves: the tile is not resident, and its page is mapped.
+    EXPECT_FALSE( isResident( pages_[0] ) );
+    EXPECT_EQ( impl_->physicalPageCount(), 1u );
+
+    // The next launch requests the tile again. The request uses the page that is mapped, and the tile is resident.
+    ticket = pass( tiles_ );
+    EXPECT_EQ( ticket.numTasksTotal(), 1 );
+    EXPECT_EQ( ticket.numTasksRemaining(), 0 );
+    EXPECT_TRUE( isResident( pages_[0] ) );
+    EXPECT_EQ( readPage( pages_[0], 4 ), TestImage::tileMarker( 0, 0, 0 ) );
+    EXPECT_EQ( impl_->physicalPageCount(), 1u );
+    EXPECT_EQ( impl_->failedRequestCount(), 1u );
+}
+
+// Here a request fails, and the retirement of its buffer fails during the unwinding, in the destructor of the
+// buffer. The destructor throws nothing: the process lives, and the ticket completes. The request has the count
+// of its first failure only.
+TEST_F( VmmPassFailureTest, ARetirementThatFailsDuringTheUnwindingEndsNothing )
+{
+    Options options             = defaultOptions();
+    options.vmm.maxVirtualPages = 16;
+    options.maxTextureBytes     = pagesToBytes( 16 );
+    createLoaderWithFaults( options );
+    ASSERT_NE( impl_, nullptr );
+    // 22 pages: the request for the metadata fails at the limit of the addresses, with its upload buffer in use.
+    const uint32_t large    = loader_->createTexture( std::make_shared<TestImage>( 1024, 1024, 11, TestImage::Pattern::Tiles ), TextureDescriptor{} );
+    const uint32_t resource = textureInfoResourceId( large );
+
+    faults_->fail( HipOperation::VmmRetireUpload, hipErrorOutOfMemory );
+    LoaderLogCapture log;
+    Ticket           ticket = pass( { resource } );
+    const std::string logged = log.stop();
+    EXPECT_EQ( failedRetirements(), 1u ) << "the destructor of the buffer came to the retirement";
+    EXPECT_EQ( ticket.numTasksTotal(), 1 );
+    EXPECT_EQ( ticket.numTasksRemaining(), 0 );
+    EXPECT_EQ( impl_->passesInWork(), 0u );
+    EXPECT_FALSE( isResourceResident( resource ) );
+    EXPECT_EQ( impl_->failedRequestCount(), 1u ) << "the second failure adds no count";
+    EXPECT_EQ( countLines( logged, "Maximum demand virtual page count exceeded" ), 1u ) << logged;
+    EXPECT_EQ( countLines( logged, "did not go back into its pool" ), 1u ) << logged;
+
+    // The next pass completes.
+    const uint32_t          small = loader_->createTexture( std::make_shared<TestImage>( 256, 256, 1, true, 0x5A ), TextureDescriptor{} );
+    const DeviceTextureInfo info  = loadTextureInfo( small );
+    ticket                        = pass( { pageResourceId( tilePageId( info, 0, 0, 0 ) ) } );
+    EXPECT_EQ( ticket.numTasksTotal(), 1 );
+    EXPECT_TRUE( isResident( tilePageId( info, 0, 0, 0 ) ) );
+    EXPECT_EQ( pageValue( tilePageId( info, 0, 0, 0 ) ), 0x5A );
+}
+
+// On the thread of the caller a retirement that fails throws to the caller, and it does not count. Here it is the
+// buffer of the publication of launchPrepare(), with the preload.
+TEST_F( VmmPassFailureTest, ARetirementThatFailsInLaunchPrepareThrowsToTheCaller )
+{
+    Options options             = defaultOptions();
+    options.vmm.preloadTextures = true;
+    createLoaderWithFaults( options );
+    ASSERT_NE( impl_, nullptr );
+    // One level, so no mip tail: the preload has the buffer of the metadata, and then that of its publication.
+    const uint32_t texture = loader_->createTexture( tilesImage(), TextureDescriptor{} );
+
+    faults_->fail( HipOperation::VmmRetireUpload, hipErrorOutOfMemory, 2 );
+    const std::string text = hip_demand::test::thrownText<std::runtime_error>( [&] { loader_->launchPrepare( stream_, block_ ); } );
+    EXPECT_TRUE( hip_demand::test::namesHipError( text, hipErrorOutOfMemory ) ) << text;
+    EXPECT_EQ( failedRetirements(), 1u );
+    EXPECT_EQ( impl_->failedRequestCount(), 0u );
+
+    // The publication was queued before the retirement. The next launchPrepare() works.
+    loader_->launchPrepare( stream_, block_ );
+    ASSERT_EQ( hipStreamSynchronize( stream_ ), hipSuccess );
+    EXPECT_TRUE( matches( block_, Backend::Vmm ) );
+    EXPECT_TRUE( isResourceResident( textureInfoResourceId( texture ) ) );
+    EXPECT_TRUE( readTextureInfo( texture ).isLoaded() );
 }
 
 // The start of a worker. A worker that cannot select the device does not leave the queue: it takes requests and

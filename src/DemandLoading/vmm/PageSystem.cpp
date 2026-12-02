@@ -88,9 +88,21 @@ PageSystem::~PageSystem()
         unmappedPages = true;
     }
     // The address space may be reserved again, by another page system, while the device still holds translations of
-    // these mappings.
+    // these mappings. A destructor throws nothing: a failure goes to the log.
     if( unmappedPages )
-        invalidateDeviceTlb();
+    {
+        try
+        {
+            invalidateDeviceTlb();
+        }
+        catch( const std::exception& e )
+        {
+            std::cerr << "WARN the page system did not invalidate the device TLB: " << e.what() << std::endl;
+        }
+        catch( ... )
+        {
+        }
+    }
 
     for( PhysicalPage& physicalPage : physical_.pages )
     {

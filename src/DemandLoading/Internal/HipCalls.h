@@ -25,8 +25,8 @@ enum class HipOperation {
     // The boundaries of the request pass of the VMM loader, where a test makes a failure: the
     // start of a pass on the thread of the caller, the planning in the stream callback, the
     // submission of the requests to the workers, one request, the last publication of a pass,
-    // and the start of a worker.
-    VmmStartPass, VmmPlanPass, VmmSubmitPass, VmmRequest, VmmPublish, VmmWorkerStart
+    // and the start of a worker. The last one is the retirement of an upload buffer.
+    VmmStartPass, VmmPlanPass, VmmSubmitPass, VmmRequest, VmmPublish, VmmWorkerStart, VmmRetireUpload
 };
 
 #ifdef HIP_DEMAND_TEST_HOOKS
