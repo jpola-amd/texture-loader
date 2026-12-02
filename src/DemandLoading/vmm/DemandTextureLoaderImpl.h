@@ -146,6 +146,14 @@ class DemandTextureLoaderImpl final : public internal::LoaderAccess::Impl, NonCo
         uint64_t pages   = 0;      // Options::maxTextureBytes / 65536. 1 or more when limited.
     };
 
+    /// Examines each option that this backend reads, and returns the options. Throws std::invalid_argument for the
+    /// first wrong one, in this order: the tag (requireVmmBackend()), the budget (budgetOf()),
+    /// VmmOptions::maxVirtualPages (PageSystem::validateVirtualPageCount()), Options::maxTextures and the resource
+    /// ids (resourceTableOf()), and an Options::maxRequests of 0. Makes no HIP call and does not examine
+    /// Options::hardware.
+    /// The constructor calls it for its first member that reads the options. So each check of the options comes
+    /// before the first HIP call of the loader, which the page system makes.
+    static const Options& requireValidOptions( const Options& options );
     /// Refuses options that came to the wrong loader: a backend tag that is not Backend::Vmm. Throws
     /// std::invalid_argument. Makes no HIP call and does not examine Options::hardware. Returns the options.
     static const Options& requireVmmBackend( const Options& options );
@@ -253,8 +261,9 @@ class DemandTextureLoaderImpl final : public internal::LoaderAccess::Impl, NonCo
     void          addTransferredBytes( size_t bytes );
 
     mutable std::mutex mutex_;
+    // The first member that reads the options: requireValidOptions() examines each option here, before pageSystem_
+    // makes the first HIP call of the loader.
     Options            options_{};
-    // Before pageSystem_: the tag and the budget are examined before the first HIP call, which the page system makes.
     Budget             budget_{};
     PageSystem         pageSystem_;
     // The places of a request pass where a test makes a failure (Internal/HipCalls.h). Without the test hooks it

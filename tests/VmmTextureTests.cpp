@@ -139,6 +139,122 @@ TEST_F( VmmTextureTest, OptionsOfAnotherBackendAreRefusedFirst )
     EXPECT_NO_THROW( createLoader( defaultOptions() ) );
 }
 
+// Each check of the options is in one function, which makes no HIP call. The constructor of the implementation calls
+// it for its first member that reads the options, before the page system makes the first HIP call of the loader: read
+// in vmm/DemandTextureLoaderImpl.cpp. The VMM loader has no hook that counts its HIP calls, so this test shows the
+// function and the order of its checks, and the test below shows that the creation gives the same texts.
+// No fixture: the function needs no device.
+TEST( VmmOptionsCheck, OneFunctionExaminesEachOptionInOrder )
+{
+    const auto errorOf = []( const Options& options ) -> std::string {
+        try
+        {
+            DemandTextureLoaderImpl::requireValidOptions( options );
+        }
+        catch( const std::invalid_argument& error )
+        {
+            return error.what();
+        }
+        return "no std::invalid_argument";
+    };
+    const auto names = [&]( const Options& options, const char* field ) {
+        const std::string text = errorOf( options );
+        return testing::AssertionResult( text.find( field ) != std::string::npos ) << "the text is: " << text;
+    };
+
+    Options valid{};
+    valid.backend             = Backend::Vmm;
+    valid.vmm.maxVirtualPages = 4096;
+    EXPECT_EQ( &DemandTextureLoaderImpl::requireValidOptions( valid ), &valid );
+
+    // Each wrong option alone.
+    Options options = valid;
+    options.backend = Backend::HardwareTextures;
+    EXPECT_TRUE( names( options, "Options::backend" ) );
+    options                 = valid;
+    options.maxTextureBytes = 65535;
+    EXPECT_TRUE( names( options, "Options::maxTextureBytes" ) );
+    options                     = valid;
+    options.vmm.maxVirtualPages = 0;
+    EXPECT_TRUE( names( options, "maxVirtualPages" ) );
+    options.vmm.maxVirtualPages = PageSystem::MAX_VIRTUAL_PAGES + 1;
+    EXPECT_TRUE( names( options, "maxVirtualPages" ) );
+    options             = valid;
+    options.maxTextures = 0;
+    EXPECT_TRUE( names( options, "maxTextures" ) );
+    options.maxTextures = 1024 * 1024 + 1;
+    EXPECT_TRUE( names( options, "maxTextures" ) );
+    options             = valid;
+    options.maxRequests = 0;
+    EXPECT_TRUE( names( options, "Options::maxRequests" ) );
+
+    // The order: each option is wrong, and the checks come one after the other as the wrong ones are corrected.
+    options                     = valid;
+    options.backend             = Backend::None;
+    options.maxTextureBytes     = 1;
+    options.vmm.maxVirtualPages = 0;
+    options.maxTextures         = 0;
+    options.maxRequests         = 0;
+    EXPECT_TRUE( names( options, "Options::backend" ) );
+    options.backend = Backend::Vmm;
+    EXPECT_TRUE( names( options, "Options::maxTextureBytes" ) );
+    options.maxTextureBytes = 0;
+    EXPECT_TRUE( names( options, "maxVirtualPages" ) );
+    options.vmm.maxVirtualPages = 4096;
+    EXPECT_TRUE( names( options, "maxTextures" ) );
+    options.maxTextures = 16;
+    EXPECT_TRUE( names( options, "Options::maxRequests" ) );
+    options.maxRequests = 1;
+    EXPECT_EQ( errorOf( options ), "no std::invalid_argument" );
+
+    // The group of the other backend is not examined.
+    options.hardware.minResidentFrames = ~0u;
+    EXPECT_EQ( errorOf( options ), "no std::invalid_argument" );
+}
+
+// The creation refuses a wrong maxTextures and a maxRequests of 0 with std::invalid_argument, as it refuses the tag,
+// the budget and the number of virtual pages. The text is that of the check: the creation did not come to a later
+// step. Before, the loader examined these two fields after its first HIP calls.
+TEST_F( VmmTextureTest, TheNumberOfTexturesAndOfRequestsIsExaminedWithTheOtherOptions )
+{
+    const auto errorOf = []( const Options& options ) -> std::string {
+        try
+        {
+            createDemandTextureLoader( options );
+        }
+        catch( const std::invalid_argument& error )
+        {
+            return error.what();
+        }
+        catch( const std::exception& error )
+        {
+            return std::string( "another exception: " ) + error.what();
+        }
+        return "no exception";
+    };
+
+    Options options     = defaultOptions();
+    options.maxTextures = 0;
+    EXPECT_NE( errorOf( options ).find( "maxTextures" ), std::string::npos ) << errorOf( options );
+    options.maxTextures = 1024 * 1024 + 1;
+    EXPECT_NE( errorOf( options ).find( "maxTextures" ), std::string::npos ) << errorOf( options );
+    options             = defaultOptions();
+    options.maxRequests = 0;
+    EXPECT_NE( errorOf( options ).find( "Options::maxRequests" ), std::string::npos ) << errorOf( options );
+
+    // The number of virtual pages comes before the number of textures, and that one before the number of requests.
+    options                     = defaultOptions();
+    options.vmm.maxVirtualPages = 0;
+    options.maxTextures         = 0;
+    options.maxRequests         = 0;
+    EXPECT_NE( errorOf( options ).find( "maxVirtualPages" ), std::string::npos ) << errorOf( options );
+    options.vmm.maxVirtualPages = 4096;
+    EXPECT_NE( errorOf( options ).find( "maxTextures" ), std::string::npos ) << errorOf( options );
+
+    // The control: the same options with valid values make a loader.
+    EXPECT_NO_THROW( createLoader( defaultOptions() ) );
+}
+
 // --- the resource ids of the options ---
 
 // No fixture: the function needs no device. Options whose resources do not fit 32 bits are a wrong argument. The
