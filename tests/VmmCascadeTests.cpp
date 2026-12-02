@@ -12,8 +12,8 @@ class VmmCascadeTest : public VmmLoaderTest
   protected:
     static Options cascadeOptions()
     {
-        Options options        = defaultOptions();
-        options.enableCascades = true;
+        Options options            = defaultOptions();
+        options.vmm.enableCascades = true;
         return options;
     }
 
@@ -36,7 +36,7 @@ TEST_F( VmmCascadeTest, ResourceTableHasCascadesOnlyWhenEnabled )
 {
     createLoader( defaultOptions() );
     EXPECT_EQ( context_.resourceTable.cascades.count, 0u );
-    EXPECT_EQ( context_.resourceTable.count(), options_.maxVirtualPages + options_.maxTextures );
+    EXPECT_EQ( context_.resourceTable.count(), options_.vmm.maxVirtualPages + options_.maxTextures );
 
     createLoader( cascadeOptions() );
     EXPECT_EQ( context_.resourceTable.cascades.start, context_.resourceTable.textureInfos.end() );

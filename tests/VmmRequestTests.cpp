@@ -107,9 +107,9 @@ TEST_F( VmmRequestTest, RequestsOutsideAnyTextureAreDropped )
     EXPECT_EQ( image->getNumTilesRead(), 0u );
 
     // A texture that does not exist, and a page no texture reaches.
-    requestResources( { textureInfoResourceId( 5 ), pageResourceId( options_.maxVirtualPages - 1 ) } );
+    requestResources( { textureInfoResourceId( 5 ), pageResourceId( options_.vmm.maxVirtualPages - 1 ) } );
     EXPECT_FALSE( isResourceResident( textureInfoResourceId( 5 ) ) );
-    EXPECT_FALSE( isResident( options_.maxVirtualPages - 1 ) );
+    EXPECT_FALSE( isResident( options_.vmm.maxVirtualPages - 1 ) );
 
     // Once the metadata is there, the page is a tile.
     const DeviceTextureInfo info = loadTextureInfo( texture );

@@ -46,7 +46,7 @@ class PageSystem : NonCopyble
 
     // The most pages a page system reserves addresses for: 1 TiB. A size that the HIP runtime cannot reserve crashes
     // the process inside hipMemAddressReserve() and returns no error, and that size differs between runtimes (see
-    // Options::maxVirtualPages). So a larger size is refused before the call.
+    // VmmOptions::maxVirtualPages). So a larger size is refused before the call.
     static constexpr uint32_t MAX_VIRTUAL_PAGES = 16 * 1024 * 1024;
 
     /// Throws std::invalid_argument when the page count is zero or more than MAX_VIRTUAL_PAGES. Makes no HIP call.

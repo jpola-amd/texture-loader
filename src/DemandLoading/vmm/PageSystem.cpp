@@ -33,7 +33,7 @@ std::string PageSystem::reservationError( uint32_t maxVirtualPages, hipError_t e
 {
     std::ostringstream message;
     message << "Cannot reserve " << addressGiB( maxVirtualPages ) << " GiB of virtual addresses for " << maxVirtualPages
-            << " pages of 64 KiB (Options::maxVirtualPages): hipMemAddressReserve returned "
+            << " pages of 64 KiB (VmmOptions::maxVirtualPages): hipMemAddressReserve returned "
             << hipGetErrorString( error ) << " (code " << static_cast<int>( error ) << ")";
     return message.str();
 }

@@ -52,30 +52,10 @@ class ProcessRequestCallback : public HipCallback
 constexpr uint32_t maxTexturesLimit = 1024 * 1024;
 constexpr uint32_t maxMipLevels = 32;
 
-ResourceTable createResourceTable( const Options& options )
-{
-    if( options.maxTextures == 0 || options.maxTextures > maxTexturesLimit )
-        throw std::invalid_argument( "maxTextures must be between 1 and " + std::to_string( maxTexturesLimit ) );
-
-    ResourceTable table{};
-    table.textureTiles = ResourceTable::Range( 0, options.maxVirtualPages );
-    table.textureInfos = ResourceTable::Range( table.textureTiles.end(), options.maxTextures );
-    const uint32_t cascadeCount = options.enableCascades ? options.maxTextures * MAX_TILED_MIP_LEVELS : 0;
-    table.cascades              = ResourceTable::Range( table.textureInfos.end(), cascadeCount );
-
-    uint32_t resourceCount = 0;
-    if( !safeAdd( table.textureTiles.count, table.textureInfos.count, resourceCount )
-        || !safeAdd( resourceCount, table.cascades.count, resourceCount ) )
-        throw std::overflow_error(
-            "Cannot create demand texture loader: total resource count exceeds the uint32_t limit" );
-
-    return table;
-}
-
 PageTable createPageTable( const Options& options )
 {
     PageTable pageTable{};
-    pageTable.textureTiles = PageTable::Range( 0, options.maxVirtualPages );
+    pageTable.textureTiles = PageTable::Range( 0, options.vmm.maxVirtualPages );
     return pageTable;
 }
 
@@ -126,19 +106,75 @@ void removeCompleteTickets( std::vector<std::shared_ptr<TicketImpl>>& tickets )
 
 }  // namespace
 
+const Options& DemandTextureLoaderImpl::requireVmmBackend( const Options& options )
+{
+    // This loader takes the options of the VMM backend only. Options with the tag of the hardware backend, which is
+    // the default tag, or with no backend came to the wrong loader.
+    if( options.backend != Backend::Vmm )
+        throw std::invalid_argument( "Options::backend must be Backend::Vmm for the VMM loader, got "
+                                     + std::to_string( static_cast<uint32_t>( options.backend ) ) );
+    return options;
+}
+
+DemandTextureLoaderImpl::Budget DemandTextureLoaderImpl::budgetOf( const Options& options )
+{
+    // The allowance of the workers is an int64_t. A page count of a size_t of bytes fits there, with room for the
+    // 32 bits that planEvictions() adds for the requests that go beyond the budget.
+    static_assert( std::numeric_limits<size_t>::max() / PageSystem::PAGE_BYTES
+                       <= static_cast<uint64_t>( std::numeric_limits<int64_t>::max() ) - std::numeric_limits<uint32_t>::max(),
+                   "the page count of a budget must fit the allowance" );
+
+    Budget budget{};
+    budget.limited = options.maxTextureBytes != 0;
+    budget.pages   = options.maxTextureBytes / PageSystem::PAGE_BYTES;
+    // Less than one page. Rounded down it is no page: that is no budget that the loader can keep, and it is not
+    // "no limit" either.
+    if( budget.limited && budget.pages == 0 )
+        throw std::invalid_argument( "Options::maxTextureBytes must be 0 (no limit) or " + std::to_string( PageSystem::PAGE_BYTES )
+                                     + " or more for the VMM loader, which keeps the budget in pages of 64 KiB, got "
+                                     + std::to_string( options.maxTextureBytes ) );
+    return budget;
+}
+
+ResourceTable DemandTextureLoaderImpl::resourceTableOf( const Options& options )
+{
+    if( options.maxTextures == 0 || options.maxTextures > maxTexturesLimit )
+        throw std::invalid_argument( "maxTextures must be between 1 and " + std::to_string( maxTexturesLimit ) );
+
+    ResourceTable table{};
+    table.textureTiles          = ResourceTable::Range( 0, options.vmm.maxVirtualPages );
+    table.textureInfos          = ResourceTable::Range( table.textureTiles.end(), options.maxTextures );
+    const uint32_t cascadeCount = options.vmm.enableCascades ? options.maxTextures * MAX_TILED_MIP_LEVELS : 0;
+    table.cascades              = ResourceTable::Range( table.textureInfos.end(), cascadeCount );
+
+    // The cause is an option, so the exception is that of a wrong option.
+    uint32_t resourceCount = 0;
+    if( !safeAdd( table.textureTiles.count, table.textureInfos.count, resourceCount )
+        || !safeAdd( resourceCount, table.cascades.count, resourceCount ) )
+        throw std::invalid_argument(
+            "Cannot create demand texture loader: the pages of VmmOptions::maxVirtualPages, the "
+            "textures of Options::maxTextures and their cascades need more resource ids than "
+            "the uint32_t limit" );
+
+    return table;
+}
+
 DemandTextureLoaderImpl::DemandTextureLoaderImpl( const Options& options )
-    : options_( options )
-    // The budget of options_.maxPhysicalPages is kept by planEvictions(), which may go beyond it.
-    , pageSystem_( options_.maxVirtualPages, ~0u )
-    , resourceTable_( createResourceTable( options_ ) )
+    // The tag and the budget come first, before the page system makes the first HIP call.
+    : options_( requireVmmBackend( options ) )
+    , budget_( budgetOf( options_ ) )
+    // The budget is kept by planEvictions(), which may go beyond it. The second argument is not the budget: the page
+    // system has no limit of its own.
+    , pageSystem_( options_.vmm.maxVirtualPages, ~0u )
+    , resourceTable_( resourceTableOf( options_ ) )
     , pageTable_( createPageTable( options_ ) )
     , requestProcessor_( this, options_.maxThreads, options_.maxRequests )
     , uploadPool_( requestProcessor_.threadCount() * 3 )
     , bits_( resourceTable_.count() )
 {
     // Before the first pass has planned, preloadTextures() may map up to the budget.
-    if( options_.maxPhysicalPages != ~0u )
-        mapAllowance_.store( options_.maxPhysicalPages );
+    if( budget_.limited )
+        mapAllowance_.store( static_cast<int64_t>( budget_.pages ) );
 }
 
 void DemandTextureLoaderImpl::init()
@@ -156,7 +192,7 @@ void DemandTextureLoaderImpl::init()
     HIP_CHECK( hipModuleGetFunction( &kernels_.updateEvictedPages, kernels_.module, "updateEvictedPages" ) );
     HIP_CHECK( hipModuleGetFunction( &kernels_.updateUnloadedResources, kernels_.module, "updateUnloadedResources" ) );
 
-    options_.enableEviction = options_.enableEviction && options_.maxEvictedPages > 0;
+    options_.enableEviction = options_.enableEviction && options_.vmm.maxEvictedPages > 0;
 
     hipStream_t stream                = nullptr;
     deviceContext_.resourceTable      = resourceTable_;
@@ -170,8 +206,8 @@ void DemandTextureLoaderImpl::init()
     deviceContext_.processedResources = deviceAllocArray<uint32_t>( options_.maxRequests, false, stream );
     if( options_.enableEviction )
     {
-        deviceContext_.requestIfResident  = true;
-        deviceContext_.evictionCandidates = deviceAllocArray<EvictionCandidate>( options_.maxEvictedPages, false, stream );
+        deviceContext_.requestIfResident = true;
+        deviceContext_.evictionCandidates = deviceAllocArray<EvictionCandidate>( options_.vmm.maxEvictedPages, false, stream );
         // 4 bits per resource, 8 values per uint32_t
         deviceContext_.lru = deviceAllocArray<uint32_t>( ceilDiv( resourceTable_.textureTiles.count, 8u ), true, stream );
     }
@@ -309,7 +345,7 @@ bool DemandTextureLoaderImpl::prepareLaunch( hipStream_t stream, DeviceContext& 
     unloadPendingTextures( stream );
 
     const uint32_t textureCount = static_cast<uint32_t>( textures_.size() );
-    if( options_.preloadTextures && preloadedTextureCount_ < textureCount )
+    if( options_.vmm.preloadTextures && preloadedTextureCount_ < textureCount )
     {
         const uint32_t firstTexture = preloadedTextureCount_;
         preloadedTextureCount_      = textureCount;
@@ -474,7 +510,7 @@ void DemandTextureLoaderImpl::planPageRuns( uint32_t requestCount )
     // The memory of a run is freed only when all of its pages are evicted, which would keep a budget from making
     // room, so the pages get a mapping each when there is a budget. Without one, no page is evicted.
     // A white or black tile may join a shared page, which a page of a run cannot.
-    if( options_.maxPhysicalPages != ~0u || options_.coalesceWhiteBlackTiles )
+    if( budget_.limited || options_.vmm.coalesceWhiteBlackTiles )
         return;
 
     std::vector<uint32_t> pageIds;
@@ -492,34 +528,37 @@ void DemandTextureLoaderImpl::planPageRuns( uint32_t requestCount )
 // eviction_.victims, to make room for the requests that have to wait.
 uint32_t DemandTextureLoaderImpl::planEvictions( uint32_t requestCount, uint32_t evictableCount )
 {
-    const uint32_t budget = options_.maxPhysicalPages;
-    if( budget == ~0u )
+    if( !budget_.limited )
     {
         mapAllowance_.store( std::numeric_limits<int64_t>::max() );
         return 0;
     }
+    // The budget has 64 bits, and so has the arithmetic with it. The counts of the device and of the page system have
+    // 32 bits.
+    const uint64_t budget = budget_.pages;
 
     // A tile or a mip tail takes one page, unless it joins a shared white or black page.
-    uint32_t pageRequests = 0;
+    uint64_t pageRequests = 0;
     for( uint32_t i = 0; i < requestCount; ++i )
         pageRequests += resourceTable_.textureTiles.contains( requestedResources_.ptr[i] ) ? 1u : 0u;
 
-    const uint32_t inUse     = pageSystem_.pagesInUseAfterEvictions();
-    const uint32_t freePages = budget > inUse ? budget - inUse : 0;
-    const uint32_t shortfall = pageRequests > freePages ? pageRequests - freePages : 0;
+    const uint64_t inUse     = pageSystem_.pagesInUseAfterEvictions();
+    const uint64_t freePages = budget > inUse ? budget - inUse : 0;
+    const uint64_t shortfall = pageRequests > freePages ? pageRequests - freePages : 0;
     // What eviction cannot make room for: every other resident tile was read by the last launch.
-    const uint32_t pinned     = shortfall > evictableCount ? shortfall - evictableCount : 0;
-    const uint32_t overBudget = options_.strictPhysicalLimit ? 0 : pinned;
-    mapAllowance_.store( static_cast<int64_t>( freePages ) + overBudget );
+    const uint64_t pinned     = shortfall > evictableCount ? shortfall - evictableCount : 0;
+    const uint64_t overBudget = options_.vmm.strictPhysicalLimit ? 0 : pinned;
+    // The sum fits: freePages is not more than the budget, overBudget has 32 bits, and budgetOf() has the assert.
+    mapAllowance_.store( static_cast<int64_t>( freePages + overBudget ) );
     {
         std::lock_guard statsLock( stats_.mutex );
-        stats_.budgetExhausted = options_.strictPhysicalLimit && pinned > 0;
+        stats_.budgetExhausted = options_.vmm.strictPhysicalLimit && pinned > 0;
     }
 
     // An excess over the budget, mapped when nothing could be evicted, goes as soon as its tiles are no longer read.
-    const uint32_t excess      = inUse > budget ? inUse - budget : 0;
+    const uint64_t excess      = inUse > budget ? inUse - budget : 0;
     const uint32_t listedCount = std::min( static_cast<uint32_t>( eviction_.candidates.len ), evictableCount );
-    const uint32_t victimCount = std::min( shortfall + excess, listedCount );
+    const uint32_t victimCount = static_cast<uint32_t>( std::min<uint64_t>( shortfall + excess, listedCount ) );
     if( victimCount == 0 )
         return 0;
 
@@ -834,7 +873,7 @@ void DemandTextureLoaderImpl::processTextureInfo( hipStream_t stream, DemandText
     std::lock_guard lock( metadataMutex_ );
     texture.info = info;
 
-    const uint32_t firstLevel = options_.enableCascades ? std::min( mipTailFirstLevel, info.mipCount() - 1 ) : 0;
+    const uint32_t firstLevel = options_.vmm.enableCascades ? std::min( mipTailFirstLevel, info.mipCount() - 1 ) : 0;
     assignLevelPages( texture, firstLevel, info.mipCount() );
 
     *upload = texture.info;
@@ -959,7 +998,7 @@ bool DemandTextureLoaderImpl::processTile( hipStream_t stream, const Resource::T
     const bool     insideLevel   = visibleTileWidth == tile.width && visibleTileHeight == tile.height;
 
     std::string key;
-    if( options_.coalesceWhiteBlackTiles
+    if( options_.vmm.coalesceWhiteBlackTiles
         && whiteBlackTileKey( tileSpan.ptr, tile.width, visibleTileWidth, visibleTileHeight, info.format(), info.numChannels(), key ) )
     {
         std::lock_guard lock( whiteBlack_.mutex );
@@ -1174,10 +1213,10 @@ void DemandTextureLoaderImpl::unloadPendingTextures( hipStream_t stream )
         pageSystem_.unmapPages( pageIds );
 
         // The pages are room for preloadTextures(). The next pass computes the allowance again.
-        if( options_.maxPhysicalPages != ~0u )
+        if( budget_.limited )
         {
-            const uint32_t inUse = pageSystem_.pagesInUseAfterEvictions();
-            mapAllowance_.store( options_.maxPhysicalPages > inUse ? options_.maxPhysicalPages - inUse : 0 );
+            const uint64_t inUse = pageSystem_.pagesInUseAfterEvictions();
+            mapAllowance_.store( static_cast<int64_t>( budget_.pages > inUse ? budget_.pages - inUse : 0 ) );
         }
 
         std::lock_guard statsLock( stats_.mutex );

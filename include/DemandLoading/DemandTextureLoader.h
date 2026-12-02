@@ -97,6 +97,7 @@ struct Options
     /// The backend of the loader. A loader refuses options with the tag of another backend and
     /// with Backend::None: its creation throws std::invalid_argument before it calls HIP.
     /// DemandTextureLoader of this header takes Backend::HardwareTextures.
+    /// vmm::createDemandTextureLoader() of VmmDemandTextureLoader.h takes Backend::Vmm.
     Backend backend = Backend::HardwareTextures;
 
     /// The most textures that the loader can register. 1 or more.

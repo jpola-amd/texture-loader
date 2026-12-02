@@ -208,24 +208,36 @@ class VmmLoaderTest : public ::testing::Test
             ASSERT_EQ( hipStreamDestroy( stream_ ), hipSuccess );
     }
 
-    // Small limits, no eviction, no cascades.
-    static Options defaultOptions()
+    // The bytes of a number of pages, for Options::maxTextureBytes.
+    static size_t pagesToBytes( uint32_t pages ) { return size_t( pages ) * PageSystem::PAGE_BYTES; }
+
+    // The defaults of Options, with the tag of this backend. The default tag is that of the hardware backend, and
+    // the VMM loader refuses it.
+    static Options vmmDefaults()
     {
         Options options{};
-        options.maxVirtualPages         = 4096;
-        options.maxPhysicalPages        = 4096;
-        options.maxTextures             = 16;
-        options.maxRequests             = 256;
-        options.enableEviction          = false;
-        options.maxThreads              = 2;
-        options.coalesceWhiteBlackTiles = false;
+        options.backend = Backend::Vmm;
+        return options;
+    }
+
+    // Small limits, no eviction, no cascades. The budget is 4096 pages.
+    static Options defaultOptions()
+    {
+        Options options                     = vmmDefaults();
+        options.vmm.maxVirtualPages         = 4096;
+        options.maxTextureBytes             = pagesToBytes( 4096 );
+        options.maxTextures                 = 16;
+        options.maxRequests                 = 256;
+        options.enableEviction              = false;
+        options.maxThreads                  = 2;
+        options.vmm.coalesceWhiteBlackTiles = false;
         return options;
     }
 
     void createLoader( bool coalesceWhiteBlackTiles )
     {
-        Options options                 = defaultOptions();
-        options.coalesceWhiteBlackTiles = coalesceWhiteBlackTiles;
+        Options options                     = defaultOptions();
+        options.vmm.coalesceWhiteBlackTiles = coalesceWhiteBlackTiles;
         createLoader( options );
     }
 

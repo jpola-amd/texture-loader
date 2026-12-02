@@ -31,17 +31,21 @@ Result returnTypeOf( Result ( Class::* )( Arguments... ) );
 
 TEST_F( VmmTextureTest, DefaultOptionsReserve256GiB )
 {
-    createLoader( Options{} );
-    EXPECT_EQ( options_.maxVirtualPages, 4u * 1024u * 1024u );
+    createLoader( vmmDefaults() );
+    EXPECT_EQ( options_.vmm.maxVirtualPages, 4u * 1024u * 1024u );
     EXPECT_EQ( context_.pageSize, size_t( 64 ) * 1024 );
     EXPECT_NE( context_.pageMemory.ptr, nullptr );
     EXPECT_EQ( context_.pageMemory.len, size_t( 256 ) << 30 );
-    EXPECT_EQ( context_.resourceTable.textureTiles.count, options_.maxVirtualPages );
+    EXPECT_EQ( context_.resourceTable.textureTiles.count, options_.vmm.maxVirtualPages );
+    // The common defaults: 4096 textures, 8192 requests, and no memory budget.
+    EXPECT_EQ( context_.resourceTable.textureInfos.count, 4096u );
+    EXPECT_EQ( context_.requestedResources.len, 8192u );
+    EXPECT_FALSE( impl_->budget().limited );
 }
 
 TEST_F( VmmTextureTest, LoaderWithDefaultOptionsLoadsATexture )
 {
-    createLoader( Options{} );
+    createLoader( vmmDefaults() );
     const DeviceTextureInfo     info    = loadTextureInfo( loader_->createTexture( image1024(), TextureDescriptor{} ) );
     const std::vector<uint32_t> pageIds = loadLevel0( info );
     ASSERT_EQ( pageIds.size(), 16u );
@@ -55,11 +59,116 @@ TEST_F( VmmTextureTest, LoaderWithDefaultOptionsLoadsATexture )
 TEST_F( VmmTextureTest, VirtualPageCountOutsideTheLimitsIsRejected )
 {
     // Without the check HIP refuses zero pages with another exception, and it reserves one page more than 1 TiB.
-    Options options         = defaultOptions();
-    options.maxVirtualPages = 0;
+    Options options             = defaultOptions();
+    options.vmm.maxVirtualPages = 0;
     EXPECT_THROW( createDemandTextureLoader( options ), std::invalid_argument );
-    options.maxVirtualPages = PageSystem::MAX_VIRTUAL_PAGES + 1;
+    options.vmm.maxVirtualPages = PageSystem::MAX_VIRTUAL_PAGES + 1;
     EXPECT_THROW( createDemandTextureLoader( options ), std::invalid_argument );
+}
+
+// --- the tag of the backend ---
+
+// No fixture: the check needs no device.
+TEST( VmmOptionsTag, OnlyTheTagOfTheVmmBackendIsTaken )
+{
+    Options options{};
+    // The default tag is that of the hardware backend.
+    ASSERT_EQ( options.backend, Backend::HardwareTextures );
+    for( Backend backend : { Backend::HardwareTextures, Backend::None, static_cast<Backend>( 7 ) } )
+    {
+        SCOPED_TRACE( testing::Message() << "backend " << static_cast<uint32_t>( backend ) );
+        options.backend = backend;
+        try
+        {
+            DemandTextureLoaderImpl::requireVmmBackend( options );
+            ADD_FAILURE() << "the tag was accepted";
+        }
+        catch( const std::invalid_argument& error )
+        {
+            const std::string text = error.what();
+            EXPECT_NE( text.find( "Options::backend" ), std::string::npos ) << text;
+            EXPECT_NE( text.find( "got " + std::to_string( static_cast<uint32_t>( backend ) ) ), std::string::npos ) << text;
+        }
+    }
+    options.backend = Backend::Vmm;
+    EXPECT_EQ( &DemandTextureLoaderImpl::requireVmmBackend( options ), &options );
+}
+
+// The creation examines the tag first, then the budget, then the number of virtual pages. The page system examines
+// that number before the first HIP call of the creation (VmmPageSystemReservation.PageCountIsValidatedWithoutHip),
+// so the tag and the budget are refused before a HIP call too. The texts show the order.
+TEST_F( VmmTextureTest, OptionsOfAnotherBackendAreRefusedFirst )
+{
+    const auto errorOf = []( const Options& options ) -> std::string {
+        try
+        {
+            createDemandTextureLoader( options );
+        }
+        catch( const std::invalid_argument& error )
+        {
+            return error.what();
+        }
+        return "no std::invalid_argument";
+    };
+
+    // The defaults of Options have the tag of the hardware backend.
+    EXPECT_NE( errorOf( Options{} ).find( "Options::backend" ), std::string::npos ) << errorOf( Options{} );
+
+    for( Backend backend : { Backend::HardwareTextures, Backend::None } )
+    {
+        SCOPED_TRACE( testing::Message() << "backend " << static_cast<uint32_t>( backend ) );
+        Options options = defaultOptions();
+        options.backend = backend;
+        EXPECT_NE( errorOf( options ).find( "Options::backend" ), std::string::npos ) << errorOf( options );
+
+        // Three wrong fields: the text names the tag.
+        options.maxTextureBytes     = 1;
+        options.vmm.maxVirtualPages = 0;
+        EXPECT_NE( errorOf( options ).find( "Options::backend" ), std::string::npos ) << errorOf( options );
+    }
+
+    // With the tag of this backend: the budget comes before the number of virtual pages.
+    Options options             = defaultOptions();
+    options.maxTextureBytes     = 1;
+    options.vmm.maxVirtualPages = 0;
+    EXPECT_NE( errorOf( options ).find( "Options::maxTextureBytes" ), std::string::npos ) << errorOf( options );
+    options.maxTextureBytes = 0;
+    EXPECT_NE( errorOf( options ).find( "maxVirtualPages" ), std::string::npos ) << errorOf( options );
+
+    // The control: the same options with valid values make a loader.
+    EXPECT_NO_THROW( createLoader( defaultOptions() ) );
+}
+
+// --- the resource ids of the options ---
+
+// No fixture: the function needs no device. Options whose resources do not fit 32 bits are a wrong argument. The
+// creation of a loader does not come there: it refuses such a number of virtual pages first.
+TEST( VmmResourceTable, OptionsWhoseResourcesDoNotFitAreAWrongArgument )
+{
+    Options options{};
+    options.backend             = Backend::Vmm;
+    options.maxTextures         = 16;
+    options.vmm.maxVirtualPages = 4096;
+    const ResourceTable table   = DemandTextureLoaderImpl::resourceTableOf( options );
+    EXPECT_EQ( table.textureTiles.count, 4096u );
+    EXPECT_EQ( table.textureInfos.count, 16u );
+    EXPECT_EQ( table.cascades.count, 0u );
+    EXPECT_EQ( table.count(), 4096u + 16u );
+
+    options.vmm.maxVirtualPages = ~0u;
+    EXPECT_THROW( DemandTextureLoaderImpl::resourceTableOf( options ), std::invalid_argument );
+    options.vmm.maxVirtualPages = ~0u - 16u;
+    EXPECT_NO_THROW( DemandTextureLoaderImpl::resourceTableOf( options ) );
+    options.vmm.enableCascades = true;
+    EXPECT_THROW( DemandTextureLoaderImpl::resourceTableOf( options ), std::invalid_argument );
+
+    options.vmm.maxVirtualPages = 4096;
+    options.maxTextures         = 0;
+    EXPECT_THROW( DemandTextureLoaderImpl::resourceTableOf( options ), std::invalid_argument );
+    options.maxTextures = 1024 * 1024 + 1;
+    EXPECT_THROW( DemandTextureLoaderImpl::resourceTableOf( options ), std::invalid_argument );
+    options.maxTextures = 1024 * 1024;
+    EXPECT_EQ( DemandTextureLoaderImpl::resourceTableOf( options ).cascades.count, 1024u * 1024u * MAX_TILED_MIP_LEVELS );
 }
 
 // --- creation ---
@@ -236,8 +345,8 @@ TEST_F( VmmTextureTest, InvalidImagesDoNotLoad )
 
 TEST_F( VmmTextureTest, TextureBeyondTheVirtualPagesDoesNotLoad )
 {
-    Options options         = defaultOptions();
-    options.maxVirtualPages = 8;
+    Options options             = defaultOptions();
+    options.vmm.maxVirtualPages = 8;
     createLoader( options );
 
     // 16 pages do not fit; after the failure, a texture of 4 pages and one of 1 do, and the next 4 do not.
@@ -510,9 +619,9 @@ TEST_F( VmmTextureTest, EdgeTilesCountTowardsTheLevel )
 TEST_F( VmmTextureTest, MoreTiledLevelsThanWordsAreClamped )
 {
     // Virtual pages are only reserved: 2^19 pages are 32 GiB of address space.
-    Options options         = defaultOptions();
-    options.maxVirtualPages = 1u << 19;
-    options.maxTextures     = 2;
+    Options options             = defaultOptions();
+    options.vmm.maxVirtualPages = 1u << 19;
+    options.maxTextures         = 2;
     createLoader( options );
 
     // 131072x131072 8-bit: levels 0..9 would be tiled (level 9 is one 256x256 tile), so the texture keeps its first

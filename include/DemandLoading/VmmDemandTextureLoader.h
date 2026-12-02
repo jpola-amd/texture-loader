@@ -1,7 +1,7 @@
 #pragma once
 
 #include <DemandLoading/VmmDeviceContext.h>
-// TextureDescriptor. This include is here until the one loader class has each type. It stays after
+// TextureDescriptor and Options. This include is here until the one loader class has each type. It stays after
 // VmmDeviceContext.h, which includes the HIP header that DemandTextureLoader.h needs.
 #include <DemandLoading/DemandTextureLoader.h>
 #include <ImageSource/ImageSource.h>
@@ -43,67 +43,14 @@ class Ticket
     }
 };
 
-struct Options
-{
-    /// Number of 64 KiB pages of virtual addresses that the loader reserves when it is created, for the image tiles
-    /// and the mip tails of all textures. The default reserves 256 GiB. Reserved addresses take no device memory,
-    /// but every page has two bits on the device, and four more with enableEviction, and the request pass after
-    /// every launch reads the bits of all pages.
-    /// A texture takes the addresses of every mip level when its metadata is loaded (with enableCascades: level by
-    /// level, as the levels are sampled), and it keeps them until the loader is destroyed, also when it is unloaded.
-    /// A texture that the addresses left have no room for is not loaded.
-    /// The value is 1 to 16 * 1024 * 1024 pages, 1 TiB. createDemandTextureLoader() refuses another value with
-    /// std::invalid_argument before it calls HIP: a size that the HIP runtime cannot reserve crashes the process
-    /// inside hipMemAddressReserve() and returns no error, and that size depends on the runtime. Measured on
-    /// Windows with gfx1201, one process per size: amdhip64_7.dll 10.0.3688 (HIP 7.18, of the ROCm SDK) reserves up
-    /// to 4095 GiB and crashes from 4 TiB on. amdhip64_7.dll 10.0.3683 (in the system folder, of the display
-    /// driver) reserves up to 255 GiB and crashes from 256 GiB on, so the default needs the runtime of the SDK.
-    uint32_t maxVirtualPages = 4 * 1024 * 1024;
-
-    /// Memory budget of the image tiles, in 64 KiB pages. ~0u applies no limit. When the tiles a pass asks for do
-    /// not fit, tiles that the last launch did not read are evicted, least recently used first, and the requests
-    /// they make room for are served by the next pass. Nothing is evicted while the budget has room.
-    uint32_t maxPhysicalPages = ~0u;
-
-    /// What happens when the tiles that the last launch read do not fit in maxPhysicalPages by themselves, so that
-    /// nothing can be evicted for a request. False: the loader maps beyond the budget, so that the launch can
-    /// complete; Statistics::peakResidentTileBytes shows by how much. True: such requests are refused and counted in
-    /// Statistics::numDeniedRequests, and Statistics::budgetExhausted is set; a renderer that relaunches until every
-    /// tile is resident has to stop on it.
-    bool strictPhysicalLimit = false;
-
-    /// Maximum number of demand textures that can be registered with the loader.
-    uint32_t maxTextures = 256 * 1024;
-
-    /// Maximum number of missing-resource requests collected and queued in one processing pass.
-    uint32_t maxRequests = 8192;
-
-    /// Enables LRU tracking and the eviction of resident image-tile pages to stay within maxPhysicalPages. Texture
-    /// metadata is not evicted.
-    bool enableEviction = true;
-
-    /// Gives textures virtual pages for their mip levels on demand, starting from the mip tail, instead of for all
-    /// levels at once. Saves virtual pages on textures seen only from afar; costs one extra pass the first time a
-    /// finer level is sampled.
-    bool enableCascades = false;
-
-    /// Maximum number of tiles one pass can evict. A value of zero disables eviction.
-    uint32_t maxEvictedPages = 8192;
-
-    /// Number of CPU request-processing threads. Zero selects hardware concurrency.
-    uint32_t maxThreads = 0;
-
-    /// Backs all white and all black tiles with one shared physical page per texel value.
-    bool coalesceWhiteBlackTiles = false;
-
-    /// Loads a texture's metadata and mip tail at the first launchPrepare() after its creation, on the caller's
-    /// thread and stream, which opens its image. The first launch that samples the texture then finds a sample in
-    /// the mip tail resident and asks for the tiles of a finer one at once; otherwise it spends one pass on the
-    /// metadata before it can ask for either. The mip tail takes one page of maxPhysicalPages and is evicted like
-    /// a tile; one that the budget has no room for is loaded when a launch requests it.
-    /// False: an image is opened only when a launch samples its texture.
-    bool preloadTextures = false;
-};
+// The options of this loader are hip_demand::Options of DemandTextureLoader.h, for this loader and for the hardware
+// loader. This loader takes options with Options::backend = Backend::Vmm. The default tag is the hardware backend, so
+// a client sets the tag.
+//  - The common fields: maxTextures (1 to 1,048,576), maxRequests, maxTextureBytes, enableEviction, maxThreads.
+//  - The memory budget, Options::maxTextureBytes, is in bytes. The loader divides it by the page size of 64 KiB and
+//    rounds down. 0 is no limit. 1 to 65,535 is an error. Each other value is a limit.
+//  - The fields of this backend only are in Options::vmm (VmmOptions).
+//  - The loader does not examine Options::hardware.
 
 struct Statistics
 {
@@ -119,9 +66,9 @@ struct Statistics
     size_t residentTileBytes     = 0;
     size_t peakResidentTileBytes = 0;
     /// Tile requests a pass did not serve for lack of room, over all passes. With room made by eviction they are
-    /// served by a later pass; see Options::strictPhysicalLimit for those that are not.
+    /// served by a later pass; see VmmOptions::strictPhysicalLimit for those that are not.
     size_t numDeniedRequests = 0;
-    /// The last pass refused requests and had no tile to evict for them (Options::strictPhysicalLimit).
+    /// The last pass refused requests and had no tile to evict for them (VmmOptions::strictPhysicalLimit).
     bool budgetExhausted = false;
     /// Tiles and mip tails that the image source failed to read. They are resident and read as zero.
     size_t numFailedReads = 0;
@@ -207,6 +154,12 @@ class DemandTextureLoader
     virtual bool isAborted() const = 0;
 };
 
+/// Creates the loader on the HIP device that is current.
+/// Throws std::invalid_argument for a wrong option. Before its first HIP call it refuses, in this order: an
+/// Options::backend that is not Backend::Vmm, an Options::maxTextureBytes from 1 to 65,535, and a
+/// VmmOptions::maxVirtualPages outside 1 to 16,777,216. It also refuses a maxTextures outside 1 to 1,048,576 and a
+/// maxRequests of 0. The loader does not examine Options::hardware.
+/// Throws std::runtime_error for a HIP error, and for a device with no virtual memory management.
 std::unique_ptr<DemandTextureLoader> createDemandTextureLoader( const Options& options );
 
 }  // namespace hip_demand::vmm

@@ -375,10 +375,10 @@ TEST_F( VmmLifecycleTest, AnUnloadMakesRoomInTheBudgetWhileVictimsWait )
     for( const bool victimCleared : { false, true } )
     {
         SCOPED_TRACE( victimCleared ? "the victim is cleared on the device" : "the victim is picked" );
-        Options options          = defaultOptions();
-        options.maxPhysicalPages = 16;
-        options.enableEviction   = true;
-        options.maxEvictedPages  = 64;
+        Options options             = defaultOptions();
+        options.maxTextureBytes     = pagesToBytes( 16 );
+        options.enableEviction      = true;
+        options.vmm.maxEvictedPages = 64;
         createLoader( options );
 
         const DeviceTextureInfo     large      = loadTexture( std::make_shared<TestImage>( 1024, 1024, 1, true, 0xAA ) );
@@ -432,9 +432,9 @@ TEST_F( VmmLifecycleTest, AnUnloadMakesRoomInTheBudgetWhileVictimsWait )
 TEST_F( VmmLifecycleTest, UnloadAllFreesTheRunsOfPages )
 {
     // Without a budget, pages of one pass that are neighbours share one allocation, also across two textures.
-    Options options          = defaultOptions();
-    options.maxPhysicalPages = ~0u;
-    options.maxThreads       = 8;
+    Options options         = defaultOptions();
+    options.maxTextureBytes = 0;
+    options.maxThreads      = 8;
     createLoader( options );
     const uint32_t          firstTexture  = loader_->createTexture( std::make_shared<TestImage>( 1024, 1024, 11, true, 0xAA ), TextureDescriptor{} );
     const uint32_t          secondTexture = loader_->createTexture( std::make_shared<TestImage>( 1024, 1024, 11, true, 0xBB ), TextureDescriptor{} );
@@ -516,8 +516,8 @@ TEST_F( VmmLifecycleTest, ASharedWhitePageOutlivesTheUnloadOfItsTiles )
 
 TEST_F( VmmLifecycleTest, ACascadeTextureUnloadsTheLevelsThatHavePages )
 {
-    Options options        = defaultOptions();
-    options.enableCascades = true;
+    Options options            = defaultOptions();
+    options.vmm.enableCascades = true;
     createLoader( options );
     const uint32_t          texture = loader_->createTexture( tilesImage(), TextureDescriptor{} );
     const DeviceTextureInfo initial = loadTextureInfo( texture );
@@ -550,8 +550,8 @@ TEST_F( VmmLifecycleTest, ACascadeTextureUnloadsTheLevelsThatHavePages )
 
 TEST_F( VmmLifecycleTest, AnUnloadedTextureIsNotPreloadedAgain )
 {
-    Options options         = defaultOptions();
-    options.preloadTextures = true;
+    Options options             = defaultOptions();
+    options.vmm.preloadTextures = true;
     createLoader( options );
     const auto     image   = tilesImage();
     const uint32_t texture = loader_->createTexture( image, TextureDescriptor{} );
