@@ -71,10 +71,10 @@ struct ScopedFaults {
     ~ScopedFaults() { internal::setHipFaultState(nullptr); }
 };
 
-LoaderOptions smallOptions(size_t capacity = 4) {
-    LoaderOptions options;
-    options.maxTextures = capacity;
-    options.maxRequestsPerLaunch = 8;
+Options smallOptions(size_t capacity = 4) {
+    Options options;
+    options.maxTextures = static_cast<uint32_t>(capacity);
+    options.maxRequests = 8;
     options.maxThreads = 2;
     options.enableEviction = false;
     return options;
@@ -200,16 +200,101 @@ class RegistrationErrors : public HipTestFixture {};
 
 TEST_F(RegistrationErrors, InvalidOptionsThrowBeforeHip) {
     ScopedFaults faults;
-    for (size_t value : {size_t{0}, size_t{UINT32_MAX} + 1, SIZE_MAX}) {
-        for (bool textures : {false, true}) {
-            SCOPED_TRACE(testing::Message() << (textures ? "maxTextures=" : "maxRequestsPerLaunch=") << value);
-            auto options = smallOptions();
-            (textures ? options.maxTextures : options.maxRequestsPerLaunch) = value;
-            EXPECT_THROW(DemandTextureLoader loader(options), std::invalid_argument);
-        }
+    // The two fields have 32 bits. A value above UINT32_MAX cannot be given, so 0 is the one
+    // value that the constructor refuses.
+    static_assert(std::is_same_v<decltype(Options::maxTextures), uint32_t>);
+    static_assert(std::is_same_v<decltype(Options::maxRequests), uint32_t>);
+    for (bool textures : {false, true}) {
+        SCOPED_TRACE(textures ? "maxTextures=0" : "maxRequests=0");
+        auto options = smallOptions();
+        (textures ? options.maxTextures : options.maxRequests) = 0;
+        const std::string text = thrownText<std::invalid_argument>([&] { DemandTextureLoader loader(options); });
+        EXPECT_NE(text.find(textures ? "Options::maxTextures" : "Options::maxRequests"), std::string::npos) << text;
     }
     // The constructor refused each of them before its first HIP call.
     EXPECT_TRUE(faults.state->records().empty());
+}
+
+// The hardware loader takes options with the tag of the hardware backend only. It refuses the tag
+// of the VMM backend, no backend, and a value that names no backend, before its first HIP call.
+TEST_F(RegistrationErrors, OptionsOfAnotherBackendThrowBeforeHip) {
+    ScopedFaults faults;
+    for (Backend backend : {Backend::Vmm, Backend::None, static_cast<Backend>(7)}) {
+        SCOPED_TRACE(testing::Message() << "backend " << static_cast<uint32_t>(backend));
+        auto options = smallOptions();
+        options.backend = backend;
+        const std::string text = thrownText<std::invalid_argument>([&] { DemandTextureLoader loader(options); });
+        EXPECT_NE(text.find("Options::backend"), std::string::npos) << text;
+
+        // The tag comes first: the text names the tag also when another field is wrong.
+        options.maxTextures = 0;
+        const std::string first = thrownText<std::invalid_argument>([&] { DemandTextureLoader loader(options); });
+        EXPECT_NE(first.find("Options::backend"), std::string::npos) << first;
+    }
+    EXPECT_TRUE(faults.state->records().empty());
+
+    // The control: the same options with the tag of the hardware backend make a loader.
+    auto options = smallOptions();
+    ASSERT_EQ(options.backend, Backend::HardwareTextures);
+    EXPECT_NO_THROW(DemandTextureLoader loader(options));
+    EXPECT_FALSE(faults.state->records().empty());
+}
+
+// Three textures of 16 bytes each, loaded one after the other. With a budget the loader evicts for
+// each load. With the budget 0 it evicts nothing: 0 is "no limit", and it is the default.
+TEST_F(RegistrationErrors, ABudgetOfZeroBytesIsNoLimit) {
+    EXPECT_EQ(Options{}.maxTextureBytes, 0u);
+    struct Case { size_t budget; size_t resident; };
+    for (const Case& expected : {Case{0, 3}, Case{16, 1}, Case{32, 2}, Case{SIZE_MAX, 3}}) {
+        SCOPED_TRACE(testing::Message() << "maxTextureBytes " << expected.budget);
+        auto options = smallOptions();
+        options.enableEviction = true;
+        options.hardware.minResidentFrames = 0;
+        options.maxTextureBytes = expected.budget;
+        DemandTextureLoader loader(options);
+        EXPECT_EQ(loader.getMaxTextureMemory(), expected.budget);
+        for (int i = 0; i < 3; ++i) {
+            const uint32_t id = loader.createTexture(std::make_shared<RegistrationSource>(), singleLevel());
+            request(loader, {id}, 1);
+        }
+        EXPECT_EQ(loader.getResidentTextureCount(), expected.resident);
+        EXPECT_EQ(loader.getTotalTextureMemory(), 16u * expected.resident);
+    }
+}
+
+// The hardware loader ignores Options::vmm. It does not examine the group: a value that the VMM
+// loader refuses is no error. And no field of the group changes what the loader does: the eviction
+// is the same with each field set to another value.
+TEST_F(RegistrationErrors, TheHardwareLoaderIgnoresTheVmmOptions) {
+    for (bool changed : {false, true}) {
+        SCOPED_TRACE(changed ? "Options::vmm with other values" : "Options::vmm with its defaults");
+        auto options = smallOptions();
+        options.enableEviction = true;
+        options.hardware.minResidentFrames = 0;
+        options.maxTextureBytes = 16;  // One texture.
+        if (changed) {
+            options.vmm.maxVirtualPages = 0;         // The VMM loader refuses 0.
+            options.vmm.strictPhysicalLimit = true;  // The VMM loader then maps nothing beyond the budget.
+            options.vmm.maxEvictedPages = 0;         // In the VMM loader, 0 turns the eviction off.
+            options.vmm.enableCascades = true;
+            options.vmm.coalesceWhiteBlackTiles = true;
+            options.vmm.preloadTextures = true;
+        }
+        std::unique_ptr<DemandTextureLoader> created;
+        ASSERT_NO_THROW(created = std::make_unique<DemandTextureLoader>(options));
+        DemandTextureLoader& loader = *created;
+        const uint32_t a = loader.createTexture(std::make_shared<RegistrationSource>(), singleLevel());
+        const uint32_t b = loader.createTexture(std::make_shared<RegistrationSource>(), singleLevel());
+        // No lookup before the first launch finds a resident texture: nothing was preloaded.
+        EXPECT_EQ(loader.getResidentTextureCount(), 0u);
+        request(loader, {a}, 1);
+        request(loader, {b}, 1);
+        // The load of b evicted a.
+        EXPECT_EQ(loader.getResidentTextureCount(), 1u);
+        EXPECT_EQ(loader.getTotalTextureMemory(), 16u);
+        EXPECT_EQ(textureObject(loader, a), hipTextureObject_t{});
+        EXPECT_NE(textureObject(loader, b), hipTextureObject_t{});
+    }
 }
 
 TEST_F(RegistrationErrors, InitializationHipErrorThrowsRuntimeErrorWithTheHipError) {
@@ -716,8 +801,8 @@ INSTANTIATE_TEST_SUITE_P(Faults, RegistrationInitialization, testing::Values(
 // 1 GiB of device memory.
 TEST_F(RegistrationErrors, AConstructorThatThrowsLeavesNoDeviceMemory) {
     auto options = smallOptions();
-    options.maxRequestsPerLaunch = size_t{16} << 20;
-    const size_t listBytes = options.maxRequestsPerLaunch * sizeof(uint32_t);
+    options.maxRequests = 16u << 20;
+    const size_t listBytes = options.maxRequests * sizeof(uint32_t);
     const auto freeDeviceMemory = [] {
         size_t free = 0, total = 0;
         EXPECT_EQ(hipMemGetInfo(&free, &total), hipSuccess);
@@ -917,8 +1002,8 @@ TEST_F(RegistrationErrors, AnEvictionThatFailsThrowsOnTheThreadOfTheCaller) {
     ScopedFaults faults;
     auto options = smallOptions();
     options.enableEviction = true;
-    options.minResidentFrames = 0;
-    options.maxTextureMemory = 16;  // One texture of 2 x 2 texels with four bytes each.
+    options.hardware.minResidentFrames = 0;
+    options.maxTextureBytes = 16;  // One texture of 2 x 2 texels with four bytes each.
     DemandTextureLoader loader(options);
     const uint32_t a = loader.createTexture(std::make_shared<RegistrationSource>(), singleLevel());
     const uint32_t b = loader.createTexture(std::make_shared<RegistrationSource>(), singleLevel());

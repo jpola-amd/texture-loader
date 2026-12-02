@@ -102,7 +102,7 @@ void validateRegistrationImage(const TextureInfo& info) {
 // Constructor / Destructor
 // -----------------------------------------------------------------------------
 
-DemandTextureLoader::Impl::Impl(const LoaderOptions& options)
+DemandTextureLoader::Impl::Impl(const Options& options)
     : options_(options), device_(0)
 {
     // The destructor does not run for a constructor that throws. So the constructor frees what it
@@ -116,15 +116,24 @@ DemandTextureLoader::Impl::Impl(const LoaderOptions& options)
 }
 
 void DemandTextureLoader::Impl::initialize() {
-    if (options_.maxTextures == 0 || options_.maxTextures > UINT32_MAX ||
+    // The options are examined first, before a HIP call. The tag comes before each other field.
+    // This loader takes the options of the hardware backend only: options with the tag of the VMM
+    // backend, or with no backend, came to the wrong loader. Options::vmm is not examined.
+    if (options_.backend != Backend::HardwareTextures) {
+        throw std::invalid_argument(
+            "hip_demand: Options::backend must be Backend::HardwareTextures for the hardware loader, got " +
+            std::to_string(static_cast<uint32_t>(options_.backend)));
+    }
+    // The fields have 32 bits, so UINT32_MAX is the largest value. The other limits hold where
+    // size_t has 32 bits.
+    if (options_.maxTextures == 0 ||
         options_.maxTextures > SIZE_MAX / sizeof(TextureObject) ||
         options_.maxTextures > SIZE_MAX / sizeof(TextureSampler) ||
         options_.maxTextures > textures_.max_size()) {
-        throw std::invalid_argument("hip_demand: LoaderOptions::maxTextures must be 1 to UINT32_MAX");
+        throw std::invalid_argument("hip_demand: Options::maxTextures must be 1 to UINT32_MAX");
     }
-    if (options_.maxRequestsPerLaunch == 0 || options_.maxRequestsPerLaunch > UINT32_MAX ||
-        options_.maxRequestsPerLaunch > SIZE_MAX / sizeof(uint32_t)) {
-        throw std::invalid_argument("hip_demand: LoaderOptions::maxRequestsPerLaunch must be 1 to UINT32_MAX");
+    if (options_.maxRequests == 0 || options_.maxRequests > SIZE_MAX / sizeof(uint32_t)) {
+        throw std::invalid_argument("hip_demand: Options::maxRequests must be 1 to UINT32_MAX");
     }
 
     // A HIP call of the constructor that fails throws. The text has the step and the HIP error.
@@ -138,7 +147,7 @@ void DemandTextureLoader::Impl::initialize() {
     check(hipStreamCreateWithFlags(&requestCopyStream_, hipStreamNonBlocking), "hipStreamCreateWithFlags");
 
     check(hipCalls_.call(HipOperation::DeviceAllocation, [&] {
-        return hipMalloc(&deviceContext_.requests, options_.maxRequestsPerLaunch * sizeof(uint32_t));
+        return hipMalloc(&deviceContext_.requests, options_.maxRequests * sizeof(uint32_t));
     }), "hipMalloc(requests)");
     check(hipCalls_.call(HipOperation::DeviceAllocation, [&] {
         return hipMalloc(&deviceContext_.textures, options_.maxTextures * sizeof(TextureObject));
@@ -183,7 +192,7 @@ void DemandTextureLoader::Impl::initialize() {
         return hipHostMalloc(reinterpret_cast<void**>(&h_samplers_), options_.maxTextures * sizeof(TextureSampler));
     }), "hipHostMalloc(samplers)");
     check(hipCalls_.call(HipOperation::HostAllocation, [&] {
-        return hipHostMalloc(reinterpret_cast<void**>(&h_requests_), options_.maxRequestsPerLaunch * sizeof(uint32_t));
+        return hipHostMalloc(reinterpret_cast<void**>(&h_requests_), options_.maxRequests * sizeof(uint32_t));
     }), "hipHostMalloc(requests)");
     check(hipCalls_.call(HipOperation::HostAllocation, [&] {
         return hipHostMalloc(reinterpret_cast<void**>(&h_requestStats_), sizeof(RequestStats));
@@ -192,7 +201,7 @@ void DemandTextureLoader::Impl::initialize() {
     std::fill_n(h_residentFlags_, flagWords, 0u);
     std::fill_n(h_textures_, options_.maxTextures, static_cast<TextureObject>(0));
     std::fill_n(h_samplers_, options_.maxTextures, TextureSampler{});
-    std::fill_n(h_requests_, options_.maxRequestsPerLaunch, 0u);
+    std::fill_n(h_requests_, options_.maxRequests, 0u);
     h_requestStats_->count = 0;
     h_requestStats_->overflow = 0;
 
@@ -215,7 +224,7 @@ void DemandTextureLoader::Impl::initialize() {
     // Create HIP event pool for async operations (pre-allocate 4 events)
     hipEventPool_ = std::make_unique<internal::HipEventPool>(4);
     // deviceContext_.maxTextures stays 0 here. getDeviceContext() writes the limit of the ids into its copy.
-    deviceContext_.maxRequests = static_cast<uint32_t>(options_.maxRequestsPerLaunch);
+    deviceContext_.maxRequests = options_.maxRequests;
 }
 
 DemandTextureLoader::Impl::~Impl() {
@@ -491,7 +500,7 @@ uint32_t DemandTextureLoader::Impl::createTextureFromMemory(const void* data, in
 // Throws when each id of the loader is in use.
 void DemandTextureLoader::Impl::requireFreeId() const {
     if (nextTextureId_ >= options_.maxTextures)
-        throw std::runtime_error("hip_demand: createTexture: the loader has LoaderOptions::maxTextures textures (" +
+        throw std::runtime_error("hip_demand: createTexture: the loader has Options::maxTextures textures (" +
                                  std::to_string(options_.maxTextures) + ")");
 }
 
@@ -649,7 +658,7 @@ size_t DemandTextureLoader::Impl::processRequests(hipStream_t stream, const Devi
         return 0;
     }
 
-    const uint32_t copyCount = std::min<uint32_t>(static_cast<uint32_t>(options_.maxRequestsPerLaunch), deviceContext.maxRequests);
+    const uint32_t copyCount = std::min<uint32_t>(options_.maxRequests, deviceContext.maxRequests);
 
     // A HIP call that fails throws. Each copy writes into pinned memory of the loader, and not
     // into a variable of this function: a copy that is queued when a later call fails can then
@@ -687,7 +696,7 @@ size_t DemandTextureLoader::Impl::processRequests(hipStream_t stream, const Devi
     lastRequestOverflow_.store(overflow != 0, std::memory_order_release);
     lastRequestCount_.store(static_cast<size_t>(requestCount), std::memory_order_release);
     if (overflow) {
-        logMessage(LogLevel::Warn, "processRequests: overflow flagged (count=%u, cap=%zu)", requestCount, static_cast<size_t>(options_.maxRequestsPerLaunch));
+        logMessage(LogLevel::Warn, "processRequests: overflow flagged (count=%u, cap=%zu)", requestCount, static_cast<size_t>(options_.maxRequests));
     }
     logMessage(LogLevel::Debug, "processRequests: requestCount=%u", requestCount);
 
@@ -716,7 +725,7 @@ Ticket DemandTextureLoader::Impl::processRequestsAsync(hipStream_t stream, const
     }
 
     // Acquire pinned buffers from pool (reuses existing allocations when possible)
-    const size_t requestsBufferSize = options_.maxRequestsPerLaunch * sizeof(uint32_t);
+    const size_t requestsBufferSize = options_.maxRequests * sizeof(uint32_t);
     auto statsBuffer = pinnedMemoryPool_->acquire(sizeof(RequestStats));
     auto requestsBuffer = pinnedMemoryPool_->acquire(requestsBufferSize);
     if (!statsBuffer || !requestsBuffer)
@@ -727,7 +736,7 @@ Ticket DemandTextureLoader::Impl::processRequestsAsync(hipStream_t stream, const
     statsPinned->count = 0;
     statsPinned->overflow = 0;
 
-    const uint32_t copyCount = std::min<uint32_t>(static_cast<uint32_t>(options_.maxRequestsPerLaunch), deviceContext.maxRequests);
+    const uint32_t copyCount = std::min<uint32_t>(options_.maxRequests, deviceContext.maxRequests);
 
     // A HIP call on the thread of the caller that fails throws. The events go back to their pool first.
     hipEvent_t depsReady = nullptr;
@@ -808,7 +817,7 @@ Ticket DemandTextureLoader::Impl::processRequestsAsync(hipStream_t stream, const
         lastRequestOverflow_.store(overflow != 0, std::memory_order_release);
         lastRequestCount_.store(static_cast<size_t>(requestCount), std::memory_order_release);
         if (overflow) {
-            logMessage(LogLevel::Warn, "processRequestsAsync: overflow flagged (count=%u, cap=%zu)", requestCount, static_cast<size_t>(options_.maxRequestsPerLaunch));
+            logMessage(LogLevel::Warn, "processRequestsAsync: overflow flagged (count=%u, cap=%zu)", requestCount, static_cast<size_t>(options_.maxRequests));
         }
         if (requestCount == 0) {
             return;
@@ -884,7 +893,7 @@ size_t DemandTextureLoader::Impl::processRequestsHost(uint32_t requestCount, con
         logMessage(LogLevel::Debug, "processRequests: unique-to-load=%zu estMem=%.2f MB", toLoad.size(), static_cast<double>(estimatedMemoryNeeded) / (1024.0 * 1024.0));
 
         // Check if we need eviction (with actual size estimates)
-        if (options_.enableEviction && options_.maxTextureMemory > 0 && estimatedMemoryNeeded > 0) {
+        if (options_.enableEviction && options_.maxTextureBytes > 0 && estimatedMemoryNeeded > 0) {
             evictIfNeeded(estimatedMemoryNeeded);
         }
     }
@@ -1393,19 +1402,19 @@ bool DemandTextureLoader::Impl::destroyTexture(uint32_t texId, bool report) {
 }
 
 void DemandTextureLoader::Impl::evictIfNeeded(size_t requiredMemory) {
-    if (options_.maxTextureMemory == 0) {
+    if (options_.maxTextureBytes == 0) {
         return;
     }
 
-    if (requiredMemory <= options_.maxTextureMemory &&
-        totalMemoryUsage_ <= options_.maxTextureMemory - requiredMemory) {
+    if (requiredMemory <= options_.maxTextureBytes &&
+        totalMemoryUsage_ <= options_.maxTextureBytes - requiredMemory) {
         return;
     }
 
     logMessage(LogLevel::Debug, "evictIfNeeded: current=%.2f MB required=%.2f MB budget=%.2f MB",
                static_cast<double>(totalMemoryUsage_) / (1024.0 * 1024.0),
                static_cast<double>(requiredMemory) / (1024.0 * 1024.0),
-               static_cast<double>(options_.maxTextureMemory) / (1024.0 * 1024.0));
+               static_cast<double>(options_.maxTextureBytes) / (1024.0 * 1024.0));
 
     // Build eviction candidate list with priority and age information
     // Tuple: (priority, lastUsedFrame, textureId)
@@ -1424,7 +1433,7 @@ void DemandTextureLoader::Impl::evictIfNeeded(size_t requiredMemory) {
         
         // Thrashing prevention: don't evict textures that were just loaded
         uint32_t framesResident = currentFrame_ - tex.loadedFrame;
-        if (framesResident < options_.minResidentFrames) {
+        if (framesResident < options_.hardware.minResidentFrames) {
             logMessage(LogLevel::Debug, "evictIfNeeded: skipping texture %u (only %u frames resident)",
                        i, framesResident);
             continue;
@@ -1446,8 +1455,8 @@ void DemandTextureLoader::Impl::evictIfNeeded(size_t requiredMemory) {
     // Sort by priority first, then by age (oldest first within same priority)
     std::sort(evictionList.begin(), evictionList.end());
 
-    size_t targetMemory = requiredMemory < options_.maxTextureMemory ?
-                            options_.maxTextureMemory - requiredMemory : 0;
+    size_t targetMemory = requiredMemory < options_.maxTextureBytes ?
+                            options_.maxTextureBytes - requiredMemory : 0;
     for (const auto& [priority, frame, texId] : evictionList) {
         if (totalMemoryUsage_ <= targetMemory) {
             break;
@@ -1517,12 +1526,12 @@ void DemandTextureLoader::Impl::enableEviction(bool enable) {
 
 void DemandTextureLoader::Impl::setMaxTextureMemory(size_t bytes) {
     std::lock_guard<std::mutex> lock(mutex_);
-    options_.maxTextureMemory = bytes;
+    options_.maxTextureBytes = bytes;
 }
 
 size_t DemandTextureLoader::Impl::getMaxTextureMemory() const {
     std::lock_guard<std::mutex> lock(mutex_);
-    return options_.maxTextureMemory;
+    return options_.maxTextureBytes;
 }
 
 void DemandTextureLoader::Impl::updateEvictionPriority(uint32_t texId, EvictionPriority priority) {

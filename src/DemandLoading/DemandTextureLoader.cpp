@@ -10,7 +10,7 @@ namespace hip_demand {
 // Public API - Forward to Impl
 // -----------------------------------------------------------------------------
 
-DemandTextureLoader::DemandTextureLoader(const LoaderOptions& options)
+DemandTextureLoader::DemandTextureLoader(const Options& options)
     : impl_(std::make_unique<Impl>(options)) {}
 
 DemandTextureLoader::~DemandTextureLoader() = default;

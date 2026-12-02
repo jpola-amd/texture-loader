@@ -135,13 +135,42 @@ TEST_F(HipTestFixture, DefaultConstruction) {
     EXPECT_EQ(loader.getResidentTextureCount(), 0u);
     EXPECT_EQ(loader.getTotalTextureMemory(), 0u);
     EXPECT_FALSE(loader.isAborted());
+    // The defaults of Options: 8192 requests for one launch, and no memory budget.
+    EXPECT_EQ(loader.getDeviceContext().maxRequests, 8192u);
+    EXPECT_EQ(loader.getMaxTextureMemory(), 0u);
+}
+
+// The defaults of the one options struct. No device: the test reads the struct only.
+TEST(OptionsDefaults, TheDefaultsAreThoseOfThePlan) {
+    static_assert(std::is_same_v<decltype(Options::backend), Backend>);
+    static_assert(std::is_same_v<decltype(Options::maxTextures), uint32_t>);
+    static_assert(std::is_same_v<decltype(Options::maxRequests), uint32_t>);
+    static_assert(std::is_same_v<decltype(Options::maxTextureBytes), size_t>);
+    static_assert(std::is_same_v<decltype(Options::enableEviction), bool>);
+    static_assert(std::is_same_v<decltype(Options::maxThreads), uint32_t>);
+    static_assert(std::is_same_v<decltype(Options::hardware), HardwareOptions>);
+    static_assert(std::is_same_v<decltype(Options::vmm), VmmOptions>);
+    const Options options;
+    EXPECT_EQ(options.backend, Backend::HardwareTextures);
+    EXPECT_EQ(options.maxTextures, 4096u);
+    EXPECT_EQ(options.maxRequests, 8192u);
+    EXPECT_EQ(options.maxTextureBytes, 0u);
+    EXPECT_TRUE(options.enableEviction);
+    EXPECT_EQ(options.maxThreads, 0u);
+    EXPECT_EQ(options.hardware.minResidentFrames, 3u);
+    EXPECT_EQ(options.vmm.maxVirtualPages, 4u * 1024u * 1024u);
+    EXPECT_FALSE(options.vmm.strictPhysicalLimit);
+    EXPECT_EQ(options.vmm.maxEvictedPages, 8192u);
+    EXPECT_FALSE(options.vmm.enableCascades);
+    EXPECT_FALSE(options.vmm.coalesceWhiteBlackTiles);
+    EXPECT_FALSE(options.vmm.preloadTextures);
 }
 
 TEST_F(HipTestFixture, CustomOptions) {
-    LoaderOptions options;
+    Options options;
     options.maxTextures = 128;
-    options.maxRequestsPerLaunch = 512;
-    options.maxTextureMemory = 512 * 1024 * 1024;
+    options.maxRequests = 512;
+    options.maxTextureBytes = 512 * 1024 * 1024;
     options.maxThreads = 4;
     
     std::unique_ptr<DemandTextureLoader> created;
@@ -355,12 +384,12 @@ TEST_F(HipTestFixture, EvictionPriorityStartsNormalAndUpdateDecidesTheEviction) 
         SCOPED_TRACE(testing::Message() << "change " << static_cast<int>(change));
         // Three textures of 1024 bytes each, and a budget for two of them. The loader loads A, then
         // B, then C. For C it evicts A or B.
-        LoaderOptions options;
+        Options options;
         options.maxTextures = 4;
-        options.maxRequestsPerLaunch = 8;
+        options.maxRequests = 8;
         options.maxThreads = 1;
-        options.minResidentFrames = 0;
-        options.maxTextureMemory = 2048;
+        options.hardware.minResidentFrames = 0;
+        options.maxTextureBytes = 2048;
         options.enableEviction = true;
         DemandTextureLoader loader(options);
         const auto pixels = generateTestImage(16, 16, 4);

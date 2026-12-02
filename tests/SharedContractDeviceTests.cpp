@@ -182,7 +182,7 @@ TEST_F(SharedContractDevice, LegacyEntryPointAndTextureZeroAreUnchanged) {
     static_assert(offsetof(hip_demand::DeviceContext, maxTextures) == 40);
     static_assert(offsetof(hip_demand::DeviceContext, samplers) == 48);
     static_assert(offsetof(hip_demand::TextureDescriptor, maxAnisotropy) == 20);
-    hip_demand::LoaderOptions options;
+    hip_demand::Options options;
     options.maxTextures = 2;
     options.maxThreads = 1;
     hip_demand::DemandTextureLoader loader(options);
