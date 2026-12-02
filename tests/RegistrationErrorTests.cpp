@@ -2309,6 +2309,36 @@ TEST_F(RegistrationErrors, AnAllocationOfTheLoaderThatFailsInALoadIsNoFailedRead
         }
     }
 }
+
+#ifdef USE_OIIO
+// A build with OpenImageIO. A texture that was registered by the name of a file that cannot be opened has no
+// image source: its load makes an image source of the file, in a block of its own. The point before the read
+// of that block throws std::bad_alloc. The handler of the block lets it through: it is no failed read, and
+// processRequests() throws it. With no fault, the file cannot be read, and that is a read that failed.
+TEST_F(RegistrationErrors, AnAllocationOfTheLoaderThatFailsInTheLoadOfAFileIsNoFailedRead) {
+    ScopedFaults faults;
+    DemandTextureLoader loader(smallOptions(1));
+    uint32_t id = InvalidTextureId;
+    ASSERT_NO_THROW(id = hardwareImpl(loader)->createTexture("registration-deliberately-missing-file.exr"));
+    faults.state->fail(HipOperation::LoadAllocation, hipErrorOutOfMemory);
+
+    DeviceContextBlock block;
+    ASSERT_NO_FATAL_FAILURE(recordRequests(loader, {id}, block));
+    EXPECT_THROW(loader.processRequests(nullptr, block), std::bad_alloc);
+    EXPECT_EQ(recordsOf(*faults.state, HipOperation::LoadAllocation), 1u) << "the load came to the point";
+    Statistics stats = loader.getStatistics();
+    EXPECT_EQ(stats.numFailedReads, 0u);
+    EXPECT_EQ(stats.numFailedRequests, 0u);
+    EXPECT_EQ(stats.numResidentTextures, 0u);
+    EXPECT_EQ(recordsOf(*faults.state, HipOperation::AllocateArray), 0u) << "the load made no texture of zeros";
+
+    request(loader, {id}, 1, block);
+    ASSERT_NO_FATAL_FAILURE(expectTextureOfZeros(block, id));
+    stats = loader.getStatistics();
+    EXPECT_EQ(stats.numFailedReads, 1u);
+    EXPECT_EQ(stats.residentTextureBytes, 4u);
+}
+#endif
 } // namespace
 } // namespace test
 } // namespace hip_demand
