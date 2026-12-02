@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: MIT
 // Helpers of the examples that sample hardware textures through hip_demand::DemandTextureLoader.
-// Include <hip/hip_runtime.h> before this header.
 #pragma once
+
+// The headers of the loader need the HIP types. This include stays first.
+#include <hip/hip_runtime.h>
 
 #include <DemandLoading/DemandTextureLoader.h>
 #include <ImageSource/ImageSource.h>

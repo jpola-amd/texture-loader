@@ -207,7 +207,8 @@ void benchmark_pass_overlap(DemandTextureLoader& loader, hipStream_t stream,
     } else if (overlap_ratio > 0.30) {
         std::cout << "  [INFO] Partial overlap (~" << (overlap_ratio * 100.0) << "% of max possible, " << overlap_benefit << " ms).\n";
     } else {
-        std::cout << "  [INFO] Little overlap (~" << (overlap_ratio * 100.0) << "%): the pass does its work inside processRequests(), as the hardware backend does.\n";
+        // A ratio below zero is noise of the two timings: it reads as no overlap.
+        std::cout << "  [INFO] Little overlap (~" << (std::max(0.0, overlap_ratio) * 100.0) << "%): the pass does its work inside processRequests(), as the hardware backend does.\n";
     }
 }
 
