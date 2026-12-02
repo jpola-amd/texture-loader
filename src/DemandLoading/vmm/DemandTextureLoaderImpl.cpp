@@ -239,7 +239,8 @@ DemandTextureLoaderImpl::~DemandTextureLoaderImpl()
     }
     catch( const std::exception& e )
     {
-        logMessage( LogLevel::Error, "vmm loader: the end of the loader did not wait for its workers and its uploads: %s", e.what() );
+        logMessage( LogLevel::Error,
+                    "vmm loader: the end of the loader did not wait for its workers and its uploads: %s", e.what() );
     }
     catch( ... )
     {
@@ -698,6 +699,9 @@ void DemandTextureLoaderImpl::failPublication( const char* message ) noexcept
             std::lock_guard lock( processed_.mutex );
             count = processed_.count;
         }
+        // The workers loaded nothing: the publication had nothing to tell the device.
+        if( count == 0 )
+            return;
         bool first = false;
         {
             std::lock_guard lock( stats_.mutex );
@@ -911,7 +915,11 @@ void DemandTextureLoaderImpl::processRequest( hipStream_t stream, uint32_t resou
 
             {
                 std::lock_guard lock( processed_.mutex );
-                assert( processed_.count < processed_.resources.len );
+                // The list has room for the resources of one pass. A list that is full fails the request, and
+                // writes nothing beyond the list: that needs two passes in work at one time, which the loader does
+                // not support.
+                if( processed_.count >= processed_.resources.len )
+                    throw std::runtime_error( "the list of the loaded resources of the pass is full" );
                 processed_.resources.ptr[processed_.count++] = resourceId;
             }
             success = true;

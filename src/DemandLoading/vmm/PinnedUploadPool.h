@@ -138,7 +138,8 @@ class PinnedUploadPool : NonCopyble
         try
         {
             if( faults_ )
-                HIP_CHECK( faults_->call( internal::HipOperation::VmmRetireUpload, [&] { return hipEventRecord( event, stream ); } ) );
+                HIP_CHECK( faults_->call( internal::HipOperation::VmmRetireUpload,
+                                          [&] { return hipEventRecord( event, stream ); } ) );
             else
                 HIP_CHECK( hipEventRecord( event, stream ) );
             pendingQueue_.push_back( Pending{ memory, event } );
@@ -163,7 +164,8 @@ class PinnedUploadPool : NonCopyble
             }
             catch( const std::exception& e )
             {
-                logMessage( LogLevel::Error, "vmm loader: an upload buffer of %zu bytes did not go back into its pool: %s", bytes, e.what() );
+                logMessage( LogLevel::Error,
+                            "vmm loader: an upload buffer of %zu bytes did not go back into its pool: %s", bytes, e.what() );
             }
             catch( ... )
             {

@@ -180,8 +180,15 @@ inline bool operator!=( const TextureDescriptor& a, const TextureDescriptor& b )
 /// The loader gives this id to no texture. createTexture() never returns it.
 inline constexpr uint32_t InvalidTextureId = UINT32_MAX;
 
-/// The state of one request pass. A copy shares the state.
+/// The state of one request pass. A copy shares the state. Each loader returns this type from
+/// processRequests().
 /// A ticket with no pass has both counts at 0, and wait() returns at once.
+/// A complete ticket says that the pass is at its end. It does not say that a texture is
+/// resident: a request can fail, or wait for a later pass. Each ticket completes, also when its
+/// pass fails and after abort() of its loader.
+/// A ticket can live longer than its loader. Its counts stay valid. The DLL of the loader must
+/// stay loaded until the last copy of each ticket is destroyed: a ticket owns memory that the
+/// DLL made.
 class Ticket
 {
   public:
@@ -189,11 +196,18 @@ class Ticket
 
     /// The number of requests of the pass. 0: the launch asked for nothing.
     /// -1 while the pass does not know the number yet (VMM).
+    /// A pass that fails before a thread of the loader gets its requests keeps their number here.
     int numTasksTotal() const;
     /// The number of requests that are not done. 0: the ticket is complete.
+    /// -1 while numTasksTotal() is -1.
     int numTasksRemaining() const;
     /// Waits until the pass is complete. With an event, it then records the event on the stream
-    /// of the pass. A ticket with no pass records nothing.
+    /// of the pass. That stream must be valid then, also after the loader is destroyed.
+    /// After abort() of the loader it records nothing and makes no HIP call. That holds for
+    /// each ticket of the loader and for each copy, also for a ticket that was complete before
+    /// abort(). A ticket with no pass records nothing.
+    /// One exception: a wait( event ) that another thread has in work when abort() comes can
+    /// still record its event. That is one HIP call. abort() does not wait for it.
     void wait( hipEvent_t* event = nullptr );
 
   private:

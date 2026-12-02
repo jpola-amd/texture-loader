@@ -57,6 +57,15 @@ TEST(TicketTest, WaitWithEventOnDefaultTicket) {
     EXPECT_EQ(event, nullptr);
 }
 
+// A copy of a ticket with no pass is a ticket with no pass.
+TEST(TicketTest, ACopyOfATicketWithNoPassHasNoPass) {
+    Ticket ticket;
+    Ticket copy = ticket;
+    EXPECT_EQ(copy.numTasksTotal(), 0);
+    EXPECT_EQ(copy.numTasksRemaining(), 0);
+    copy.wait();
+}
+
 // ============================================================================
 // The ticket of the hardware pass
 // ============================================================================
@@ -280,6 +289,16 @@ TEST_F(HardwareTicketTest, APassStartsNoThread) {
 // Each ticket of the hardware loader is complete when processRequests() returns.
 // RecordDetector says whether a record came to an event.
 
+// A ticket with no pass records nothing: wait( &event ) makes no HIP call.
+TEST_F(HardwareTicketTest, ATicketWithNoPassRecordsNothing) {
+    Ticket ticket;
+    RecordDetector detector;
+    ticket.wait(detector.event());
+    EXPECT_FALSE(detector.recorded());
+    EXPECT_EQ(ticket.numTasksTotal(), 0);
+    EXPECT_EQ(ticket.numTasksRemaining(), 0);
+}
+
 TEST_F(HardwareTicketTest, TheRecordDetectorSeesARecord) {
     hipStream_t stream = nullptr;
     ASSERT_EQ(hipStreamCreate(&stream), hipSuccess);
@@ -328,6 +347,42 @@ TEST_F(HardwareTicketTest, AWaitWithAnEventRecordsOnTheStreamOfThePass) {
         EXPECT_TRUE(ofCopy.ran());
     }
     loader_.reset();
+    EXPECT_EQ(hipStreamDestroy(stream), hipSuccess);
+}
+
+// A ticket can live longer than its loader. Its counts stay valid, wait() returns, and
+// wait( &event ) records on the stream of the pass, which is still valid.
+TEST_F(HardwareTicketTest, ATicketAndItsCopyLiveLongerThanTheirLoader) {
+    hipStream_t stream = nullptr;
+    ASSERT_EQ(hipStreamCreate(&stream), hipSuccess);
+    {
+        Ticket ticket = completePass(stream);
+        Ticket copy = ticket;
+        // The end of a loader: each ticket is complete, and the stream ran the work of the loader.
+        ASSERT_EQ(hipStreamSynchronize(stream), hipSuccess);
+        loader_.reset();
+
+        EXPECT_EQ(ticket.numTasksTotal(), 1);
+        EXPECT_EQ(ticket.numTasksRemaining(), 0);
+        EXPECT_EQ(copy.numTasksTotal(), 1);
+        EXPECT_EQ(copy.numTasksRemaining(), 0);
+        ticket.wait();
+        copy.wait();
+
+        StreamBlocker blocker;
+        ASSERT_NO_FATAL_FAILURE(blocker.block(stream));
+        RecordDetector ofTicket, ofCopy;
+        ticket.wait(ofTicket.event());
+        copy.wait(ofCopy.event());
+        EXPECT_TRUE(ofTicket.recorded());
+        EXPECT_TRUE(ofCopy.recorded());
+        EXPECT_FALSE(ofTicket.ran()) << "the record is behind the host function, so it is on the stream of the pass";
+        EXPECT_FALSE(ofCopy.ran());
+        blocker.release();
+        ASSERT_EQ(hipStreamSynchronize(stream), hipSuccess);
+        EXPECT_TRUE(ofTicket.ran());
+        EXPECT_TRUE(ofCopy.ran());
+    }
     EXPECT_EQ(hipStreamDestroy(stream), hipSuccess);
 }
 

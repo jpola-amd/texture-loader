@@ -2,8 +2,8 @@
 // Tests for the lifecycle calls of the VMM loader: unloadTexture() and unloadAll(), which give the memory of the
 // tiles of a texture back at the next launchPrepare(), and abort(), which stops the loader without a HIP call.
 
-#include "VmmLoaderTestUtils.h"
 #include "TicketTestUtils.h"
+#include "VmmLoaderTestUtils.h"
 #include <DemandLoading/Internal/HipCalls.h>
 #include <chrono>
 #include <condition_variable>
@@ -834,11 +834,46 @@ TEST_F( VmmLifecycleTest, DestroyingALoaderThatWasNotAbortedFreesItsTextures )
 // nothing and makes no HIP call, also for a ticket that was complete before abort(), and for each copy.
 // RecordDetector says whether a record came to an event.
 
-TEST_F( VmmLifecycleTest, AfterAbortACompleteTicketAndItsCopyRecordNothing )
+// A ticket can live longer than its loader. Its counts stay valid, wait() returns, and wait( &event ) records on
+// the stream of the pass, which is still valid.
+TEST_F( VmmLifecycleTest, ATicketAndItsCopyLiveLongerThanTheirLoader )
 {
     createLoader( defaultOptions() );
     const DeviceTextureInfo info = loadTextureInfo( loader_->createTexture( tilesImage(), TextureDescriptor{} ) );
-    Ticket ticket = startPass( { pageResourceId( tilePageId( info, 0, 0, 0 ) ) } );
+    Ticket ticket = startPass( { pageResourceId( tilePageId( info, 0, 0, 0 ) ), pageResourceId( tilePageId( info, 0, 1, 0 ) ) } );
+    Ticket copy = ticket;
+    // The end of a loader: each ticket is complete, and the stream ran the work of the loader.
+    ticket.wait();
+    ASSERT_EQ( hipStreamSynchronize( stream_ ), hipSuccess );
+    loader_.reset();
+
+    EXPECT_EQ( ticket.numTasksTotal(), 2 );
+    EXPECT_EQ( ticket.numTasksRemaining(), 0 );
+    EXPECT_EQ( copy.numTasksTotal(), 2 );
+    EXPECT_EQ( copy.numTasksRemaining(), 0 );
+    ticket.wait();
+    copy.wait();
+
+    StreamBlocker blocker;
+    ASSERT_NO_FATAL_FAILURE( blocker.block( stream_ ) );
+    RecordDetector ofTicket, ofCopy;
+    ticket.wait( ofTicket.event() );
+    copy.wait( ofCopy.event() );
+    EXPECT_TRUE( ofTicket.recorded() );
+    EXPECT_TRUE( ofCopy.recorded() );
+    EXPECT_FALSE( ofTicket.ran() ) << "the record is behind the host function, so it is on the stream of the pass";
+    EXPECT_FALSE( ofCopy.ran() );
+    blocker.release();
+    ASSERT_EQ( hipStreamSynchronize( stream_ ), hipSuccess );
+    EXPECT_TRUE( ofTicket.ran() );
+    EXPECT_TRUE( ofCopy.ran() );
+}
+
+TEST_F( VmmLifecycleTest, AfterAbortACompleteTicketAndItsCopyRecordNothing )
+{
+    createLoader( defaultOptions() );
+    const DeviceTextureInfo info   = loadTextureInfo( loader_->createTexture( tilesImage(), TextureDescriptor{} ) );
+    Ticket                  ticket = startPass( { pageResourceId( tilePageId( info, 0, 0, 0 ) ) } );
     ticket.wait();
     ASSERT_EQ( ticket.numTasksTotal(), 1 );
     ASSERT_EQ( ticket.numTasksRemaining(), 0 );
@@ -879,8 +914,8 @@ TEST_F( VmmLifecycleTest, AfterAbortACompleteTicketAndItsCopyRecordNothing )
 TEST_F( VmmLifecycleTest, AfterAbortAWaitOnAnotherThreadRecordsNothing )
 {
     createLoader( defaultOptions() );
-    const DeviceTextureInfo info = loadTextureInfo( loader_->createTexture( tilesImage(), TextureDescriptor{} ) );
-    Ticket ticket = startPass( { pageResourceId( tilePageId( info, 0, 0, 0 ) ) } );
+    const DeviceTextureInfo info   = loadTextureInfo( loader_->createTexture( tilesImage(), TextureDescriptor{} ) );
+    Ticket                  ticket = startPass( { pageResourceId( tilePageId( info, 0, 0, 0 ) ) } );
     ticket.wait();
     ASSERT_EQ( hipStreamSynchronize( stream_ ), hipSuccess );
     // The ticket is not in the list of the loader any more: abort() cannot reach it there.
@@ -909,7 +944,7 @@ TEST_F( VmmLifecycleTest, AbortEndsAWaitWithAnEventAndNothingIsRecorded )
     createLoader( defaultOptions() );
     const auto              image = std::make_shared<BlockingImage>( 1024, 1024, 1, TestImage::Pattern::Tiles );
     const OpenAtExit        openAtExit{ image };
-    const DeviceTextureInfo info  = loadTextureInfo( loader_->createTexture( image, TextureDescriptor{} ) );
+    const DeviceTextureInfo info = loadTextureInfo( loader_->createTexture( image, TextureDescriptor{} ) );
 
     // A worker of the pass waits in a read, so the ticket is not complete.
     Ticket ticket = startPass( { pageResourceId( tilePageId( info, 0, 0, 0 ) ) } );
@@ -918,8 +953,8 @@ TEST_F( VmmLifecycleTest, AbortEndsAWaitWithAnEventAndNothingIsRecorded )
 
     // The hook says when thread A has the mutex of the ticket and waits next. abort() needs that mutex to complete
     // the ticket, so it gets it only when thread A is in its wait: the test has no race to win.
-    const auto seen  = std::make_shared<HoldPoint>();
-    const auto hooks = std::make_shared<TicketTestHooks>();
+    const auto seen    = std::make_shared<HoldPoint>();
+    const auto hooks   = std::make_shared<TicketTestHooks>();
     hooks->beforeBlock = [seen] { seen->pass(); };
     TicketImpl::getImpl( ticket )->setTestHooks( hooks );
 
@@ -941,13 +976,13 @@ TEST_F( VmmLifecycleTest, AbortEndsAWaitWithAnEventAndNothingIsRecorded )
 TEST_F( VmmLifecycleTest, AbortReturnsWhileAWaiterIsHeldBeforeItsRecord )
 {
     createLoader( defaultOptions() );
-    const DeviceTextureInfo info = loadTextureInfo( loader_->createTexture( tilesImage(), TextureDescriptor{} ) );
-    Ticket ticket = startPass( { pageResourceId( tilePageId( info, 0, 0, 0 ) ) } );
+    const DeviceTextureInfo info   = loadTextureInfo( loader_->createTexture( tilesImage(), TextureDescriptor{} ) );
+    Ticket                  ticket = startPass( { pageResourceId( tilePageId( info, 0, 0, 0 ) ) } );
     ticket.wait();
     ASSERT_EQ( hipStreamSynchronize( stream_ ), hipSuccess );
 
-    const auto hold  = std::make_shared<HoldPoint>();
-    const auto hooks = std::make_shared<TicketTestHooks>();
+    const auto hold     = std::make_shared<HoldPoint>();
+    const auto hooks    = std::make_shared<TicketTestHooks>();
     hooks->beforeRecord = [hold] { hold->hold(); };
     TicketImpl::getImpl( ticket )->setTestHooks( hooks );
 

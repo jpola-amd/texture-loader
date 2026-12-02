@@ -168,11 +168,11 @@ while (true) {
     myRenderKernel<<<grid, threads>>>(block, tex1, tex2, ...);
     hipDeviceSynchronize();
     
-    // Process missing texture requests
-    size_t loaded = loader.processRequests(stream, block);
+    // Process missing texture requests. The pass does its work in the call.
+    hip_demand::Ticket ticket = loader.processRequests(stream, block);
     
-    // Done when no new textures loaded
-    if (loaded == 0) break;
+    // Done when the launch asked for nothing
+    if (ticket.numTasksTotal() == 0) break;
 }
 ```
 
@@ -245,7 +245,7 @@ uint32_t mem = loader.createTextureFromMemory(data, width, height, 4);
 hip_demand::DeviceContextBlock block;
 loader.launchPrepare(stream, block);
 myKernel<<<grid, threads>>>(block, tex);  // The kernel calls hip_demand::deviceContext(block).
-size_t loaded = loader.processRequests(stream, block);
+hip_demand::Ticket ticket = loader.processRequests(stream, block);
 ```
 
 #### Key Methods
@@ -281,6 +281,19 @@ loader.processRequests(stream, block);               // The loader loads what wa
   backend filled. It reads no pointer of such a block. Each loader throws `std::invalid_argument`.
 - These two calls are the launch calls of each loader. Their forms with a typed context are gone: a kernel takes
   the typed context out of the block.
+
+#### The ticket of a request pass
+
+`processRequests()` returns a `hip_demand::Ticket` in each loader. The class is in `DemandLoading/DemandTextureLoader.h`.
+
+- `numTasksTotal()` is the number of requests of the pass. 0 says that the launch asked for nothing.
+- `numTasksRemaining()` is 0 when the pass is at its end. `wait()` returns then.
+- The hardware loader does the work of the pass in the call, so its ticket is complete when the call returns. It
+  starts no thread for a pass. The VMM loader does the work on its threads.
+- `wait(&event)` then records the event on the stream of the pass. After `abort()` it records nothing.
+- A complete ticket does not say that a texture is resident. A request can fail, and the next launch requests it
+  again.
+- Each ticket completes, also when its pass fails. A ticket can live longer than its loader.
 - The context of a hardware block has the number of textures that are registered at its `launchPrepare()`. A block
   of before a registration does not have the new id: prepare the launch after the last registration.
 

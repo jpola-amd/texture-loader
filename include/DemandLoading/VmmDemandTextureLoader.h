@@ -24,7 +24,8 @@ namespace hip_demand::vmm {
 // The texture has the mip levels of its image source. The loader builds no level.
 
 // The ticket of a request pass is hip_demand::Ticket of DemandTextureLoader.h, for this loader and for the hardware
-// loader. Both counts of the ticket are -1 from processRequests() until the stream reaches the pass.
+// loader. Both counts of the ticket are -1 from processRequests() until the stream reaches the pass. The ticket
+// completes also when the pass fails, and after abort().
 
 // The options of this loader are hip_demand::Options of DemandTextureLoader.h, for this loader and for the hardware
 // loader. This loader takes options with Options::backend = Backend::Vmm. The default tag is the hardware backend, so
@@ -96,6 +97,10 @@ class DemandTextureLoader
     /// Starts the request pass for the launch that used this block, and returns its ticket.
     /// Throws std::invalid_argument for a block that is empty, that has another layout version or that the other
     /// backend filled. The loader then reads no pointer of the block, and the pass has no request.
+    /// Throws std::runtime_error for a HIP error on the thread of the caller. The pass then has no request.
+    /// An error on a thread of the loader does not make the call throw, and the ticket completes. A request that
+    /// fails there, and is not a failed read, is not resident: the next launch requests it again. The loader logs
+    /// it one time for its resource. A read that the image source failed is resident and reads as zero.
     /// After abort(): a ticket that is complete and has no task. The loader does not examine the block.
     virtual Ticket processRequests( hipStream_t stream, const DeviceContextBlock& block ) = 0;
 

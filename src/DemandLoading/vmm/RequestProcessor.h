@@ -131,8 +131,8 @@ class RequestQueue : NonCopyble
     const size_t            maxQueueSize_;
     mutable std::mutex      mutex_;
     std::condition_variable notEmpty_;
-    std::list<Pass>         passes_;      // No pass in it is empty.
-    size_t                  size_ = 0;    // The requests of all passes that wait.
+    std::list<Pass>         passes_;    // No pass in it is empty.
+    size_t                  size_ = 0;  // The requests of all passes that wait.
     bool                    closed_{ false };
 };
 

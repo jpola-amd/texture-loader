@@ -76,7 +76,8 @@ void RequestProcessor::workerLoop()
     bool hasDevice = false;
     try
     {
-        HIP_CHECK( loader_->hipCalls().call( internal::HipOperation::VmmWorkerStart, [&] { return hipSetDevice( loader_->device() ); } ) );
+        HIP_CHECK( loader_->hipCalls().call( internal::HipOperation::VmmWorkerStart,
+                                             [&] { return hipSetDevice( loader_->device() ); } ) );
         hasDevice = true;
     }
     catch( const std::exception& e )
@@ -108,17 +109,25 @@ void RequestProcessor::workerLoop()
         {
             // The last publication. This worker owns its failure: the ticket completes in each case, and the worker
             // stays in its loop. The resources of a publication that failed stay in the list of the loader.
-            try
+            // A worker with no device makes no HIP call: its publication fails with no try.
+            if( !hasDevice )
             {
-                loader_->updateProcessedResources( ticket->getStream() );
+                loader_->failPublication( "its worker has no device" );
             }
-            catch( const std::exception& e )
+            else
             {
-                loader_->failPublication( e.what() );
-            }
-            catch( ... )
-            {
-                loader_->failPublication( "an exception that is no std::exception" );
+                try
+                {
+                    loader_->updateProcessedResources( ticket->getStream() );
+                }
+                catch( const std::exception& e )
+                {
+                    loader_->failPublication( e.what() );
+                }
+                catch( ... )
+                {
+                    loader_->failPublication( "an exception that is no std::exception" );
+                }
             }
             ticket->publishCompletion();
         }
