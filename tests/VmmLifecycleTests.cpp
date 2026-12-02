@@ -4,6 +4,7 @@
 
 #include "VmmLoaderTestUtils.h"
 #include "TicketTestUtils.h"
+#include <DemandLoading/Internal/HipCalls.h>
 #include <chrono>
 #include <condition_variable>
 #include <future>
@@ -1063,6 +1064,82 @@ TEST( VmmTicketTest, FinishEndsAPassWithItsTotal )
     TicketImpl::getImpl( cancelled )->finish( 7 );
     EXPECT_EQ( cancelled.numTasksTotal(), 0 );
     EXPECT_EQ( cancelled.numTasksRemaining(), 0 );
+}
+
+TEST( VmmRequestQueueTest, TheQueueGivesTheRequestsOfEachPassInOrder )
+{
+    RequestQueue                queue( 4 );
+    Ticket                      first = TicketImpl::create( nullptr, notAborted() );
+    const std::vector<uint32_t> firstIds{ 10, 11, 12 };
+    queue.push( firstIds.data(), static_cast<uint32_t>( firstIds.size() ), first );
+    EXPECT_EQ( first.numTasksTotal(), 3 );
+    EXPECT_EQ( queue.size(), 3u );
+
+    // The queue has room for one request more. The ticket counts only the requests that the queue took.
+    Ticket                      second = TicketImpl::create( nullptr, notAborted() );
+    const std::vector<uint32_t> secondIds{ 20, 21 };
+    queue.push( secondIds.data(), static_cast<uint32_t>( secondIds.size() ), second );
+    EXPECT_EQ( second.numTasksTotal(), 1 );
+    EXPECT_EQ( second.numTasksRemaining(), 1 );
+    EXPECT_EQ( queue.size(), 4u );
+
+    // A pass with no request, and a pass for a full queue: the ticket is complete, and the queue takes nothing.
+    Ticket none = TicketImpl::create( nullptr, notAborted() );
+    queue.push( nullptr, 0, none );
+    EXPECT_EQ( none.numTasksTotal(), 0 );
+    Ticket full = TicketImpl::create( nullptr, notAborted() );
+    queue.push( secondIds.data(), static_cast<uint32_t>( secondIds.size() ), full );
+    EXPECT_EQ( full.numTasksTotal(), 0 );
+    EXPECT_EQ( full.numTasksRemaining(), 0 );
+    EXPECT_EQ( queue.size(), 4u );
+
+    const std::vector<uint32_t> expectedIds{ 10, 11, 12, 20 };
+    for( size_t i = 0; i < expectedIds.size(); ++i )
+    {
+        ResourceRequest request;
+        ASSERT_TRUE( queue.pop( request ) );
+        EXPECT_EQ( request.resourceId, expectedIds[i] );
+        EXPECT_EQ( TicketImpl::getImpl( request.ticket ), TicketImpl::getImpl( i < 3 ? first : second ) ) << "request " << i;
+        EXPECT_EQ( queue.size(), expectedIds.size() - i - 1 );
+    }
+    queue.close();
+    ResourceRequest request;
+    EXPECT_FALSE( queue.pop( request ) );
+}
+
+// The submission of a pass is all or nothing: a push that throws leaves the queue and the ticket as they were.
+TEST( VmmRequestQueueTest, APushThatFailsLeavesTheQueueAndTheTicketAsTheyWere )
+{
+    // The place where the test makes the allocation of the entries fail.
+    const auto faults = std::make_shared<internal::HipFaultState>();
+    internal::setHipFaultState( faults );
+    const internal::HipCalls calls;
+    internal::setHipFaultState( nullptr );
+
+    RequestQueue                queue( 16 );
+    const std::vector<uint32_t> ids{ 10, 11, 12 };
+    Ticket                      before = TicketImpl::create( nullptr, notAborted() );
+    queue.push( ids.data(), static_cast<uint32_t>( ids.size() ), before, &calls );
+    ASSERT_EQ( queue.size(), 3u );
+
+    faults->fail( internal::HipOperation::VmmSubmitPass, hipErrorOutOfMemory );
+    Ticket ticket = TicketImpl::create( nullptr, notAborted() );
+    EXPECT_ANY_THROW( queue.push( ids.data(), static_cast<uint32_t>( ids.size() ), ticket, &calls ) );
+    EXPECT_EQ( ticket.numTasksTotal(), -1 ) << "the ticket has no count";
+    EXPECT_EQ( ticket.numTasksRemaining(), -1 );
+    EXPECT_EQ( queue.size(), 3u ) << "the queue has no request of the pass";
+    EXPECT_EQ( before.numTasksRemaining(), 3 );
+
+    // The owner of the failure ends the ticket with the number of requests of the pass.
+    TicketImpl::getImpl( ticket )->finish( 3 );
+    EXPECT_EQ( ticket.numTasksTotal(), 3 );
+    EXPECT_EQ( ticket.numTasksRemaining(), 0 );
+
+    // The next push works.
+    Ticket later = TicketImpl::create( nullptr, notAborted() );
+    queue.push( ids.data(), static_cast<uint32_t>( ids.size() ), later, &calls );
+    EXPECT_EQ( later.numTasksTotal(), 3 );
+    EXPECT_EQ( queue.size(), 6u );
 }
 
 TEST( VmmRequestQueueTest, AbortDropsTheRequestsInTheQueue )

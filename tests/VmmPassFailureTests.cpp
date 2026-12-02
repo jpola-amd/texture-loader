@@ -208,6 +208,33 @@ TEST_F( VmmPassFailureTest, ACallbackThatFailsEndsTheTicketWithTheNumberOfItsReq
     EXPECT_EQ( impl_->failedRequestCount(), 3u );
 }
 
+// The submission of a pass is all or nothing. Here the memory of its entries fails, inside the submission. The
+// queue then has no request of the pass, and the ticket ends with the number of requests of the launch.
+// Before, the queue set the counts of the ticket first and then added its entries one at a time: a failure
+// between the two left a ticket that never completes.
+TEST_F( VmmPassFailureTest, ASubmissionThatFailsLeavesNoRequestInTheQueue )
+{
+    ASSERT_NO_FATAL_FAILURE( createLoaderAndTexture( defaultOptions(), 3 ) );
+
+    faults_->fail( HipOperation::VmmSubmitPass, hipErrorOutOfMemory );
+    Ticket ticket = pass( tiles_ );
+    EXPECT_EQ( ticket.numTasksTotal(), 3 ) << "the number of requests that the callback read";
+    EXPECT_EQ( ticket.numTasksRemaining(), 0 );
+    EXPECT_EQ( impl_->queuedRequestCount(), 0u ) << "the queue has no request of the pass";
+    EXPECT_EQ( impl_->passesInWork(), 0u );
+    EXPECT_EQ( residentCount( pages_ ), 0u ) << "no worker got a request of the pass";
+    EXPECT_EQ( impl_->physicalPageCount(), 0u );
+    EXPECT_EQ( impl_->failedRequestCount(), 3u );
+
+    // The next pass completes: the launch requests the three tiles again, and the workers load them.
+    ticket = pass( tiles_ );
+    EXPECT_EQ( ticket.numTasksTotal(), 3 );
+    EXPECT_EQ( ticket.numTasksRemaining(), 0 );
+    EXPECT_EQ( impl_->queuedRequestCount(), 0u );
+    EXPECT_EQ( residentCount( pages_ ), 3u );
+    EXPECT_EQ( impl_->failedRequestCount(), 3u );
+}
+
 // The last publication of a pass, which tells the device what the workers loaded. When it fails, the worker
 // completes the ticket and stays in its loop. The resources are resident on the host then, and the device does
 // not know them. The loader must not leave them so: no request loads such a resource again. The next

@@ -65,7 +65,7 @@ void RequestProcessor::submit( const uint32_t* resourceIds, uint32_t count, Tick
         return;
     }
 
-    queue_.push( resourceIds, count, ticket );
+    queue_.push( resourceIds, count, ticket, &loader_->hipCalls() );
 }
 
 // No exception leaves the loop: each boundary of a pass owns its failures, and brings the ticket to its end.
