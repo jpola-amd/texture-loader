@@ -100,6 +100,8 @@ __device__ __forceinline__ void sampleOne(const hip_demand::DeviceContext& conte
 
 } // namespace
 
+// The lookups for a client whose kernel takes the typed context: the host takes it out of the block
+// of the launch. One test compares this kernel with the kernel below.
 extern "C" __global__ void sampleLegacyTextures(
     hip_demand::DeviceContext context, const hip_demand::test::SamplingInput* inputs,
     hip_demand::test::SamplingResult* outputs, uint32_t count) {
@@ -109,8 +111,9 @@ extern "C" __global__ void sampleLegacyTextures(
     sampleOne(context, inputs[index], outputs[index]);
 }
 
-// The same lookups for a client that has the block of a launch: the kernel takes the typed context
-// out of the block. hip_demand::deviceContext() is a cast of the bytes at offset 16, with no check.
+// The kernel of the sampling tests. The lookups for a client whose kernel takes the block of a launch:
+// the kernel takes the typed context out of the block. hip_demand::deviceContext() is a cast of the
+// bytes at offset 16, with no check.
 extern "C" __global__ void sampleTexturesThroughBlock(
     hip_demand::DeviceContextBlock block, const hip_demand::test::SamplingInput* inputs,
     hip_demand::test::SamplingResult* outputs, uint32_t count) {
