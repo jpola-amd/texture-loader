@@ -434,8 +434,7 @@ The test suite covers:
 | `DemandTextureLoaderTests` | Loader creation, texture creation, device context, statistics, abort |
 | `TextureLevelsTests` | The mip levels of a texture of the hardware loader: one level, the full chain, a part of the chain, and an image in a `MipMapImageSource` |
 | `ThreadPoolTests` | Thread pool construction, task execution, concurrency, shutdown |
-| `MemoryPoolTests` | `PinnedMemoryPool` and `HipEventPool` allocation and reuse |
-| `TicketTests` | Async ticket construction and wait behavior |
+| `TicketTests` | The ticket of a request pass, for both loaders: its counts, `wait()` and `abort()` |
 | `RegistrationErrorTests` | Invalid identities, all-overload capacity boundaries, transaction rollback, failure injection, and device non-aliasing |
 | `SamplingTestUtilsTests` | GPU-independent authored mip/boundary fixtures and device/module selection |
 | `TextureSamplingTests` | Real HIP implicit/LOD/gradient sampling, native comparison, and fixture cleanup |

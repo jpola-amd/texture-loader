@@ -87,8 +87,6 @@ set(TEXTURE_LOADER_SOURCES
 
 set(TEXTURE_LOADER_HEADERS
     src/DemandLoading/Internal/HipCheck.h
-    src/DemandLoading/Internal/HipEventPool.h
-    src/DemandLoading/Internal/PinnedMemoryPool.h
     src/DemandLoading/Internal/TextureDescriptorCheck.h
     src/DemandLoading/Internal/TextureMetadata.h
     src/DemandLoading/Internal/ThreadPool.h

@@ -32,7 +32,6 @@ add_executable(texture_loader_tests
     TextureUploadTests.cpp
     TextureLevelsTests.cpp
     ThreadPoolTests.cpp
-    MemoryPoolTests.cpp
     TicketTests.cpp
     SharedContractDeviceTests.cpp
     DeviceContextBlockDeviceTests.cpp
