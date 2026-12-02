@@ -796,6 +796,8 @@ void DemandTextureLoaderImpl::preloadTextures( hipStream_t stream, uint32_t firs
     loaded.reserve( 2 * static_cast<size_t>( endTexture - firstTexture ) );
 
     // A resource that fails here is not resident: a launch that samples its texture requests it, and a worker tries again.
+    // An image that does not open is no failure here: processTextureInfo() makes its texture loaded and empty, and
+    // its record is resident with the records of the other textures. The log has the failed open one time.
     const auto load = [&]( uint32_t resourceId, auto&& process ) {
         if( !beginLoading( resourceId ) )
             return false;
@@ -832,7 +834,8 @@ void DemandTextureLoaderImpl::preloadTextures( hipStream_t stream, uint32_t firs
             } ) )
             continue;
 
-        // An empty UDIM cell and a texture without a level that fits in a page have no mip tail.
+        // An empty UDIM cell, a texture whose image did not open and a texture without a level that fits in a
+        // page have no mip tail.
         const uint32_t mipTailPage = textureInfo( texture ).mipTailPage;
         if( mipTailPage == INVALID_PAGE )
             continue;

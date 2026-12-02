@@ -1730,6 +1730,43 @@ TEST_F( VmmSamplerTest, ALookupOfATextureWhoseImageDoesNotOpenIsZeroAndResident 
     }
 }
 
+// The same with VmmOptions::preloadTextures: launchPrepare() opens the image. The texture is empty at the first
+// launch: each lookup is zero and says "resident", and the loop of the client ends at its first launch.
+TEST_F( VmmSamplerTest, ALookupOfAPreloadedTextureWhoseImageDoesNotOpenIsZeroAndResidentAtTheFirstLaunch )
+{
+    const std::vector<SamplePoint> points = pointsOfEachFootprint();
+    for( FailingOpenImage::Failure failure : FailingOpenImage::eachFailure() )
+    {
+        SCOPED_TRACE( FailingOpenImage::nameOf( failure ) );
+        Options options             = defaultOptions();
+        options.vmm.preloadTextures = true;
+        createLoader( options );
+        const auto     image   = std::make_shared<FailingOpenImage>( failure );
+        const uint32_t texture = loader_->createTexture( image, TextureDescriptor{} );
+
+        hip_demand::test::LoaderLogCapture log;
+        for( const PublicLookup& lookup : publicLookups() )
+        {
+            SCOPED_TRACE( lookup.name );
+            uint32_t passes = 0;
+            const std::vector<SampleResult> results = sampleVmm( lookup.kernel, texture, points, passes, lookup.argument );
+            EXPECT_EQ( passes, 1u ) << "the texture is resident at the first launch";
+            EXPECT_TRUE( areZeroAndResident( results ) );
+            EXPECT_EQ( numReferencedResources(), 0u );
+        }
+        const std::string logged = log.stop();
+        EXPECT_EQ( hip_demand::test::countLines( logged, "the image did not open" ), 1u ) << logged;
+        const Statistics stats = loader_->getStatistics();
+        EXPECT_EQ( stats.numFailedOpens, 1u );
+        EXPECT_EQ( stats.numFailedRequests, 0u );
+        EXPECT_EQ( stats.residentTileBytes, 0u );
+        EXPECT_EQ( image->numOpens(), 1u );
+
+        // The end of this loader, before the loop makes the next one.
+        loader_.reset();
+    }
+}
+
 // --- sRGB textures ---
 
 TEST_F( VmmSamplerTest, SrgbTexelsAreDecodedToLinear )

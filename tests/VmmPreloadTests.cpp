@@ -2,6 +2,7 @@
 // Tests for the VMM loader's preloading (Options::preloadTextures): the metadata and the mip tail of a texture are
 // loaded by the first launchPrepare() after its creation, instead of by the requests of a launch.
 
+#include "TestUtils.h"
 #include "VmmLoaderTestUtils.h"
 
 namespace hip_demand::vmm::test {
@@ -177,6 +178,93 @@ TEST_F( VmmPreloadTest, AnImageWithAnInfoThatIsNotValidIsAnEmptyTexture )
     const Statistics stats = loader_->getStatistics();
     EXPECT_EQ( stats.numFailedOpens, 1u );
     EXPECT_EQ( stats.numFailedRequests, 0u );
+}
+
+// With VmmOptions::preloadTextures, launchPrepare() opens the image. An image that does not open, in each way,
+// makes the texture loaded and empty there: its record is resident at the first launch, and no launch requests the
+// texture. The statistics count one failed open, and the log has one line. launchPrepare() does not throw.
+// The texture before it and the texture after it load as they do with no failure.
+TEST_F( VmmPreloadTest, AnImageThatDoesNotOpenIsAnEmptyTextureAfterLaunchPrepare )
+{
+    for( FailingOpenImage::Failure failure : FailingOpenImage::eachFailure() )
+    {
+        SCOPED_TRACE( FailingOpenImage::nameOf( failure ) );
+        createLoader( preloadOptions() );
+        const uint32_t before = loader_->createTexture( tilesImage(), TextureDescriptor{} );
+        const auto     image  = std::make_shared<FailingOpenImage>( failure );
+        const uint32_t broken = loader_->createTexture( image, TextureDescriptor{} );
+        const uint32_t after  = loader_->createTexture( tilesImage(), TextureDescriptor{} );
+        EXPECT_EQ( image->numOpens(), 0u ) << "createTexture() does not open the image";
+
+        hip_demand::test::LoaderLogCapture log;
+        ASSERT_NO_THROW( loader_->launchPrepare( stream_, block_ ) );
+        ASSERT_EQ( hipStreamSynchronize( stream_ ), hipSuccess );
+        EXPECT_EQ( image->numOpens(), 1u ) << "launchPrepare() opens the image";
+
+        ASSERT_TRUE( isTextureLoaded( broken ) );
+        DeviceTextureInfo expected{};
+        expected.setLoaded( true );
+        expected.setEmpty( true );
+        const DeviceTextureInfo info = readTextureInfo( broken );
+        EXPECT_EQ( std::memcmp( &info, &expected, sizeof( info ) ), 0 ) << "the record of an empty texture";
+        for( uint32_t texture : { before, after } )
+        {
+            ASSERT_TRUE( isTextureLoaded( texture ) ) << "texture " << texture;
+            EXPECT_FALSE( readTextureInfo( texture ).isEmpty() ) << "texture " << texture;
+            EXPECT_TRUE( isResident( readTextureInfo( texture ).mipTailPage ) ) << "texture " << texture;
+        }
+        EXPECT_EQ( readTextureInfo( after ).getMipLevel( 0 ).startPage, 22u ) << "the empty texture got no pages";
+
+        // The launches of a client: until a launch requests nothing. The first one requests nothing.
+        const int        maxLaunches = 8;
+        std::vector<int> requests;
+        for( int launch = 0; launch < maxLaunches; ++launch )
+        {
+            requests.push_back( requestResources( { textureInfoResourceId( broken ) } ).numTasksTotal() );
+            if( requests.back() == 0 )
+                break;
+        }
+        EXPECT_EQ( requests, std::vector<int>{ 0 } );
+        const std::string logged = log.stop();
+        EXPECT_EQ( image->numOpens(), 1u ) << "a later launchPrepare() opened the image again";
+        EXPECT_EQ( hip_demand::test::countLines( logged, "the image did not open" ), 1u ) << logged;
+        EXPECT_EQ( hip_demand::test::countLines( logged, "vmm loader: texture 1: the image did not open" ), 1u ) << logged;
+        EXPECT_EQ( hip_demand::test::countLines( logged, "vmm loader: resource" ), 0u ) << logged;
+
+        const Statistics stats = loader_->getStatistics();
+        EXPECT_EQ( stats.numFailedOpens, 1u );
+        EXPECT_EQ( stats.numFailedRequests, 0u );
+        EXPECT_EQ( stats.numFailedReads, 0u );
+        EXPECT_EQ( stats.numTextures, 3u );
+        EXPECT_EQ( stats.residentTileBytes, 2 * pageBytes ) << "the mip tails of the two other textures";
+        EXPECT_EQ( image->numGetInfos(), 0u ) << "the loader read the info of an image that did not open";
+
+        // The end of this loader, before the loop makes the next one.
+        loader_.reset();
+    }
+}
+
+// A texture whose image did not open at the preload stays empty: a texture that comes later is preloaded, and the
+// empty one is not opened again, also not after unloadAll().
+TEST_F( VmmPreloadTest, AnEmptyTextureOfThePreloadIsNotOpenedAgain )
+{
+    createLoader( preloadOptions() );
+    const auto     image  = std::make_shared<FailingOpenImage>( FailingOpenImage::Failure::StaysClosed );
+    const uint32_t broken = loader_->createTexture( image, TextureDescriptor{} );
+    prepareLaunch();
+    ASSERT_TRUE( isTextureLoaded( broken ) );
+    ASSERT_TRUE( readTextureInfo( broken ).isEmpty() );
+
+    const uint32_t later = loader_->createTexture( tilesImage(), TextureDescriptor{} );
+    runPass();
+    ASSERT_TRUE( isTextureLoaded( later ) );
+    loader_->unloadAll();
+    runPass();
+    runPass();
+    EXPECT_TRUE( isTextureLoaded( broken ) );
+    EXPECT_TRUE( readTextureInfo( broken ).isEmpty() );
+    EXPECT_EQ( image->numOpens(), 1u );
+    EXPECT_EQ( loader_->getStatistics().numFailedOpens, 1u );
 }
 
 TEST_F( VmmPreloadTest, MipTailsBeyondTheBudgetAreLoadedOnRequest )
