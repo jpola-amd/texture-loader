@@ -12,8 +12,11 @@
 #include <ImageSource/ImageSource.h>
 #include <algorithm>
 #include <atomic>
+#include <chrono>
+#include <condition_variable>
 #include <cstdint>
 #include <cstring>
+#include <iterator>
 #include <memory>
 #include <mutex>
 #include <stdexcept>
@@ -271,6 +274,149 @@ class FailingOpenImage : public TestImage
     Failure                       failure_;
     mutable std::atomic<uint32_t> numGetInfos_{ 0 };
 };
+
+// An image with one call that waits at a gate until the test opens the gate: open(), or readTile(). The test
+// holds a worker of the loader there, does its work, and then opens the gate.
+// Open the gate at the end of each path of the test, with OpenGateAtExit: the destructor of the loader waits for
+// its workers.
+class GatedImage : public TestImage
+{
+  public:
+    enum class Call
+    {
+        Open,
+        ReadTile
+    };
+
+    GatedImage( Call gated, uint32_t width, uint32_t height, uint32_t numMipLevels, Pattern pattern, uint8_t value = 0, uint32_t numChannels = 1 )
+        : TestImage( width, height, numMipLevels, pattern, value, numChannels )
+        , gated_( gated )
+    {
+    }
+
+    void open( TextureInfo* info ) override
+    {
+        if( gated_ == Call::Open )
+            waitAtGate();
+        TestImage::open( info );
+        if( gated_ == Call::Open )
+            countReturn();
+    }
+
+    bool readTile( char* dest, unsigned int mipLevel, const Tile& tile, hipStream_t stream ) override
+    {
+        if( gated_ == Call::ReadTile )
+            waitAtGate();
+        const bool read = TestImage::readTile( dest, mipLevel, tile, stream );
+        if( gated_ == Call::ReadTile )
+            countReturn();
+        return read;
+    }
+
+    void openGate()
+    {
+        {
+            std::lock_guard<std::mutex> lock( gateMutex_ );
+            gateOpen_ = true;
+        }
+        gateChanged_.notify_all();
+    }
+
+    // Waits until this number of calls wait at the gate. False after the time limit.
+    bool waitForCalls( uint32_t count, std::chrono::seconds limit = std::chrono::seconds( 20 ) )
+    {
+        std::unique_lock<std::mutex> lock( gateMutex_ );
+        return gateChanged_.wait_for( lock, limit, [&] { return waiting_ >= count; } );
+    }
+
+    // Waits until this number of calls went through the gate and came to their end. False after the time limit.
+    bool waitForReturns( uint32_t count, std::chrono::seconds limit = std::chrono::seconds( 20 ) )
+    {
+        std::unique_lock<std::mutex> lock( gateMutex_ );
+        return gateChanged_.wait_for( lock, limit, [&] { return returned_ >= count; } );
+    }
+
+    // The calls that wait at the gate now.
+    uint32_t numWaitingCalls()
+    {
+        std::lock_guard<std::mutex> lock( gateMutex_ );
+        return waiting_;
+    }
+
+  private:
+    void waitAtGate()
+    {
+        std::unique_lock<std::mutex> lock( gateMutex_ );
+        ++waiting_;
+        gateChanged_.notify_all();
+        gateChanged_.wait( lock, [this] { return gateOpen_; } );
+        --waiting_;
+    }
+
+    void countReturn()
+    {
+        {
+            std::lock_guard<std::mutex> lock( gateMutex_ );
+            ++returned_;
+        }
+        gateChanged_.notify_all();
+    }
+
+    const Call              gated_;
+    std::mutex              gateMutex_;
+    std::condition_variable gateChanged_;
+    uint32_t                waiting_  = 0;
+    uint32_t                returned_ = 0;
+    bool                    gateOpen_ = false;
+};
+
+// Opens the gate of an image when a test ends, also when an assertion ends it early, so that the destructor of the
+// loader does not wait for a worker at the gate.
+struct OpenGateAtExit
+{
+    std::shared_ptr<GatedImage> image;
+    ~OpenGateAtExit() { image->openGate(); }
+};
+
+// The record of a texture that is loaded and empty and is not in a UDIM grid: the two bits, and each other byte
+// is that of a record with no texture. So it has no size, no level, no page and no grid. What a caller of
+// loadTextureMetadata() of VmmTextureSampling.h reads from it: 0 mip levels, an anisotropy of 0, and a mip tail that
+// starts at level 0 and has no page.
+inline testing::AssertionResult isEmptyRecord( const DeviceTextureInfo& info )
+{
+    DeviceTextureInfo expected{};
+    expected.setLoaded( true );
+    expected.setEmpty( true );
+    const bool fields = info.isLoaded() && info.isEmpty() && !info.isUdim() && info.width == 0 && info.height == 0
+                        && info.mipCount() == 0 && info.mipTailFirstLevel() == 0 && info.maxAnisotropy() == 0
+                        && info.mipTailPage == INVALID_PAGE;
+    if( fields && std::memcmp( &info, &expected, sizeof( info ) ) == 0 )
+        return testing::AssertionSuccess();
+    return testing::AssertionFailure()
+           << "the record is not that of an empty texture: loaded " << info.isLoaded() << ", empty " << info.isEmpty()
+           << ", in a grid " << info.isUdim() << ", " << info.width << " x " << info.height << ", " << info.mipCount()
+           << " levels, sampling word " << info.sampling << ", mip tail page " << info.mipTailPage;
+}
+
+// The fields of a record that are of its image, and not of the descriptor or of the UDIM grid of its texture: the
+// size, the texel, the tiles and the levels, the cascade level, the page of the mip tail, the first page of each
+// level, and the bit of the wide offsets. The records of two ids of one image source have them equal: the ids
+// share the pages of the image.
+inline testing::AssertionResult haveTheSameImage( const DeviceTextureInfo& a, const DeviceTextureInfo& b )
+{
+    const bool pages = a.mipTailPage == b.mipTailPage && std::equal( std::begin( a.mips ), std::end( a.mips ), std::begin( b.mips ) );
+    if( pages && a.width == b.width && a.height == b.height && a.texel == b.texel && a.layout == b.layout
+        && a.cascadeLevel == b.cascadeLevel && a.wideOffsets() == b.wideOffsets() )
+        return testing::AssertionSuccess();
+    testing::AssertionResult result = testing::AssertionFailure();
+    result << "the two records do not have the same image: " << a.width << " x " << a.height << " and " << b.width
+           << " x " << b.height << ", texel " << a.texel << " and " << b.texel << ", layout " << a.layout << " and "
+           << b.layout << ", cascade level " << a.cascadeLevel << " and " << b.cascadeLevel << ", mip tail page "
+           << a.mipTailPage << " and " << b.mipTailPage << ", first pages";
+    for( uint32_t level = 0; level < MAX_TILED_MIP_LEVELS; ++level )
+        result << " " << a.mips[level] << "/" << b.mips[level];
+    return result;
+}
 
 class VmmLoaderTest : public ::testing::Test
 {

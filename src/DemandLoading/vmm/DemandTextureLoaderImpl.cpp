@@ -7,7 +7,6 @@
 
 #include <algorithm>
 #include <array>
-#include <set>
 
 namespace hip_demand::vmm {
 
@@ -291,6 +290,71 @@ DemandTextureLoaderImpl::~DemandTextureLoaderImpl()
     hostFreeArray( processed_.resources );
 }
 
+// The guard of a registration. It notes the entries that the call puts into the map of the image records, and its
+// destructor takes them back when the call throws. That destroys the new image records, and each one gives its
+// reference to the image source back. An image record that was there before the call is not in the guard: a call
+// that throws changed nothing of it.
+class DemandTextureLoaderImpl::NewImages
+{
+  public:
+    explicit NewImages( ImageMap& images )
+        : images_( images )
+    {
+    }
+    ~NewImages()
+    {
+        // The removal of an entry with a pointer as its key does not throw.
+        for( const ImageSource* key : keys_ )
+            images_.erase( key );
+    }
+    NewImages( const NewImages& )            = delete;
+    NewImages& operator=( const NewImages& ) = delete;
+
+    // Puts a new record into the map and returns it. A step that throws leaves the map as it was.
+    ImageRecord& add( const ImageSource* key, std::unique_ptr<ImageRecord> record )
+    {
+        // The place of the key first: the guard must know each entry that is in the map.
+        keys_.push_back( key );
+        try
+        {
+            return *images_.emplace( key, std::move( record ) ).first->second;
+        }
+        catch( ... )
+        {
+            keys_.pop_back();
+            throw;
+        }
+    }
+
+    // The call registered its textures: the entries stay.
+    void keep() noexcept { keys_.clear(); }
+
+  private:
+    ImageMap&                       images_;
+    std::vector<const ImageSource*> keys_;
+};
+
+// The same image source is the same ImageSource object: the key is the address of the object. The loader makes
+// no call of the source here, also not getHash().
+ImageRecord& DemandTextureLoaderImpl::findOrMakeImage( const std::shared_ptr<ImageSource>& imageSource, NewImages& newImages )
+{
+    const auto found = images_.find( imageSource.get() );
+    if( found != images_.end() )
+        return *found->second;
+
+    hipCalls_.registrationCheckpoint( internal::HipOperation::VmmRegistration );
+    auto record = std::make_unique<ImageRecord>( imageSource );
+    hipCalls_.registrationCheckpoint( internal::HipOperation::VmmRegistration );
+    return newImages.add( imageSource.get(), std::move( record ) );
+}
+
+// A registration is all or nothing: a call that throws registers nothing and uses no id, also a call that throws
+// std::bad_alloc. So the steps that can throw come first. They change nothing that another thread or a later call
+// can see, or the guard of the call takes the change back: the new entries of the map of the image records, which
+// only a registration reads, with mutex_ held. The steps that publish the texture come last, and they do not
+// throw: the texture goes into textures_, and then into the list of its image record. So a worker that copies
+// that list never gets a texture of a call that throws.
+// Before each step that allocates is a place where a test makes the step throw std::bad_alloc.
 uint32_t DemandTextureLoaderImpl::createTexture( std::shared_ptr<ImageSource> imageSource, const TextureDescriptor& descriptor )
 {
     internal::requireValidDescriptor( descriptor, "createTexture" );
@@ -302,13 +366,27 @@ uint32_t DemandTextureLoaderImpl::createTexture( std::shared_ptr<ImageSource> im
     if( textures_.size() >= options_.maxTextures )
         throw std::runtime_error( "Maximum demand texture count exceeded" );
 
+    // The image record: the one of an image source that has a texture already, or a new one.
+    NewImages    newImages( images_ );
+    ImageRecord& image = findOrMakeImage( imageSource, newImages );
+
+    // The texture. A local owner holds it.
     const uint32_t textureId = static_cast<uint32_t>( textures_.size() );
-    // No step before the last one changes what another call can see. So a call that throws registers nothing.
-    auto image   = std::make_unique<ImageRecord>( std::move( imageSource ) );
-    auto texture = std::make_unique<DemandTextureImpl>( textureId, image.get(), descriptor );
-    image->textures.push_back( texture.get() );
-    texture->ownedImage = std::move( image );
-    textures_.emplace_back( std::move( texture ) );
+    hipCalls_.registrationCheckpoint( internal::HipOperation::VmmRegistration );
+    auto texture = std::make_unique<DemandTextureImpl>( textureId, &image, descriptor );
+
+    // The room in the two lists.
+    hipCalls_.registrationCheckpoint( internal::HipOperation::VmmRegistration );
+    reserveMore( textures_, 1 );
+    hipCalls_.registrationCheckpoint( internal::HipOperation::VmmRegistration );
+    std::lock_guard texturesLock( image.texturesMutex );
+    reserveMore( image.textures, 1 );
+
+    // No step from here on throws: the two lists have the room.
+    DemandTextureImpl* const registered = texture.get();
+    textures_.push_back( std::move( texture ) );
+    image.textures.push_back( registered );
+    newImages.keep();
     return textureId;
 }
 
@@ -351,20 +429,61 @@ uint32_t DemandTextureLoaderImpl::createUdimTexture( const std::vector<std::shar
 
     const uint32_t                    startTextureId = static_cast<uint32_t>( textures_.size() );
     const DemandTextureImpl::UdimGrid grid{ startTextureId, udim, vdim, numChannels };
+
+    // The steps that can throw, as in createTexture(). A cell is a texture as each other: a cell whose image
+    // source has a texture already, in this grid or outside it, gets the image record of that source.
+    // The image record and the texture of each cell. Local owners hold the textures. The grid is a field of the
+    // texture from here on, so no texture is registered without it.
+    NewImages                                       newImages( images_ );
+    std::vector<std::unique_ptr<DemandTextureImpl>> cells;
+    cells.reserve( textureCount );
+    // The number of the cells of this call that each image record gets.
+    std::unordered_map<ImageRecord*, size_t> cellsOfImage;
     for( size_t i = 0; i < textureCount; ++i )
     {
-        const uint32_t textureId = startTextureId + static_cast<uint32_t>( i );
         // An empty cell has no image record.
-        auto image    = imageSources[i] ? std::make_unique<ImageRecord>( imageSources[i] ) : nullptr;
-        auto texture  = std::make_unique<DemandTextureImpl>( textureId, image.get(), textureDescs[i] );
-        texture->udim = grid;
+        ImageRecord* const image = imageSources[i] ? &findOrMakeImage( imageSources[i], newImages ) : nullptr;
+        hipCalls_.registrationCheckpoint( internal::HipOperation::VmmRegistration );
+        cells.push_back( std::make_unique<DemandTextureImpl>( startTextureId + static_cast<uint32_t>( i ), image, textureDescs[i] ) );
+        cells.back()->udim = grid;
         if( image )
-            image->textures.push_back( texture.get() );
-        texture->ownedImage = std::move( image );
-        textures_.emplace_back( std::move( texture ) );
+            ++cellsOfImage[image];
     }
 
+    // The room in textures_, and in the list of each image record of the call.
+    hipCalls_.registrationCheckpoint( internal::HipOperation::VmmRegistration );
+    reserveMore( textures_, textureCount );
+    for( const auto& [image, cellCount] : cellsOfImage )
+    {
+        hipCalls_.registrationCheckpoint( internal::HipOperation::VmmRegistration );
+        std::lock_guard texturesLock( image->texturesMutex );
+        reserveMore( image->textures, cellCount );
+    }
+
+    // No step from here on throws: each list has the room, and the lock of a mutex that the thread does not hold
+    // does not fail. In the order of the ids.
+    for( std::unique_ptr<DemandTextureImpl>& cell : cells )
+    {
+        DemandTextureImpl* const registered = cell.get();
+        textures_.push_back( std::move( cell ) );
+        if( registered->image )
+        {
+            std::lock_guard texturesLock( registered->image->texturesMutex );
+            registered->image->textures.push_back( registered );
+        }
+    }
+    newImages.keep();
     return startTextureId;
+}
+
+uint32_t DemandTextureLoaderImpl::sharedIdCount( uint32_t textureId ) const
+{
+    std::lock_guard lock( mutex_ );
+    if( textureId >= textures_.size() || textures_[textureId]->isEmpty() )
+        return 0;
+    ImageRecord&    image = *textures_[textureId]->image;
+    std::lock_guard texturesLock( image.texturesMutex );
+    return static_cast<uint32_t>( image.textures.size() );
 }
 
 void DemandTextureLoaderImpl::setUdimFields( DeviceTextureInfo& info, const DemandTextureImpl::UdimGrid& udim ) const
@@ -1003,6 +1122,9 @@ DeviceTextureInfo DemandTextureLoaderImpl::imageLayout( const ImageRecord& image
 bool DemandTextureLoaderImpl::openImage( ImageRecord& image, TextureInfo& info, std::string& error )
 {
     std::lock_guard lock( image.openMutex );
+    // The worker can come here after a wait for the open of another worker. After abort() it starts no call of
+    // an image source.
+    throwIfAborted();
     switch( image.openState.load() )
     {
         case ImageRecord::OpenState::Open:
@@ -1076,6 +1198,20 @@ void DemandTextureLoaderImpl::processTextureInfo( hipStream_t stream, DemandText
     }
     // The end of the normal path. A retirement that fails is a failure of this request.
     upload.retire();
+
+    // A texture that was registered after a read of its image failed has no line in the log for that read. It
+    // reads the zeros too, so it gets its line here, one time, with the text of the first read that failed. The
+    // read does not count again. No lock of the image is held at the log line.
+    if( !texture.isEmpty() )
+    {
+        std::string readFailure;
+        {
+            std::lock_guard lock( texture.image->texturesMutex );
+            readFailure = texture.image->readFailure;
+        }
+        if( !readFailure.empty() )
+            reportFailedRead( { texture.id }, readFailure );
+    }
 }
 
 void DemandTextureLoaderImpl::buildLayout( ImageRecord& image, TextureInfo info )
@@ -1267,12 +1403,17 @@ bool DemandTextureLoaderImpl::readOrReport( ImageRecord& image, const char* what
     }
 
     // The read is one, and it counts one time. Each texture of the image reads the zeros, so the log has the
-    // failure for each of them. No lock of the image is held at a log line.
+    // failure for each of them: the textures that are in the list of the image now. The image keeps the text of
+    // its first read that failed, for a texture that comes into the list later: processTextureInfo() logs its
+    // line. The text and the copy of the list are one step under the lock, so no texture is without its line.
+    // No lock of the image is held at a log line.
     const std::string text =
         std::string( "a " ) + what + " could not be read and reads as zero" + ( error.empty() ? "" : ": " ) + error;
     std::vector<uint32_t> textureIds;
     {
         std::lock_guard lock( image.texturesMutex );
+        if( image.readFailure.empty() )
+            image.readFailure = text;
         textureIds.reserve( image.textures.size() );
         for( const DemandTextureImpl* texture : image.textures )
             textureIds.push_back( texture->id );
@@ -1402,30 +1543,25 @@ Statistics DemandTextureLoaderImpl::getStatistics() const
                              + deviceContext_.evictionCandidates.sizeInBytes() + deviceContext_.processedResources.sizeInBytes()
                              + deviceContext_.lru.sizeInBytes() + deviceContext_.counters.sizeInBytes();
 
-    std::set<const ImageSource*> images;
-    std::set<const ImageSource*> sizedImages;
     for( const auto& texture : textures_ )
     {
         if( texture->isEmpty() )
             continue;
         stats.numTextures++;
         // The open is one for the image. Each texture of an image that did not open counts.
-        const bool openFailed = texture->image->openState.load() == ImageRecord::OpenState::Failed;
-        stats.numFailedOpens += openFailed ? 1 : 0;
-
-        const ImageSource* image = texture->image->source.get();
-        if( images.insert( image ).second )
-        {
-            stats.numTilesRead += image->getNumTilesRead();
-            stats.numBytesRead += image->getNumBytesRead();
-            stats.readTime += image->getTotalReadTime();
-        }
-        // The loader does not read the info of an image that did not open. An image source of two textures counts
-        // one time, through a texture whose open did not fail.
-        if( !openFailed && sizedImages.insert( image ).second )
-            stats.virtualTextureBytes += getTextureSizeInBytes( image->getInfo() );
+        stats.numFailedOpens += texture->image->openState.load() == ImageRecord::OpenState::Failed ? 1 : 0;
     }
-    stats.numImageSources = images.size();
+    // The image sources: each one has one record, so each one counts one time, also with two textures.
+    for( const auto& [source, image] : images_ )
+    {
+        stats.numTilesRead += source->getNumTilesRead();
+        stats.numBytesRead += source->getNumBytesRead();
+        stats.readTime += source->getTotalReadTime();
+        // The loader does not read the info of an image that did not open.
+        if( image->openState.load() != ImageRecord::OpenState::Failed )
+            stats.virtualTextureBytes += getTextureSizeInBytes( source->getInfo() );
+    }
+    stats.numImageSources = images_.size();
     // The fields of the hardware backend stay 0 and false.
     return stats;
 }

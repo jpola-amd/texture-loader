@@ -199,7 +199,9 @@ TEST_F( VmmStatisticsTest, AnImageThatDoesNotOpenIsAFailedOpen )
 }
 
 // Two textures of one image source that does not open: each texture is a failed open, and the image source counts
-// one time. A texture whose image opens is no failed open.
+// one time. The loader opens the image one time, and the log has one line for each texture. A texture whose image
+// opens is no failed open.
+// Before L16 each texture opened its image: 2 calls of open().
 TEST_F( VmmStatisticsTest, EachTextureWhoseImageDoesNotOpenCountsOneTime )
 {
     createLoader( false );
@@ -208,7 +210,9 @@ TEST_F( VmmStatisticsTest, EachTextureWhoseImageDoesNotOpenCountsOneTime )
     const uint32_t first  = loader_->createTexture( closed, TextureDescriptor{} );
     const uint32_t good   = loader_->createTexture( usable, TextureDescriptor{} );
     const uint32_t second = loader_->createTexture( closed, TextureDescriptor{} );
+    hip_demand::test::LoaderLogCapture log;
     requestResources( { textureInfoResourceId( first ), textureInfoResourceId( good ), textureInfoResourceId( second ) } );
+    const std::string logged = log.stop();
 
     const Statistics stats = loader_->getStatistics();
     EXPECT_EQ( stats.numFailedOpens, 2u );
@@ -217,9 +221,18 @@ TEST_F( VmmStatisticsTest, EachTextureWhoseImageDoesNotOpenCountsOneTime )
     EXPECT_EQ( stats.numFailedRequests, 0u );
     EXPECT_EQ( stats.virtualTextureBytes, getTextureSizeInBytes( usable->getInfo() ) ) << "the image that opened, and "
                                                                                           "no other";
-    EXPECT_EQ( closed->numOpens(), 2u ) << "each texture opens its image one time";
+    EXPECT_EQ( closed->numOpens(), 1u ) << "the loader opens an image one time, also with two textures";
     EXPECT_EQ( closed->numGetInfos(), 0u );
     EXPECT_FALSE( readTextureInfo( good ).isEmpty() );
+    EXPECT_TRUE( readTextureInfo( first ).isEmpty() );
+    EXPECT_TRUE( readTextureInfo( second ).isEmpty() );
+
+    // One line for each texture of the image.
+    EXPECT_EQ( hip_demand::test::countLines( logged, "the image did not open, and the texture is empty" ), 2u ) << logged;
+    EXPECT_EQ( hip_demand::test::countLines( logged, "vmm loader: texture " + std::to_string( first ) + ": the image did not open" ), 1u )
+        << logged;
+    EXPECT_EQ( hip_demand::test::countLines( logged, "vmm loader: texture " + std::to_string( second ) + ": the image did not open" ), 1u )
+        << logged;
 }
 
 TEST_F( VmmStatisticsTest, EmptyUdimCellsAreNotTextures )

@@ -696,6 +696,48 @@ TEST_F( VmmLifecycleTest, AbortDoesNotWaitForAWorkerInARead )
     EXPECT_EQ( loader_->getStatistics().bytesTransferredToDevice, 0u );
 }
 
+// abort() takes no lock of an image record. Here a worker is held inside open() of an image, with the lock of that
+// open. The pass has the record of a second id of the same image too, so the other worker waits for that lock.
+// abort() returns while the first worker is in open(), and the ticket of the pass is complete.
+// A request that abort() ended is no failed open, and it stores no result. After abort() a worker starts no call
+// of an image source: the image has its one call of open().
+TEST_F( VmmLifecycleTest, AbortDoesNotWaitForAWorkerInAnOpen )
+{
+    createLoader( defaultOptions() );
+    const auto image = std::make_shared<GatedImage>( GatedImage::Call::Open, 1024, 1024, 11, TestImage::Pattern::Tiles );
+    const OpenGateAtExit openAtExit{ image };
+    const uint32_t       first  = loader_->createTexture( image, TextureDescriptor{} );
+    const uint32_t       second = loader_->createTexture( image, TextureDescriptor{} );
+
+    Ticket ticket = startPass( { textureInfoResourceId( first ), textureInfoResourceId( second ) } );
+    ASSERT_TRUE( image->waitForCalls( 1 ) ) << "no worker came to open()";
+    ASSERT_EQ( ticket.numTasksRemaining(), 2 );
+
+    // abort() returns while the worker is in open(), and the ticket of the pass is complete.
+    DetachedCall aborter( [loader = loader_.get()] { loader->abort(); } );
+    ASSERT_TRUE( aborter.finished() ) << "abort() waits for the worker in open()";
+    DetachedCall waiter( [ticket]() mutable { ticket.wait(); } );
+    ASSERT_TRUE( waiter.finished() ) << "the ticket of the pass does not complete";
+    EXPECT_EQ( ticket.numTasksTotal(), 2 );
+    EXPECT_EQ( ticket.numTasksRemaining(), 0 );
+    EXPECT_EQ( impl_->passesInWork(), 0u );
+    EXPECT_EQ( image->numWaitingCalls(), 1u ) << "two workers are inside open() of one image";
+
+    // open() returns. The worker stores no result and uploads nothing: no record is loaded, and no open failed.
+    image->openGate();
+    ASSERT_TRUE( image->waitForReturns( 1 ) );
+    ASSERT_EQ( hipStreamSynchronize( stream_ ), hipSuccess );
+    EXPECT_EQ( image->numOpens(), 1u ) << "a worker opened the image after abort()";
+    EXPECT_FALSE( isResourceResident( textureInfoResourceId( first ) ) );
+    EXPECT_FALSE( isResourceResident( textureInfoResourceId( second ) ) );
+    EXPECT_FALSE( readTextureInfo( first ).isLoaded() );
+    EXPECT_FALSE( readTextureInfo( second ).isLoaded() );
+    const Statistics stats = loader_->getStatistics();
+    EXPECT_EQ( stats.numFailedOpens, 0u );
+    EXPECT_EQ( stats.numFailedRequests, 0u );
+    EXPECT_EQ( stats.bytesTransferredToDevice, 0u );
+}
+
 TEST_F( VmmLifecycleTest, AbortDropsTheRequestsInTheQueue )
 {
     Options options    = defaultOptions();

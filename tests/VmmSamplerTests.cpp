@@ -2063,4 +2063,216 @@ TEST_F( VmmSamplerTest, SrgbWhiteAndBlackTilesReadOneAndZero )
     EXPECT_EQ( impl_->whiteBlackTileCount(), 2u );
 }
 
+// --- two ids of one image source ---
+
+// Two ids of one image source share the tiles, and each id samples with its own descriptor. Here one image has an
+// id with the wrap mode and an id with the clamp mode, for the point filter and for the linear filter, with sRGB
+// and without it: eight ids. The points are inside the texture and outside it. Each id is equal to the host
+// reference of its own descriptor, and the ids differ where their descriptors differ. The image is read one time.
+TEST_F( VmmSamplerTest, TwoIdsOfOneImageSampleWithTheirOwnDescriptor )
+{
+    createLoader( defaultOptions() );
+    // 512x512 rgba8: levels 0 to 2 are tiles of 128x128, levels 3 to 9 are the mip tail. 22 pages.
+    const auto image = std::make_shared<TestImage>( 512, 512, 10, TestImage::Pattern::Noise, 0, 4 );
+
+    struct Id
+    {
+        hipTextureAddressMode     addressMode;
+        hipTextureFilterMode      filter;
+        bool                      sRGB;
+        uint32_t                  texture;
+        std::vector<SampleResult> results;
+    };
+    std::vector<Id> ids;
+    for( hipTextureFilterMode filter : { hipFilterModePoint, hipFilterModeLinear } )
+    {
+        for( bool sRGB : { false, true } )
+        {
+            for( hipTextureAddressMode addressMode : { hipAddressModeWrap, hipAddressModeClamp } )
+            {
+                TextureDescriptor descriptor{};
+                descriptor.addressMode[0] = descriptor.addressMode[1] = addressMode;
+                descriptor.filterMode                                 = filter;
+                descriptor.sRGB                                       = sRGB;
+                ids.push_back( { addressMode, filter, sRGB, loader_->createTexture( image, descriptor ), {} } );
+            }
+        }
+    }
+    ASSERT_EQ( ids.size(), 8u );
+    for( size_t i = 0; i < ids.size(); ++i )
+        EXPECT_EQ( ids[i].texture, static_cast<uint32_t>( i ) ) << "each call returns the next id";
+    EXPECT_EQ( impl_->sharedIdCount( 0 ), 8u );
+
+    // On a level and between two, in the tiles, in the mip tail and across the two. Inside the texture, at its
+    // edges and outside it.
+    const std::vector<float>       lods{ 0.0f, 0.5f, 1.6f, 5.25f };
+    std::vector<SamplePoint>       points = gridPoints( 16, -1.3f, 2.3f, lods, 512 );
+    const std::vector<SamplePoint> edges  = edgePoints( edgeDistances, lods, 512 );
+    points.insert( points.end(), edges.begin(), edges.end() );
+
+    for( Id& id : ids )
+    {
+        SCOPED_TRACE( testing::Message()
+                      << "id " << id.texture << ": " << ( id.addressMode == hipAddressModeWrap ? "wrap" : "clamp" ) << ", "
+                      << ( id.filter == hipFilterModePoint ? "point" : "linear" ) << ( id.sRGB ? ", sRGB" : "" ) );
+        const ReferenceSampler reference( *image, id.addressMode, id.addressMode, id.sRGB );
+        uint32_t               passes = 0;
+        id.results                    = sampleVmm( vmmLod_, id.texture, points, passes );
+        EXPECT_LE( passes, 3u );
+        const std::vector<SampleResult> expected =
+            referenceResults( points, [&]( const SamplePoint& p ) { return reference.lod( p.x, p.y, p.lod, id.filter ); } );
+        expectMatch( points, id.results, expected, referenceTolerance );
+    }
+
+    // The ids differ where their descriptors differ: the address mode, the filter, and sRGB.
+    const auto largestDifference = [&]( const Id& a, const Id& b ) {
+        float difference = 0.0f;
+        for( size_t i = 0; i < points.size(); ++i )
+            difference = std::max( difference, maxChannelDifference( a.results[i].value, b.results[i].value ) );
+        return difference;
+    };
+    for( size_t i = 0; i < ids.size(); i += 2 )
+        EXPECT_GT( largestDifference( ids[i], ids[i + 1] ), 0.5f ) << "wrap and clamp, ids " << i << " and " << i + 1;
+    for( size_t i = 0; i < 4; ++i )
+        EXPECT_GT( largestDifference( ids[i], ids[i + 4] ), 0.25f ) << "point and linear, ids " << i << " and " << i + 4;
+    for( size_t i : { size_t( 0 ), size_t( 1 ), size_t( 4 ), size_t( 5 ) } )
+        EXPECT_GT( largestDifference( ids[i], ids[i + 2] ), 0.1f ) << "sRGB off and on, ids " << i << " and " << i + 2;
+
+    // One image: each record has its pages, and it was opened and read as for one texture.
+    const DeviceTextureInfo first = readTextureInfo( ids[0].texture );
+    for( const Id& id : ids )
+    {
+        const DeviceTextureInfo info = readTextureInfo( id.texture );
+        EXPECT_TRUE( haveTheSameImage( first, info ) ) << "id " << id.texture;
+        EXPECT_EQ( info.addressMode( 0 ), static_cast<uint32_t>( id.addressMode ) ) << "id " << id.texture;
+        EXPECT_EQ( info.filterMode(), static_cast<uint32_t>( id.filter ) ) << "id " << id.texture;
+        EXPECT_EQ( info.sRGB(), id.sRGB ) << "id " << id.texture;
+    }
+    EXPECT_EQ( image->numOpens(), 1u );
+    EXPECT_LE( image->getNumTilesRead(), 21u ) << "a tile was read two times";
+    EXPECT_EQ( image->mipTailReads().size(), 1u );
+    EXPECT_LE( impl_->physicalPageCount(), 22u );
+    EXPECT_EQ( loader_->getStatistics().numImageSources, 1u );
+}
+
+// A tile that one id loaded is resident for the other id of its image. Here the first id samples until each lookup
+// is resident. The first launch of the second id finds its record not loaded, and it requests the record and no
+// tile. The next launch is resident at once, with the texels of the image: the loader reads and maps nothing.
+TEST_F( VmmSamplerTest, ATileThatOneIdLoadedIsResidentForTheOther )
+{
+    createLoader( defaultOptions() );
+    // 1024x1024 rgba8: levels 0 to 3 are tiles of 128x128, levels 4 to 10 are the mip tail.
+    const auto        image = std::make_shared<TestImage>( 1024, 1024, 11, TestImage::Pattern::Noise, 0, 4 );
+    TextureDescriptor clamp{};
+    clamp.addressMode[0] = clamp.addressMode[1] = hipAddressModeClamp;
+
+    const uint32_t         a = loader_->createTexture( image, TextureDescriptor{} );  // Wraps.
+    const uint32_t         b = loader_->createTexture( image, clamp );
+    const ReferenceSampler wrapReference( *image, hipAddressModeWrap, hipAddressModeWrap );
+    const ReferenceSampler clampReference( *image, hipAddressModeClamp, hipAddressModeClamp );
+    const auto resultsOf = [&]( const ReferenceSampler& reference, const std::vector<SamplePoint>& points ) {
+        return referenceResults( points, [&]( const SamplePoint& p ) {
+            return reference.lod( p.x, p.y, p.lod, hipFilterModeLinear );
+        } );
+    };
+
+    // In the tiles of three levels, and in the mip tail.
+    const std::vector<SamplePoint> points = gridPoints( 8, 0.0f, 1.0f, { 0.0f, 1.5f, 6.0f }, 1024 );
+    uint32_t                       passes = 0;
+    std::vector<SampleResult>      vmm    = sampleVmm( vmmLod_, a, points, passes );
+    expectMatch( points, vmm, resultsOf( wrapReference, points ), referenceTolerance );
+    const unsigned long long tilesRead     = image->getNumTilesRead();
+    const size_t             mipTailReads  = image->mipTailReads().size();
+    const uint32_t           physicalPages = impl_->physicalPageCount();
+    const size_t             transferred   = loader_->getStatistics().bytesTransferredToDevice;
+    ASSERT_GT( tilesRead, 0u );
+    ASSERT_EQ( mipTailReads, 1u );
+
+    // The first launch of the second id: not resident, and the one request is that of its record.
+    loader_->launchPrepare( stream_, block_ );
+    vmm = sampleVmmOnce( vmmLod_, b, points );
+    for( size_t i = 0; i < vmm.size(); ++i )
+        EXPECT_EQ( vmm[i].resident, 0u ) << "point " << i;
+    EXPECT_EQ( numReferencedResources(), 1u ) << "the launch requested a tile";
+    EXPECT_TRUE( isReferenced( textureInfoResourceId( b ) ) );
+    Ticket ticket = loader_->processRequests( stream_, block_ );
+    ticket.wait();
+    ASSERT_EQ( hipStreamSynchronize( stream_ ), hipSuccess );
+    EXPECT_EQ( ticket.numTasksTotal(), 1 );
+
+    // The next launch: each lookup is resident, with the texels of the image and the address mode of the second id.
+    loader_->launchPrepare( stream_, block_ );
+    vmm = sampleVmmOnce( vmmLod_, b, points );
+    expectMatch( points, vmm, resultsOf( clampReference, points ), referenceTolerance );
+    ticket = loader_->processRequests( stream_, block_ );
+    ticket.wait();
+    ASSERT_EQ( hipStreamSynchronize( stream_ ), hipSuccess );
+    EXPECT_EQ( ticket.numTasksTotal(), 0 ) << "the launch of the second id requested a tile that the first id loaded";
+
+    EXPECT_EQ( image->getNumTilesRead(), tilesRead );
+    EXPECT_EQ( image->mipTailReads().size(), mipTailReads );
+    EXPECT_EQ( impl_->physicalPageCount(), physicalPages );
+    EXPECT_EQ( loader_->getStatistics().bytesTransferredToDevice, transferred );
+    EXPECT_EQ( image->numOpens(), 1u );
+}
+
+// Two ids of one image that sample one tile in one launch give one request: the tile is one page, with one
+// reference bit. The pass has one task, the image source has one read, and the tile is resident for both ids.
+TEST_F( VmmSamplerTest, TwoIdsInOneLaunchGiveOneRequestForATile )
+{
+    createLoader( defaultOptions() );
+    // 1024x1024 rgba8: the tiles have 128x128 texels.
+    const auto        image = std::make_shared<TestImage>( 1024, 1024, 11, TestImage::Pattern::Noise, 0, 4 );
+    TextureDescriptor clamp{};
+    clamp.addressMode[0] = clamp.addressMode[1] = hipAddressModeClamp;
+
+    const uint32_t          a     = loader_->createTexture( image, TextureDescriptor{} );
+    const uint32_t          b     = loader_->createTexture( image, clamp );
+    const DeviceTextureInfo infoA = loadTextureInfo( a );
+    const DeviceTextureInfo infoB = loadTextureInfo( b );
+    ASSERT_TRUE( haveTheSameImage( infoA, infoB ) );
+
+    // Points near the middle of the tile 2, 3 of the level 0: each tap of the linear filter is in that tile.
+    std::vector<SamplePoint> points;
+    for( float offset : { 40.3f, 64.5f, 90.7f } )
+        points.push_back( lodPoint( ( 2 * 128 + offset ) / 1024.0f, ( 3 * 128 + offset ) / 1024.0f, 0.0f, 1024 ) );
+    const uint32_t page = tilePageId( infoA, 0, 2, 3 );
+    ASSERT_EQ( page, tilePageId( infoB, 0, 2, 3 ) );
+
+    // One launch of a client: the lookups of both ids, between one launchPrepare() and one processRequests().
+    loader_->launchPrepare( stream_, block_ );
+    for( uint32_t texture : { a, b } )
+    {
+        const std::vector<SampleResult> results = sampleVmmOnce( vmmLod_, texture, points );
+        for( size_t i = 0; i < results.size(); ++i )
+            EXPECT_EQ( results[i].resident, 0u ) << "id " << texture << ", point " << i;
+    }
+    EXPECT_EQ( numReferencedResources(), 1u );
+    EXPECT_TRUE( isReferenced( pageResourceId( page ) ) );
+    Ticket ticket = loader_->processRequests( stream_, block_ );
+    ticket.wait();
+    ASSERT_EQ( hipStreamSynchronize( stream_ ), hipSuccess );
+    EXPECT_EQ( ticket.numTasksTotal(), 1 ) << "one task for the tile of the two ids";
+    EXPECT_EQ( image->getNumTilesRead(), 1u );
+    EXPECT_EQ( impl_->physicalPageCount(), 1u );
+    EXPECT_EQ( loader_->getStatistics().bytesTransferredToDevice, PageSystem::PAGE_BYTES );
+
+    // The next launch: resident for both ids, with the texels of the image.
+    const ReferenceSampler          reference( *image, hipAddressModeClamp, hipAddressModeClamp );
+    const std::vector<SampleResult> expected = referenceResults( points, [&]( const SamplePoint& p ) {
+        return reference.lod( p.x, p.y, p.lod, hipFilterModeLinear );
+    } );
+    loader_->launchPrepare( stream_, block_ );
+    for( uint32_t texture : { a, b } )
+    {
+        SCOPED_TRACE( testing::Message() << "id " << texture );
+        expectMatch( points, sampleVmmOnce( vmmLod_, texture, points ), expected, referenceTolerance );
+    }
+    ticket = loader_->processRequests( stream_, block_ );
+    ticket.wait();
+    ASSERT_EQ( hipStreamSynchronize( stream_ ), hipSuccess );
+    EXPECT_EQ( ticket.numTasksTotal(), 0 );
+    EXPECT_EQ( image->getNumTilesRead(), 1u );
+}
+
 }  // namespace hip_demand::vmm::test

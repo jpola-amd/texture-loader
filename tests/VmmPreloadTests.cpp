@@ -114,6 +114,63 @@ TEST_F( VmmPreloadTest, TexturesCreatedLaterAreLoadedByTheNextLaunchPrepare )
     EXPECT_EQ( loader_->getStatistics().residentTileBytes, 2 * pageBytes );
 }
 
+// Two ids of one image source: the preload loads the record of each id. The mip tail is one page of the image, so
+// it is read one time and takes one page, and the image is opened one time. That holds for two ids of one
+// launchPrepare(), and for an id that is registered after the image was preloaded.
+TEST_F( VmmPreloadTest, TwoIdsOfOneImageLoadTheMipTailOneTime )
+{
+    createLoader( preloadOptions() );
+    const auto        image = tilesImage();
+    TextureDescriptor clamp{};
+    clamp.addressMode[0] = clamp.addressMode[1] = hipAddressModeClamp;
+
+    const uint32_t first  = loader_->createTexture( image, TextureDescriptor{} );
+    const uint32_t second = loader_->createTexture( image, clamp );
+
+    prepareLaunch();
+    ASSERT_TRUE( isTextureLoaded( first ) );
+    ASSERT_TRUE( isTextureLoaded( second ) );
+    const DeviceTextureInfo firstInfo  = readTextureInfo( first );
+    const DeviceTextureInfo secondInfo = readTextureInfo( second );
+    EXPECT_TRUE( haveTheSameImage( firstInfo, secondInfo ) );
+    EXPECT_EQ( firstInfo.addressMode( 0 ), static_cast<uint32_t>( hipAddressModeWrap ) );
+    EXPECT_EQ( secondInfo.addressMode( 0 ), static_cast<uint32_t>( hipAddressModeClamp ) );
+    EXPECT_EQ( firstInfo.mipTailPage, 21u );
+    EXPECT_TRUE( isResident( firstInfo.mipTailPage ) );
+    EXPECT_EQ( image->mipTailReads().size(), 1u ) << "the mip tail is one resource of the image";
+    EXPECT_EQ( image->numOpens(), 1u );
+    EXPECT_EQ( impl_->physicalPageCount(), 1u );
+    Statistics stats = loader_->getStatistics();
+    EXPECT_EQ( stats.residentTileBytes, pageBytes );
+    EXPECT_EQ( stats.bytesTransferredToDevice, pageBytes );
+
+    // A launch that reads the record and the mip tail through each id finds nothing missing.
+    EXPECT_EQ( requestResources( { textureInfoResourceId( first ), textureInfoResourceId( second ),
+                                   pageResourceId( firstInfo.mipTailPage ), pageResourceId( secondInfo.mipTailPage ) } )
+                   .numTasksTotal(),
+               0 );
+
+    // A third id, after the image was preloaded: the next launchPrepare() loads its record, and reads nothing.
+    const uint32_t third = loader_->createTexture( image, TextureDescriptor{} );
+    EXPECT_FALSE( isTextureLoaded( third ) );
+    prepareLaunch();
+    ASSERT_TRUE( isTextureLoaded( third ) );
+    EXPECT_TRUE( haveTheSameImage( firstInfo, readTextureInfo( third ) ) );
+    EXPECT_EQ( image->mipTailReads().size(), 1u );
+    EXPECT_EQ( image->numOpens(), 1u );
+    EXPECT_EQ( impl_->physicalPageCount(), 1u );
+    stats = loader_->getStatistics();
+    EXPECT_EQ( stats.residentTileBytes, pageBytes );
+    EXPECT_EQ( stats.bytesTransferredToDevice, pageBytes );
+    EXPECT_EQ( stats.numTextures, 3u );
+    EXPECT_EQ( stats.numImageSources, 1u );
+
+    // The next image gets its pages right after the 22 pages of this one.
+    const uint32_t other = loader_->createTexture( tilesImage(), TextureDescriptor{} );
+    prepareLaunch();
+    EXPECT_EQ( readTextureInfo( other ).getMipLevel( 0 ).startPage, 22u );
+}
+
 TEST_F( VmmPreloadTest, MoreResourcesThanOnePassTakesArePublished )
 {
     Options options     = preloadOptions();

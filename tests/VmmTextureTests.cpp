@@ -3,6 +3,7 @@
 
 #include "TestUtils.h"
 #include "VmmLoaderTestUtils.h"
+#include <DemandLoading/Internal/HipCalls.h>
 #include <climits>
 #include <cstring>
 #include <functional>
@@ -12,35 +13,40 @@
 
 namespace hip_demand::vmm::test {
 
+using hip_demand::internal::HipFaultState;
+using hip_demand::internal::HipOperation;
+
 namespace {
 
 class VmmTextureTest : public VmmLoaderTest
 {
+  protected:
+    // Makes the loader with the fault state of the fixture. The loader takes the state at its creation.
+    void createLoaderWithFaults( const Options& options )
+    {
+        struct Reset
+        {
+            ~Reset() { internal::setHipFaultState( nullptr ); }
+        } reset;
+        internal::setHipFaultState( faults_ );
+        createLoader( options );
+    }
+
+    // The steps of a registration that came to their place for a test and were not made to fail.
+    size_t registrationSteps() const
+    {
+        size_t count = 0;
+        for( const auto& record : faults_->records() )
+            count += record.operation == HipOperation::VmmRegistration && !record.injected ? 1 : 0;
+        return count;
+    }
+
+    std::shared_ptr<HipFaultState> faults_ = std::make_shared<HipFaultState>();
 };
 
 std::shared_ptr<TestImage> image1024( uint32_t numChannels = 1, uint32_t numMipLevels = 11 )
 {
     return std::make_shared<TestImage>( 1024, 1024, numMipLevels, true, 0xAA, numChannels );
-}
-
-// The record of a texture that is loaded and empty and is not in a UDIM grid: the two bits, and each other byte
-// is that of a record with no texture. So it has no size, no level, no page and no grid. What a caller of
-// loadTextureMetadata() of VmmTextureSampling.h reads from it: 0 mip levels, an anisotropy of 0, and a mip tail that
-// starts at level 0 and has no page.
-testing::AssertionResult isEmptyRecord( const DeviceTextureInfo& info )
-{
-    DeviceTextureInfo expected{};
-    expected.setLoaded( true );
-    expected.setEmpty( true );
-    const bool fields = info.isLoaded() && info.isEmpty() && !info.isUdim() && info.width == 0 && info.height == 0
-                        && info.mipCount() == 0 && info.mipTailFirstLevel() == 0 && info.maxAnisotropy() == 0
-                        && info.mipTailPage == INVALID_PAGE;
-    if( fields && std::memcmp( &info, &expected, sizeof( info ) ) == 0 )
-        return testing::AssertionSuccess();
-    return testing::AssertionFailure()
-           << "the record is not that of an empty texture: loaded " << info.isLoaded() << ", empty " << info.isEmpty()
-           << ", in a grid " << info.isUdim() << ", " << info.width << " x " << info.height << ", " << info.mipCount()
-           << " levels, sampling word " << info.sampling << ", mip tail page " << info.mipTailPage;
 }
 
 // Names the type that a member function returns. For decltype() only: the function has no body.
@@ -804,6 +810,151 @@ TEST_F( VmmTextureTest, WrongDescriptorIsRefusedFirstAndUsesNoId )
     EXPECT_EQ( impl_->createUdimTexture( cells, std::vector<TextureDescriptor>( 4 ), 2, 2 ), 1u );
     EXPECT_EQ( loader_->createTexture( image, TextureDescriptor{} ), 5u );
     EXPECT_THROW( loader_->createTexture( image, TextureDescriptor{} ), std::runtime_error );
+}
+
+// A registration is all or nothing, also when an allocation of the loader fails: createTexture() then throws
+// std::bad_alloc, registers nothing and uses no id. The loader has a place before each step of a registration that
+// allocates, and the test makes the step number 1, 2 and so on throw there. The steps of a new image source: its
+// image record, the entry of the record in the map, the texture, the room in the list of the textures, and the
+// room in the list of the image record. An image source that has an id has the last three.
+// After each call that throws, the loader is as before: the textures, the image sources, the reference to the
+// image source, and the ids of the image. The call that returns gives the id that the calls that threw did not use.
+TEST_F( VmmTextureTest, ACreateTextureWhoseAllocationFailsRegistersNothing )
+{
+    struct Case
+    {
+        const char* name;
+        bool        hasAnId;
+        size_t      steps;
+    };
+    for( const Case& c : { Case{ "a new image source", false, 5 }, Case{ "an image source that has an id", true, 3 } } )
+    {
+        SCOPED_TRACE( c.name );
+        createLoaderWithFaults( defaultOptions() );
+        ASSERT_NE( impl_, nullptr );
+        // The texture 0 is of another image. Its record is not loaded, so that image has no page.
+        EXPECT_EQ( loader_->createTexture( image1024(), TextureDescriptor{} ), 0u );
+        const auto image = std::make_shared<TestImage>( 1024, 1024, 11, TestImage::Pattern::Tiles );
+        if( c.hasAnId )
+            EXPECT_EQ( loader_->createTexture( image, TextureDescriptor{} ), 1u );
+        const uint32_t   nextId      = c.hasAnId ? 2 : 1;
+        const Statistics before      = loader_->getStatistics();
+        const long       usersBefore = image.use_count();
+        ASSERT_EQ( usersBefore, c.hasAnId ? 2 : 1 );
+        ASSERT_EQ( impl_->sharedIdCount( 1 ), c.hasAnId ? 1u : 0u );
+
+        TextureDescriptor clamp{};
+        clamp.addressMode[0] = clamp.addressMode[1] = hipAddressModeClamp;
+        for( size_t step = 1; step <= c.steps; ++step )
+        {
+            SCOPED_TRACE( testing::Message() << "the step " << step << " throws" );
+            faults_->fail( HipOperation::VmmRegistration, hipErrorOutOfMemory, step );
+            EXPECT_THROW( loader_->createTexture( image, clamp ), std::bad_alloc );
+            const Statistics stats = loader_->getStatistics();
+            EXPECT_EQ( stats.numTextures, before.numTextures );
+            EXPECT_EQ( stats.numImageSources, before.numImageSources );
+            EXPECT_EQ( image.use_count(), usersBefore ) << "the loader keeps a reference of a call that threw";
+            EXPECT_EQ( impl_->sharedIdCount( 1 ), c.hasAnId ? 1u : 0u );
+            EXPECT_EQ( impl_->sharedIdCount( nextId ), 0u ) << "a texture has the id of a call that threw";
+        }
+
+        // The call that returns. It came to each step, so no step lost its place for the test.
+        const size_t stepsBefore = registrationSteps();
+        EXPECT_EQ( loader_->createTexture( image, clamp ), nextId ) << "a call that threw used an id";
+        EXPECT_EQ( registrationSteps() - stepsBefore, c.steps );
+        EXPECT_EQ( image.use_count(), 2 ) << "the loader holds one reference to the image source";
+        EXPECT_EQ( impl_->sharedIdCount( nextId ), c.hasAnId ? 2u : 1u );
+        const Statistics after = loader_->getStatistics();
+        EXPECT_EQ( after.numTextures, before.numTextures + 1 );
+        EXPECT_EQ( after.numImageSources, before.numImageSources + ( c.hasAnId ? 0 : 1 ) );
+
+        // The record of the new id loads, with its descriptor and with the pages of its image. The image got its
+        // pages one time, from the first page, and it was opened one time.
+        const DeviceTextureInfo info = loadTextureInfo( nextId );
+        EXPECT_FALSE( info.isEmpty() );
+        EXPECT_EQ( info.addressMode( 0 ), static_cast<uint32_t>( hipAddressModeClamp ) );
+        EXPECT_EQ( info.getMipLevel( 0 ).startPage, 0u );
+        EXPECT_EQ( info.mipTailPage, 21u );
+        if( c.hasAnId )
+        {
+            const DeviceTextureInfo first = loadTextureInfo( 1 );
+            EXPECT_TRUE( haveTheSameImage( first, info ) );
+            EXPECT_EQ( first.addressMode( 0 ), static_cast<uint32_t>( hipAddressModeWrap ) );
+        }
+        EXPECT_EQ( image->numOpens(), 1u );
+        EXPECT_EQ( loadTextureInfo( 0 ).getMipLevel( 0 ).startPage, 22u ) << "the pages of the next image";
+    }
+}
+
+// The same for a UDIM grid: a call that throws std::bad_alloc registers no cell, and it keeps no image record of
+// a new image source. The grid of 2 x 2 has the entries X, X, an empty cell, and Y. X is a new image source, and
+// Y has an id. The steps: the image record of X and its entry in the map (2), the textures of the four cells (4),
+// the room in the list of the textures (1), and the room in the lists of the image records of X and of Y (2).
+// Before L16 an allocation that failed at one cell left the cells before it registered.
+TEST_F( VmmTextureTest, ACreateUdimTextureWhoseAllocationFailsRegistersNothing )
+{
+    createLoaderWithFaults( defaultOptions() );
+    ASSERT_NE( impl_, nullptr );
+    const auto y = std::make_shared<TestImage>( 1024, 1024, 11, TestImage::Pattern::Tiles );
+    const auto x = std::make_shared<TestImage>( 1024, 1024, 11, TestImage::Pattern::Tiles );
+    ASSERT_EQ( loader_->createTexture( y, TextureDescriptor{} ), 0u );
+    const std::vector<std::shared_ptr<ImageSource>> cells{ x, x, nullptr, y };
+    const std::vector<TextureDescriptor>            descriptors( 4 );
+    const Statistics                                before   = loader_->getStatistics();
+    const long                                      usersOfX = x.use_count();
+    const long                                      usersOfY = y.use_count();
+    ASSERT_EQ( before.numTextures, 1u );
+    ASSERT_EQ( before.numImageSources, 1u );
+
+    constexpr size_t steps = 9;
+    for( size_t step = 1; step <= steps; ++step )
+    {
+        SCOPED_TRACE( testing::Message() << "the step " << step << " throws" );
+        faults_->fail( HipOperation::VmmRegistration, hipErrorOutOfMemory, step );
+        EXPECT_THROW( impl_->createUdimTexture( cells, descriptors, 2, 2 ), std::bad_alloc );
+        const Statistics stats = loader_->getStatistics();
+        EXPECT_EQ( stats.numTextures, 1u ) << "a cell of a call that threw is registered";
+        EXPECT_EQ( stats.numImageSources, 1u ) << "the loader keeps an image record of a call that threw";
+        EXPECT_EQ( x.use_count(), usersOfX ) << "the loader keeps a reference of a call that threw";
+        EXPECT_EQ( y.use_count(), usersOfY );
+        EXPECT_EQ( impl_->sharedIdCount( 0 ), 1u ) << "the list of the image record of Y changed";
+        for( uint32_t id = 1; id <= 4; ++id )
+            EXPECT_EQ( impl_->sharedIdCount( id ), 0u ) << "id " << id;
+    }
+
+    // The call that returns: its first id is the next id, and it came to each step.
+    const size_t stepsBefore = registrationSteps();
+    EXPECT_EQ( impl_->createUdimTexture( cells, descriptors, 2, 2 ), 1u ) << "a call that threw used an id";
+    EXPECT_EQ( registrationSteps() - stepsBefore, steps );
+    EXPECT_EQ( x.use_count(), usersOfX + 1 ) << "one image record for the two cells of X";
+    EXPECT_EQ( y.use_count(), usersOfY );
+    EXPECT_EQ( impl_->sharedIdCount( 1 ), 2u );
+    EXPECT_EQ( impl_->sharedIdCount( 2 ), 2u );
+    EXPECT_EQ( impl_->sharedIdCount( 3 ), 0u ) << "an empty cell has no image";
+    EXPECT_EQ( impl_->sharedIdCount( 4 ), 2u );
+    EXPECT_EQ( impl_->sharedIdCount( 0 ), 2u ) << "the texture of Y and the cell of Y";
+    const Statistics after = loader_->getStatistics();
+    EXPECT_EQ( after.numTextures, 4u );
+    EXPECT_EQ( after.numImageSources, 2u );
+
+    // Each cell has its grid, and the pages of its image.
+    requestResources( { textureInfoResourceId( 0 ), textureInfoResourceId( 1 ), textureInfoResourceId( 2 ),
+                        textureInfoResourceId( 3 ), textureInfoResourceId( 4 ) } );
+    for( uint32_t id = 1; id <= 4; ++id )
+    {
+        const DeviceTextureInfo info = readTextureInfo( id );
+        EXPECT_TRUE( info.isLoaded() ) << "id " << id;
+        EXPECT_EQ( info.udimStartTexture, 1u ) << "id " << id;
+        EXPECT_EQ( info.udim(), 2u ) << "id " << id;
+        EXPECT_EQ( info.vdim(), 2u ) << "id " << id;
+    }
+    EXPECT_TRUE( readTextureInfo( 3 ).isEmpty() );
+    EXPECT_TRUE( haveTheSameImage( readTextureInfo( 1 ), readTextureInfo( 2 ) ) );
+    EXPECT_TRUE( haveTheSameImage( readTextureInfo( 0 ), readTextureInfo( 4 ) ) );
+    EXPECT_FALSE( haveTheSameImage( readTextureInfo( 0 ), readTextureInfo( 1 ) ) );
+    EXPECT_FALSE( readTextureInfo( 0 ).isUdim() );
+    EXPECT_EQ( x->numOpens(), 1u );
+    EXPECT_EQ( y->numOpens(), 1u );
 }
 
 TEST_F( VmmTextureTest, TileShapeFollowsTheTexelSize )

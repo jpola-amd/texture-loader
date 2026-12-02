@@ -469,4 +469,101 @@ TEST_F( VmmEvictionTest, ATileThatCannotBeReadIsResidentAndReadsAsZero )
     EXPECT_EQ( requestResources( resourceIds( pages ) ).numTasksTotal(), 0 );
 }
 
+// --- two ids of one image source ---
+
+// The budget counts pages, and a tile that two ids share is one page. Here two ids of one image read the same 16
+// tiles in one launch, with a budget of 16 pages and a strict limit: each tile fits, nothing is evicted and no
+// request is refused. With pages of its own for each id, the launch would need 32 pages.
+TEST_F( VmmEvictionTest, TheBudgetCountsTheSharedPagesOneTime )
+{
+    Options options                 = evictionOptions( 16 );
+    options.vmm.strictPhysicalLimit = true;
+    createLoader( options );
+    const auto              image = std::make_shared<TestImage>( 1024, 1024, 1, true, 0xAA );
+    const DeviceTextureInfo a     = loadTextureInfo( loader_->createTexture( image, TextureDescriptor{} ) );
+    const DeviceTextureInfo b     = loadTextureInfo( loader_->createTexture( image, TextureDescriptor{} ) );
+
+    // The tiles of the level 0 through the record of each id.
+    std::vector<uint32_t> pages, resources;
+    for( const DeviceTextureInfo* info : { &a, &b } )
+    {
+        for( uint32_t y = 0; y < 4; ++y )
+        {
+            for( uint32_t x = 0; x < 4; ++x )
+            {
+                pages.push_back( tilePageId( *info, 0, x, y ) );
+                resources.push_back( pageResourceId( pages.back() ) );
+            }
+        }
+    }
+    ASSERT_EQ( pages.size(), 32u );
+    EXPECT_EQ( requestResources( resources ).numTasksTotal(), 16 ) << "one request for each tile";
+    EXPECT_EQ( residentCount( pages ), 32u ) << "each tile is resident through each id";
+
+    // More launches that read the tiles through both ids.
+    for( uint32_t pass = 0; pass < 4; ++pass )
+        EXPECT_EQ( requestResources( resources ).numTasksTotal(), 0 ) << "pass " << pass;
+    EXPECT_EQ( residentCount( pages ), 32u );
+    const Statistics stats = loader_->getStatistics();
+    EXPECT_EQ( stats.residentTileBytes, 16 * pageBytes );
+    EXPECT_EQ( stats.peakResidentTileBytes, 16 * pageBytes );
+    EXPECT_EQ( stats.numEvictions, 0u );
+    EXPECT_EQ( stats.numDeniedRequests, 0u );
+    EXPECT_FALSE( stats.budgetExhausted );
+    EXPECT_EQ( impl_->physicalPageCount(), 16u );
+    EXPECT_EQ( image->getNumTilesRead(), 16u );
+    for( uint32_t pageId : pages )
+        EXPECT_EQ( pageValue( pageId ), 0xAA ) << "page " << pageId;
+}
+
+// A tile that the last launch read through one id is no victim: the page has one reference bit and one LRU value,
+// for each id. Here the first id loaded 16 tiles, and the budget is full. The launches then read 15 of them
+// through the second id only, and ask for a tile of another texture. The victim is the one tile that no id read.
+TEST_F( VmmEvictionTest, ATileThatTheOtherIdReadIsNotEvicted )
+{
+    createLoader( evictionOptions( 16 ) );
+    const auto                  image = std::make_shared<TestImage>( 1024, 1024, 1, true, 0xAA );
+    const DeviceTextureInfo     a     = loadTextureInfo( loader_->createTexture( image, TextureDescriptor{} ) );
+    const DeviceTextureInfo     b     = loadTextureInfo( loader_->createTexture( image, TextureDescriptor{} ) );
+    const std::vector<uint32_t> pages = loadLevel0( a );
+    ASSERT_EQ( residentCount( pages ), 16u );
+    const uint32_t otherPage = createOnePageTexture( 0xBB );
+
+    // Each tile but the last one, through the record of the second id, and the tile of the other texture.
+    const uint32_t        unread = tilePageId( b, 0, 3, 3 );
+    std::vector<uint32_t> readThroughB, resources;
+    for( uint32_t y = 0; y < 4; ++y )
+    {
+        for( uint32_t x = 0; x < 4; ++x )
+        {
+            if( tilePageId( b, 0, x, y ) != unread )
+                readThroughB.push_back( tilePageId( b, 0, x, y ) );
+        }
+    }
+    ASSERT_EQ( readThroughB.size(), 15u );
+    resources = resourceIds( readThroughB );
+    resources.push_back( pageResourceId( otherPage ) );
+
+    // The budget is full: the pass picks its victim and puts the request off. The next pass maps the page.
+    requestResources( resources );
+    EXPECT_FALSE( isResident( otherPage ) );
+    requestResources( resources );
+    EXPECT_TRUE( isResident( otherPage ) );
+    EXPECT_EQ( pageValue( otherPage ), 0xBB );
+    EXPECT_EQ( residentCount( readThroughB ), 15u ) << "a tile that the second id read was evicted";
+    EXPECT_FALSE( isResident( unread ) );
+    EXPECT_FALSE( isResident( tilePageId( a, 0, 3, 3 ) ) ) << "the tile is gone for the first id too";
+    const Statistics stats = loader_->getStatistics();
+    EXPECT_EQ( stats.numEvictions, 1u );
+    EXPECT_EQ( stats.numDeniedRequests, 1u );
+    EXPECT_EQ( stats.residentTileBytes, 16 * pageBytes );
+
+    // The first id requests the tile again, and the loader reads it again.
+    resources.push_back( pageResourceId( tilePageId( a, 0, 3, 3 ) ) );
+    requestUntilResident( resources );
+    EXPECT_TRUE( isResident( unread ) );
+    EXPECT_EQ( pageValue( unread ), 0xAA );
+    EXPECT_EQ( image->getNumTilesRead(), 17u );
+}
+
 }  // namespace hip_demand::vmm::test

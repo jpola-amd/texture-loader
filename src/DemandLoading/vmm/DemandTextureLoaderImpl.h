@@ -111,8 +111,11 @@ struct ResourceBits
     uint32_t bitCount() const { return residence.bitCount(); }
 };
 
-/// The host record of one image. It has what does not depend on the descriptor of a texture: the image source and
-/// its open, and the place of the image in the virtual pages. A texture points to its image record.
+/// The host record of one image source. The ids of one image source share it: two calls of createTexture() or
+/// two cells of createUdimTexture() with the same ImageSource object give two textures that point to one image
+/// record. It has what does not depend on the descriptor of a texture: the image source and its open, and the
+/// place of the image in the virtual pages. So the textures of one image source have one set of pages.
+/// The loader keeps an image record until it is destroyed, at an address that does not change.
 struct ImageRecord : NonCopyble
 {
     enum class OpenState
@@ -145,10 +148,15 @@ struct ImageRecord : NonCopyble
     // Guarded by DemandTextureLoaderImpl::metadataMutex_.
     DeviceTextureInfo layout{};
 
-    // The textures of the image, in the order of their registration. texturesMutex guards the list. It is held
-    // for a change or a copy of the list only: during no HIP call, no call of an image source and no log line.
+    // The textures of the image, in the order of their registration. A texture comes into the list as the last
+    // step of its registration, so the list has no texture of a call that throws.
+    // texturesMutex guards the list and readFailure. It is held for a change or a copy of them only: during no
+    // HIP call, no call of an image source and no log line.
     std::mutex                      texturesMutex;
     std::vector<DemandTextureImpl*> textures;
+    // The text of the first read of the image that failed. Empty while no read failed. A texture that is
+    // registered after that read gets its log line from this text: DemandTextureLoaderImpl::processTextureInfo().
+    std::string readFailure;
 
     // For unloadPendingTextures() only, which sets the mark and takes it away in one call: the pages of the image
     // go in this unload. Guarded by DemandTextureLoaderImpl::mutex_.
@@ -179,11 +187,10 @@ class DemandTextureImpl : NonCopyble
     bool isEmpty() const { return image == nullptr; }
 
     uint32_t id = INVALID_TEXTURE;
-    // The record of the image of the texture. Null for an empty cell of a UDIM grid.
+    // The record of the image of the texture. Null for an empty cell of a UDIM grid. The loader owns the record,
+    // and the textures of one image source point to one record.
     ImageRecord* const image = nullptr;
-    // The owner of the image record: each texture has an image record of its own.
-    std::unique_ptr<ImageRecord> ownedImage{};
-    TextureDescriptor            descriptor{};
+    TextureDescriptor  descriptor{};
     // The host copy of the device record of the texture: the layout of its image, with the fields of its
     // descriptor and of its UDIM grid. Its loaded bit says that the record was built. Guarded by
     // DemandTextureLoaderImpl::metadataMutex_.
@@ -219,16 +226,34 @@ class DemandTextureImpl : NonCopyble
 /// gives 0 and false for the fields of the hardware backend. numFailedOpens is the number of the textures whose
 /// image did not open.
 ///
-/// An image that does not open. The loader opens the image of a texture on a worker, when a launch first samples
-/// the texture, or in launchPrepare() with VmmOptions::preloadTextures. The open fails when open() of the
+/// The ids of one image source share the image. The same image source is the same ImageSource object: two calls
+/// have the same image source when their two pointers hold one object. getHash() has no part: two objects are two
+/// image sources, also when their hashes are equal. A wrapper around a source is another object, so it is another
+/// image source than the source inside it.
+/// Each call returns a new id, with a device record of its own that has its descriptor and its place in a UDIM
+/// grid. The records of the ids of one image source hold the same page numbers. So the image has one set of
+/// addresses, and each tile and the mip tail have one read, one copy, one mapping and one residence bit: a tile
+/// that one id loaded is resident for the other. The cascade level is one value of the image too. The loader
+/// holds one reference to the image source, and it opens the image one time. No id is the first one with a role
+/// of its own: the image record (ImageRecord) owns what the ids share.
+///
+/// An image that does not open. The loader opens an image on a worker, when a launch first samples one of its
+/// textures, or in launchPrepare() with VmmOptions::preloadTextures. The open fails when open() of the
 /// image source throws, when the source is not open after it (isOpen()), or when its info is not valid: isValid is
 /// not set, or a size, a format or a count of mip levels or of channels is one that the loader does not serve.
-/// The texture is then loaded and empty, as an empty cell of a UDIM grid is: a lookup returns zero and says
-/// "resident", and no launch requests the texture again. The loader logs the failure one time for the texture and
-/// counts the texture in Statistics::numFailedOpens. It is no failed request.
+/// Each texture of the image is then loaded and empty, as an empty cell of a UDIM grid is: a lookup returns zero
+/// and says "resident", and no launch requests the texture again. The loader logs the failure one time for each
+/// texture of the image and counts each of them in Statistics::numFailedOpens, also a texture that is registered
+/// after the failure. It is no failed request.
 /// Such a texture stays empty until the loader is destroyed. The loader does not open its image again, also not
-/// after unloadTexture(), which has nothing to unload: the texture has no tile and no mip tail. The loader does not
+/// after unloadTexture(), which has nothing to unload: the image has no tile and no mip tail. The loader does not
 /// read getInfo() of such an image source.
+///
+/// A read that fails. A tile or a mip tail of an image is one resource of each id of the image, so the read is
+/// one. It counts 1 in Statistics::numFailedReads, and the log has one line for each id of the image, one time
+/// for each id until the loader is destroyed. The ids are the textures of the image that are registered when the
+/// read fails. An id that is registered later gets its line when its record is loaded, with the text of the first
+/// read of the image that failed. The count does not change then.
 class DemandTextureLoaderImpl final : public internal::LoaderAccess::Impl, NonCopyble
 {
   public:
@@ -275,11 +300,12 @@ class DemandTextureLoaderImpl final : public internal::LoaderAccess::Impl, NonCo
     Backend backend() const override { return Backend::Vmm; }
 
     /// Registers an image and returns the id of its texture. The first id is 0, and each texture takes the next id.
-    /// Each call returns a new id, also for the same image source. The call does not open the image: see "An image
-    /// that does not open" above.
+    /// Each call returns a new id, also for the same image source. The ids of one image source share the image:
+    /// see the comment of the class. The call does not open the image: see "An image that does not open" above.
+    /// It makes no call of the image source, also not getHash().
     /// Throws std::invalid_argument for a wrong descriptor (see TextureDescriptor) and for no image source, and
-    /// std::runtime_error when Options::maxTextures ids are in use. A call that throws one of them registers nothing
-    /// and uses no id.
+    /// std::runtime_error when Options::maxTextures ids are in use. A call that throws registers nothing and uses
+    /// no id, also a call that throws std::bad_alloc: the loader then holds no reference to a new image source.
     uint32_t createTexture( std::shared_ptr<ImageSource> imageSource, const TextureDescriptor& textureDesc ) override;
 
     /// Only this backend has the function. The public class does not have it: Arnold does not call it. The tests of
@@ -288,8 +314,11 @@ class DemandTextureLoaderImpl final : public internal::LoaderAccess::Impl, NonCo
     /// that id. Each entry of imageSources takes one id, also a null entry, which is an empty cell. The entry of
     /// cell ( u, v ) and channel c is at ( v * udim + u ) * numChannels + c, and its id is the returned id plus
     /// that number.
+    /// A cell is an id as each other id. Two cells with one image source, and a cell and a texture outside the grid
+    /// with one image source, share the image: see the comment of the class. The fields of the grid are of the id.
     /// Throws std::invalid_argument for a wrong argument, and std::runtime_error when the ids do not fit in
-    /// Options::maxTextures. A call that throws one of them registers nothing and uses no id.
+    /// Options::maxTextures. A call that throws registers nothing and uses no id, also a call that throws
+    /// std::bad_alloc: no cell is registered then.
     /// A wrong descriptor is a wrong argument (see TextureDescriptor), also the descriptor of an empty cell.
     uint32_t createUdimTexture( const std::vector<std::shared_ptr<ImageSource>>& imageSources,
                                 const std::vector<TextureDescriptor>&            textureDescs,
@@ -386,6 +415,9 @@ class DemandTextureLoaderImpl final : public internal::LoaderAccess::Impl, NonCo
     Budget   budget() const { return budget_; }
     uint32_t physicalPageCount() const { return pageSystem_.physicalPageCount(); }
     uint32_t pageAllocationCount() const { return pageSystem_.allocationCount(); }
+    /// The number of the textures that share the image of this texture, with this texture: the ids of its image
+    /// source. 0 for an empty cell of a UDIM grid and for an id that no texture has. For the tests.
+    uint32_t sharedIdCount( uint32_t textureId ) const;
     uint32_t whiteBlackTileCount() const;
     /// Textures whose unload waits for the next launchPrepare(). A texture named twice counts twice.
     uint32_t pendingUnloadCount() const;
@@ -422,6 +454,10 @@ class DemandTextureLoaderImpl final : public internal::LoaderAccess::Impl, NonCo
     void          failPass( Ticket& ticket, uint32_t requestCount, const char* message ) noexcept;
     // Leaves a request, by an exception, when the loader is aborted. Called before each HIP call of a request.
     void          throwIfAborted() const;
+    // The image record of an image source, for a registration. It makes the record and its entry of images_ for a
+    // source that has none, and the guard of the call notes that entry. With mutex_ held.
+    class NewImages;
+    ImageRecord&  findOrMakeImage( const std::shared_ptr<ImageSource>& imageSource, NewImages& newImages );
     // Runs a read of an image source. One that fails or throws is counted one time, and logged one time for each
     // texture of the image.
     template <class Read>
@@ -476,6 +512,12 @@ class DemandTextureLoaderImpl final : public internal::LoaderAccess::Impl, NonCo
     std::atomic<bool>&                aborted_    = abortState_->aborted;
 
     std::vector<std::unique_ptr<DemandTextureImpl>> textures_{};
+    // The image records, by the address of their image source: one record for each ImageSource object that a
+    // texture has. The map owns the records. The address is a safe key: the record holds a reference to its
+    // source, and no entry goes before the loader is destroyed, so no other object can get that address. Only a
+    // registration that throws takes its own new entries back. Guarded by mutex_.
+    using ImageMap = std::unordered_map<const ImageSource*, std::unique_ptr<ImageRecord>>;
+    ImageMap images_{};
     // Textures before this one have been through preloadTextures() (VmmOptions::preloadTextures).
     uint32_t preloadedTextureCount_ = 0;
 
