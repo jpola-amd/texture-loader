@@ -171,4 +171,184 @@ TEST_F( VmmCascadeTest, WithoutCascadesEveryLevelHasPagesAtOnce )
     EXPECT_EQ( info.mipTailPage, 21u );
 }
 
+// --- two ids of one image source ---
+
+// The cascade level is one value of the image. A cascade request of one id extends the image, and the records of
+// both ids get the new levels, with the same pages. Each record is built from the layout of the image and from the
+// descriptor of its own id: the two ids differ in each field of a descriptor, and each device record has the
+// fields of its own id before and after each extension.
+TEST_F( VmmCascadeTest, ACascadeRequestOfOneIdExtendsTheRecordOfEachId )
+{
+    createLoader( cascadeOptions() );
+    const auto              image = std::make_shared<TestImage>( 1024, 1024, 11, TestImage::Pattern::Tiles );
+    const TextureDescriptor descriptorA{};
+    const TextureDescriptor descriptorB = otherDescriptor();
+    const uint32_t          a           = loader_->createTexture( image, descriptorA );
+    const uint32_t          b           = loader_->createTexture( image, descriptorB );
+    DeviceTextureInfo       infoA       = loadTextureInfo( a );
+    DeviceTextureInfo       infoB       = loadTextureInfo( b );
+    const auto              expectBoth  = [&]( const char* when ) {
+        SCOPED_TRACE( when );
+        EXPECT_TRUE( haveTheSameImage( infoA, infoB ) );
+        {
+            SCOPED_TRACE( "the record of the first id" );
+            expectDescriptor( infoA, descriptorA );
+        }
+        {
+            SCOPED_TRACE( "the record of the second id" );
+            expectDescriptor( infoB, descriptorB );
+        }
+    };
+    ASSERT_EQ( infoA.cascadeLevel, 3u );
+    ASSERT_EQ( infoA.mipTailPage, 0u );
+    expectBoth( "with the mip tail only" );
+
+    // The first id asks for the level 1: the levels 1 and 2 get their pages, for both ids.
+    infoA = requestCascade( a, 1 );
+    infoB = readTextureInfo( b );
+    EXPECT_TRUE( isResourceResident( cascadeResourceId( a, 1 ) ) );
+    EXPECT_EQ( infoA.cascadeLevel, 1u );
+    EXPECT_EQ( infoB.cascadeLevel, 1u );
+    EXPECT_EQ( infoB.getMipLevel( 1 ).startPage, 1u );
+    EXPECT_EQ( infoB.getMipLevel( 2 ).startPage, 5u );
+    expectBoth( "after the request of the first id" );
+
+    // The second id asks for the level 0, for both ids again.
+    infoB = requestCascade( b, 0 );
+    infoA = readTextureInfo( a );
+    EXPECT_TRUE( isResourceResident( cascadeResourceId( b, 0 ) ) );
+    EXPECT_EQ( infoA.cascadeLevel, 0u );
+    EXPECT_EQ( infoB.cascadeLevel, 0u );
+    EXPECT_EQ( infoA.getMipLevel( 0 ).startPage, 6u );
+    EXPECT_EQ( infoA.getMipLevel( 1 ).startPage, 1u );
+    expectBoth( "after the request of the second id" );
+
+    // A tile of the level 0 through the record of each id is one page.
+    const uint32_t page = tilePageId( infoA, 0, 3, 2 );
+    EXPECT_EQ( tilePageId( infoB, 0, 3, 2 ), page );
+    EXPECT_EQ( requestResources( { pageResourceId( page ) } ).numTasksTotal(), 1 );
+    EXPECT_EQ( readPage( page, 4 ), TestImage::tileMarker( 0, 3, 2 ) );
+    EXPECT_EQ( image->getNumTilesRead(), 1u );
+
+    // The image took its 22 pages one time: the tail of the next image follows.
+    EXPECT_EQ( loadTextureInfo( createTexture() ).mipTailPage, 22u );
+    EXPECT_EQ( image->numOpens(), 1u );
+}
+
+// Cascade requests of two ids of one image in one pass extend the image one time: whichever request came first,
+// the levels got 21 pages after the tail, and both records have them.
+TEST_F( VmmCascadeTest, CascadeRequestsOfTwoIdsInOnePassExtendTheImageOnce )
+{
+    createLoader( cascadeOptions() );
+    const auto     image = std::make_shared<TestImage>( 1024, 1024, 11, TestImage::Pattern::Tiles );
+    const uint32_t a     = loader_->createTexture( image, TextureDescriptor{} );
+    const uint32_t b     = loader_->createTexture( image, otherDescriptor() );
+    loadTextureInfo( a );
+    loadTextureInfo( b );
+
+    EXPECT_EQ( requestResources( { cascadeResourceId( a, 0 ), cascadeResourceId( b, 2 ) } ).numTasksTotal(), 2 );
+    EXPECT_TRUE( isResourceResident( cascadeResourceId( a, 0 ) ) );
+    EXPECT_TRUE( isResourceResident( cascadeResourceId( b, 2 ) ) );
+    const DeviceTextureInfo infoA = readTextureInfo( a );
+    const DeviceTextureInfo infoB = readTextureInfo( b );
+    EXPECT_EQ( infoA.cascadeLevel, 0u );
+    EXPECT_EQ( infoB.cascadeLevel, 0u );
+    EXPECT_TRUE( haveTheSameImage( infoA, infoB ) );
+    {
+        SCOPED_TRACE( "the record of the second id" );
+        expectDescriptor( infoB, otherDescriptor() );
+    }
+
+    // Disjoint page ranges after the tail, 21 pages in all.
+    std::vector<std::pair<uint32_t, uint32_t>> ranges;
+    for( uint32_t level = 0; level < 3; ++level )
+    {
+        const DeviceMipLevel mip = infoB.getMipLevel( level );
+        ranges.emplace_back( mip.startPage, mip.startPage + mip.pageCount() );
+    }
+    std::sort( ranges.begin(), ranges.end() );
+    EXPECT_EQ( ranges[0].first, 1u );
+    EXPECT_EQ( ranges[0].second, ranges[1].first );
+    EXPECT_EQ( ranges[1].second, ranges[2].first );
+    EXPECT_EQ( ranges[2].second, 22u );
+    EXPECT_EQ( loadTextureInfo( createTexture() ).mipTailPage, 22u );
+    EXPECT_EQ( loader_->getStatistics().numFailedRequests, 0u );
+}
+
+// A record that loads after an extension of its image is built from the layout, which has the new levels: an id
+// whose record was not loaded at the extension, and an id that is registered after it.
+TEST_F( VmmCascadeTest, ARecordThatLoadsAfterAnExtensionHasTheNewLevels )
+{
+    createLoader( cascadeOptions() );
+    const auto     image = std::make_shared<TestImage>( 1024, 1024, 11, TestImage::Pattern::Tiles );
+    const uint32_t a     = loader_->createTexture( image, TextureDescriptor{} );
+    const uint32_t b     = loader_->createTexture( image, otherDescriptor() );
+    loadTextureInfo( a );
+    const DeviceTextureInfo infoA = requestCascade( a, 1 );
+    ASSERT_EQ( infoA.cascadeLevel, 1u );
+    EXPECT_FALSE( readTextureInfo( b ).isLoaded() ) << "the extension uploads no record of an id that has none";
+
+    // The record of the second id loads now, and the record of a third id that is registered now.
+    const DeviceTextureInfo infoB = loadTextureInfo( b );
+    const uint32_t          c     = loader_->createTexture( image, TextureDescriptor{} );
+    const DeviceTextureInfo infoC = loadTextureInfo( c );
+    EXPECT_EQ( infoB.cascadeLevel, 1u );
+    EXPECT_EQ( infoC.cascadeLevel, 1u );
+    EXPECT_TRUE( haveTheSameImage( infoA, infoB ) );
+    EXPECT_TRUE( haveTheSameImage( infoA, infoC ) );
+    {
+        SCOPED_TRACE( "the record of the second id" );
+        expectDescriptor( infoB, otherDescriptor() );
+    }
+
+    // A lookup of the level 1 through such an id needs no cascade request: its tile is a page of the image.
+    const uint32_t page = tilePageId( infoB, 1, 1, 0 );
+    EXPECT_EQ( requestResources( { pageResourceId( page ) } ).numTasksTotal(), 1 );
+    EXPECT_EQ( readPage( page, 4 ), TestImage::tileMarker( 1, 1, 0 ) );
+
+    // No id took a page: the image has its tail and the levels 1 and 2, 6 pages.
+    EXPECT_EQ( loadTextureInfo( createTexture() ).mipTailPage, 6u );
+    EXPECT_EQ( image->numOpens(), 1u );
+}
+
+// A cascade request uploads the record of its id in each case, also when the image has the level already. The
+// device record of an id can be older than the layout of its image: a copy of it failed in an extension. The
+// lookups of that id then fall back and send its cascade request, and that request must repair the record.
+// Here the test writes the record of before the extension to the device, as after such a copy. The test of a real
+// failure is VmmSamplerTest.AFailureBetweenTwoRecordUploadsIsRepairedByTheLookups.
+// Before L16 a request that found its level uploaded nothing: the cascade resource became resident, and the
+// device record stayed without the level for good.
+TEST_F( VmmCascadeTest, ACascadeRequestUploadsTheRecordOfItsId )
+{
+    createLoader( cascadeOptions() );
+    const auto              image = std::make_shared<TestImage>( 1024, 1024, 11, TestImage::Pattern::Tiles );
+    const uint32_t          a     = loader_->createTexture( image, TextureDescriptor{} );
+    const uint32_t          b     = loader_->createTexture( image, otherDescriptor() );
+    const DeviceTextureInfo old   = loadTextureInfo( b );
+    loadTextureInfo( a );
+    ASSERT_EQ( old.cascadeLevel, 3u );
+    const DeviceTextureInfo infoA = requestCascade( a, 1 );
+    ASSERT_EQ( infoA.cascadeLevel, 1u );
+    ASSERT_EQ( readTextureInfo( b ).cascadeLevel, 1u );
+
+    // The device record of the second id as it was before the extension.
+    ASSERT_EQ( hipMemcpy( context_.textureInfos.ptr + b, &old, sizeof( old ), hipMemcpyHostToDevice ), hipSuccess );
+    ASSERT_EQ( readTextureInfo( b ).cascadeLevel, 3u );
+
+    // The cascade request of the second id, for a level that the image has.
+    EXPECT_EQ( requestResources( { cascadeResourceId( b, 1 ) } ).numTasksTotal(), 1 );
+    EXPECT_TRUE( isResourceResident( cascadeResourceId( b, 1 ) ) );
+    const DeviceTextureInfo infoB = readTextureInfo( b );
+    EXPECT_EQ( infoB.cascadeLevel, 1u ) << "the request did not upload the record of its id";
+    EXPECT_TRUE( haveTheSameImage( infoA, infoB ) );
+    {
+        SCOPED_TRACE( "the record of the second id" );
+        expectDescriptor( infoB, otherDescriptor() );
+    }
+
+    // The request gave no page: the image has its 6 pages.
+    EXPECT_EQ( loadTextureInfo( createTexture() ).mipTailPage, 6u );
+    EXPECT_EQ( loader_->getStatistics().numFailedRequests, 0u );
+}
+
 }  // namespace hip_demand::vmm::test

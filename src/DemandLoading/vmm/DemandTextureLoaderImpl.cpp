@@ -1272,6 +1272,9 @@ void DemandTextureLoaderImpl::queueRecord( hipStream_t stream, DemandTextureImpl
 {
     texture.info = buildRecord( texture );
     *buffer.ptr  = texture.info;
+    // The place where a test makes the copy fail. The copy is then not queued, and the device keeps the record
+    // of before.
+    hipCalls_.faultPoint( internal::HipOperation::VmmRecordUpload );
     memcpyHtoD( deviceContext_.textureInfos.subspan( texture.id, 1 ), buffer, stream );
 }
 
@@ -1329,30 +1332,41 @@ void DemandTextureLoaderImpl::processCascade( hipStream_t stream, const Resource
     std::lock_guard lock( metadataMutex_ );
     assert( texture.info.isLoaded() );
 
-    // A lookup sends a cascade request only through a record that has levels. A texture with no image has none.
-    // The cascade level is a value of the image. The requests of one pass are processed in any order: a coarser
-    // one may find the image extended already.
-    if( texture.isEmpty() || !texture.image->layout.isLoaded() || cascade.level >= texture.image->layout.cascadeLevel )
+    // A lookup sends a cascade request only through a record that is loaded and has levels. A texture with no
+    // image and a texture with no record have none: such a request has nothing to do.
+    if( texture.isEmpty() || !texture.image->layout.isLoaded() || !texture.info.isLoaded() )
     {
         upload.retire();
         return;
     }
     ImageRecord& image = *texture.image;
 
-    // The textures of the image, before the layout changes: a texture that is registered now has no record yet.
+    // The cascade level is one value of the image. The requests of one pass are processed in any order: a coarser
+    // one, or one of another texture of the image, may find the image extended already. The levels get their
+    // pages one time.
     std::vector<DemandTextureImpl*> textures;
+    if( cascade.level < image.layout.cascadeLevel )
     {
-        std::lock_guard texturesLock( image.texturesMutex );
-        textures = image.textures;
+        // The textures of the image, before the layout changes: a texture that is registered now has no record yet.
+        {
+            std::lock_guard texturesLock( image.texturesMutex );
+            textures = image.textures;
+        }
+        assignLevelPages( image, image.layout, cascade.level, image.layout.cascadeLevel );
     }
 
-    assignLevelPages( image, image.layout, cascade.level, image.layout.cascadeLevel );
+    // The record of the texture of the request goes to the device in each case, also when the image has the level
+    // already, and it is the first copy. The lookup of that texture found the level missing in its device record,
+    // and the device record can be older than the layout: a copy of it failed in an extension, here or in the
+    // request of another texture of the image. Without this copy such a texture would never get the level: its
+    // cascade resource becomes resident, and the device then sends no request for it any more.
+    queueRecord( stream, texture, upload.span() );
 
-    // The new levels go into the record of each texture of the image that has a record: first the texture of the
-    // request, and then the others in the order of their registration. Each record is built from the layout and
-    // from the descriptor of its own texture. A texture with no record yet gets its record later, from the layout.
-    if( texture.info.isLoaded() )
-        queueRecord( stream, texture, upload.span() );
+    // After an extension, the new levels go into the record of each other texture of the image that has a record,
+    // in the order of their registration. Each record is built from the layout and from the descriptor of its own
+    // texture: no field of one texture goes into the record of another. A texture with no record yet gets its
+    // record later, from the layout. A copy that fails here leaves the records after it as they were: each of
+    // these textures sends its own cascade request when it samples the level, and that request does the copy.
     for( DemandTextureImpl* other : textures )
     {
         if( other == &texture || !other->info.isLoaded() )

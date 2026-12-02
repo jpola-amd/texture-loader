@@ -37,7 +37,10 @@ enum class HipOperation {
     LoadAllocation,
     // No HIP call: each step of a registration of the VMM loader that allocates, in createTexture()
     // and in createUdimTexture(). A test makes this point throw std::bad_alloc, before the step.
-    VmmRegistration
+    VmmRegistration,
+    // No HIP call: the place before each copy of the record of a texture to the device, in the VMM
+    // loader. A test makes this point fail, and the copy is then not queued.
+    VmmRecordUpload
 };
 
 #ifdef HIP_DEMAND_TEST_HOOKS

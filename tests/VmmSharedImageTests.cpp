@@ -141,19 +141,6 @@ class VmmSharedImageTest : public VmmLoaderTest
         return std::make_shared<TestImage>( 1024, 1024, 11, TestImage::Pattern::Tiles );
     }
 
-    // A descriptor that differs from the default one in each field that a record holds.
-    static TextureDescriptor otherDescriptor()
-    {
-        TextureDescriptor descriptor{};
-        descriptor.addressMode[0]   = hipAddressModeClamp;
-        descriptor.addressMode[1]   = hipAddressModeBorder;
-        descriptor.filterMode       = hipFilterModePoint;
-        descriptor.mipmapFilterMode = hipFilterModePoint;
-        descriptor.sRGB             = true;
-        descriptor.maxAnisotropy    = 16;
-        return descriptor;
-    }
-
     // Makes the loader with the fault state of the fixture. The loader takes the state at its creation.
     void createLoaderWithFaults( const Options& options )
     {
@@ -170,18 +157,6 @@ class VmmSharedImageTest : public VmmLoaderTest
     {
         DetachedCall waiter( [ticket]() mutable { ticket.wait(); } );
         return waiter.finished();
-    }
-
-    // The device record has the fields of the descriptor.
-    static void expectDescriptor( const DeviceTextureInfo& info, const TextureDescriptor& descriptor )
-    {
-        EXPECT_EQ( info.addressMode( 0 ), static_cast<uint32_t>( descriptor.addressMode[0] ) );
-        EXPECT_EQ( info.addressMode( 1 ), static_cast<uint32_t>( descriptor.addressMode[1] ) );
-        EXPECT_EQ( info.filterMode(), static_cast<uint32_t>( descriptor.filterMode ) );
-        EXPECT_EQ( info.mipmapFilterMode(), static_cast<uint32_t>( descriptor.mipmapFilterMode ) );
-        EXPECT_EQ( info.normalizedCoords(), descriptor.normalizedCoords );
-        EXPECT_EQ( info.maxAnisotropy(), descriptor.maxAnisotropy );
-        EXPECT_EQ( info.sRGB(), descriptor.sRGB );
     }
 
     std::shared_ptr<HipFaultState> faults_ = std::make_shared<HipFaultState>();

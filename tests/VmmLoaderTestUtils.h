@@ -398,6 +398,33 @@ inline testing::AssertionResult isEmptyRecord( const DeviceTextureInfo& info )
            << " levels, sampling word " << info.sampling << ", mip tail page " << info.mipTailPage;
 }
 
+// A descriptor that differs from the default one in each field that a device record holds, but the normalized
+// coordinates.
+inline TextureDescriptor otherDescriptor()
+{
+    TextureDescriptor descriptor{};
+    descriptor.addressMode[0]   = hipAddressModeClamp;
+    descriptor.addressMode[1]   = hipAddressModeBorder;
+    descriptor.filterMode       = hipFilterModePoint;
+    descriptor.mipmapFilterMode = hipFilterModePoint;
+    descriptor.sRGB             = true;
+    descriptor.maxAnisotropy    = 16;
+    return descriptor;
+}
+
+// The device record has the fields of the descriptor. For an image of 8-bit unsigned channels: the record of
+// another format has no sRGB bit.
+inline void expectDescriptor( const DeviceTextureInfo& info, const TextureDescriptor& descriptor )
+{
+    EXPECT_EQ( info.addressMode( 0 ), static_cast<uint32_t>( descriptor.addressMode[0] ) );
+    EXPECT_EQ( info.addressMode( 1 ), static_cast<uint32_t>( descriptor.addressMode[1] ) );
+    EXPECT_EQ( info.filterMode(), static_cast<uint32_t>( descriptor.filterMode ) );
+    EXPECT_EQ( info.mipmapFilterMode(), static_cast<uint32_t>( descriptor.mipmapFilterMode ) );
+    EXPECT_EQ( info.normalizedCoords(), descriptor.normalizedCoords );
+    EXPECT_EQ( info.maxAnisotropy(), descriptor.maxAnisotropy );
+    EXPECT_EQ( info.sRGB(), descriptor.sRGB );
+}
+
 // The fields of a record that are of its image, and not of the descriptor or of the UDIM grid of its texture: the
 // size, the texel, the tiles and the levels, the cascade level, the page of the mip tail, the first page of each
 // level, and the bit of the wide offsets. The records of two ids of one image source have them equal: the ids
