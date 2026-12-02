@@ -7,6 +7,18 @@ if(NOT DEFINED CMAKE_RUNTIME_OUTPUT_DIRECTORY)
     set(CMAKE_RUNTIME_OUTPUT_DIRECTORY "${PROJECT_BINARY_DIR}")
 endif()
 
+# The device headers that the kernels of the examples with hardware textures include. A kernel is
+# compiled again when one of them changes.
+set(HARDWARE_DEVICE_DEPS
+    ${PROJECT_SOURCE_DIR}/include/DemandLoading/DeviceContextBlock.h
+    ${PROJECT_SOURCE_DIR}/include/DemandLoading/DeviceContext.h
+    ${PROJECT_SOURCE_DIR}/include/DemandLoading/TextureSampler.h
+    ${PROJECT_SOURCE_DIR}/include/DemandLoading/TextureSampling.h
+    ${PROJECT_SOURCE_DIR}/include/DemandLoading/CubicFilter.h
+    ${PROJECT_SOURCE_DIR}/include/DemandLoading/LinearMipFootprint.h
+    ${PROJECT_SOURCE_DIR}/include/ShaderUtil/TextureUtil.h
+)
+
 # Compile HIP kernels to code objects.
 hip_add_executable(
     TARGET render_kernel
@@ -14,6 +26,7 @@ hip_add_executable(
     ARCHITECTURES ${HIP_ARCHITECTURES}
     OPTIONS -O3 --std=c++17 -DHIP_ENABLE_WARP_SYNC_BUILTINS
     INCLUDES ${PROJECT_SOURCE_DIR}/include
+    DEPENDS ${HARDWARE_DEVICE_DEPS}
 )
 
 hip_add_executable(
@@ -22,6 +35,7 @@ hip_add_executable(
     ARCHITECTURES ${HIP_ARCHITECTURES}
     OPTIONS -O3 --std=c++17 -DHIP_ENABLE_WARP_SYNC_BUILTINS
     INCLUDES ${PROJECT_SOURCE_DIR}/include
+    DEPENDS ${HARDWARE_DEVICE_DEPS}
 )
 
 hip_add_executable(
@@ -30,6 +44,7 @@ hip_add_executable(
     ARCHITECTURES ${HIP_ARCHITECTURES}
     OPTIONS -O3 --std=c++17 -DHIP_ENABLE_WARP_SYNC_BUILTINS
     INCLUDES ${PROJECT_SOURCE_DIR}/include
+    DEPENDS ${HARDWARE_DEVICE_DEPS}
 )
 
 hip_add_executable(
@@ -38,6 +53,7 @@ hip_add_executable(
     ARCHITECTURES ${HIP_ARCHITECTURES}
     OPTIONS -O3 --std=c++17 -DHIP_ENABLE_WARP_SYNC_BUILTINS
     INCLUDES ${PROJECT_SOURCE_DIR}/include
+    DEPENDS ${HARDWARE_DEVICE_DEPS}
 )
 
 hip_add_executable(
@@ -46,6 +62,7 @@ hip_add_executable(
     ARCHITECTURES ${HIP_ARCHITECTURES}
     OPTIONS -O3 --std=c++17 -DHIP_ENABLE_WARP_SYNC_BUILTINS
     INCLUDES ${PROJECT_SOURCE_DIR}/include
+    DEPENDS ${HARDWARE_DEVICE_DEPS}
 )
 
 hip_add_executable(
@@ -54,6 +71,7 @@ hip_add_executable(
     ARCHITECTURES ${HIP_ARCHITECTURES}
     OPTIONS -O3 --std=c++17 -DHIP_ENABLE_WARP_SYNC_BUILTINS
     INCLUDES ${PROJECT_SOURCE_DIR}/include
+    DEPENDS ${HARDWARE_DEVICE_DEPS}
 )
 
 # Example applications (host code only).
@@ -193,6 +211,7 @@ hip_add_executable(
     ARCHITECTURES ${HIP_ARCHITECTURES}
     OPTIONS -O3 --std=c++17 -DHIP_ENABLE_WARP_SYNC_BUILTINS
     INCLUDES ${PROJECT_SOURCE_DIR}/include
+    DEPENDS ${HARDWARE_DEVICE_DEPS}
 )
 
 add_executable(benchmark_suite benchmark_suite.cpp)
@@ -387,4 +406,12 @@ if(USE_OIIO)
     target_compile_definitions(oiio_formats_example PRIVATE __HIP_PLATFORM_AMD__ USE_OIIO)
     install(TARGETS oiio_formats_example RUNTIME DESTINATION bin)
     message(STATUS "Building OpenImageIO format example")
+
+    # Only a build with OpenImageIO has an image source for a file. With this definition, these
+    # examples read the PNG files that an earlier run wrote through hip_demand::createImageSource()
+    # (examples::openExistingImage() of example_utils.h). Without it they make their pixels again.
+    foreach(example IN ITEMS texture_loader_example tiled_render_example mega_texture_example
+                             atlas_render_example path_tracing_example)
+        target_compile_definitions(${example} PRIVATE USE_OIIO)
+    endforeach()
 endif()
