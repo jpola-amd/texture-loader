@@ -82,6 +82,7 @@ class TestImage : public ImageSource
 
     void open( TextureInfo* info ) override
     {
+        ++numOpens_;
         open_ = true;
         if( info )
             *info = info_;
@@ -89,6 +90,8 @@ class TestImage : public ImageSource
     void               close() override { open_ = false; }
     bool               isOpen() const override { return open_; }
     const TextureInfo& getInfo() const override { return info_; }
+    // The calls of open().
+    uint32_t numOpens() const { return numOpens_; }
 
     bool readMipLevel( char* dest, unsigned int mipLevel, unsigned int width, unsigned int height, hipStream_t ) override
     {
@@ -164,6 +167,10 @@ class TestImage : public ImageSource
     unsigned long long getNumBytesRead() const override { return numBytesRead_; }
     double             getTotalReadTime() const override { return 0.0; }
 
+  protected:
+    // For an image whose open() does not come to TestImage::open().
+    void countOpen() { ++numOpens_; }
+
   private:
     void fillNoise( char* dest, uint32_t mipLevel, uint32_t x0, uint32_t y0, uint32_t width, uint32_t height, uint32_t pitchTexels )
     {
@@ -182,6 +189,7 @@ class TestImage : public ImageSource
     Pattern                         pattern_ = Pattern::Uniform;
     uint8_t                         value_   = 0;
     bool                            open_    = false;
+    std::atomic<uint32_t>           numOpens_{ 0 };
     std::atomic<unsigned long long> numTilesRead_{ 0 };
     std::atomic<unsigned long long> numBytesRead_{ 0 };
     mutable std::mutex              mutex_;
@@ -228,18 +236,21 @@ class FailingOpenImage : public TestImage
 
     void open( TextureInfo* info ) override
     {
-        ++numOpens_;
         switch( failure_ )
         {
             case Failure::Throws:
+                countOpen();
                 throw std::runtime_error( "the image of the test does not open" );
             case Failure::ThrowsNoStdException:
+                countOpen();
                 throw 42;
             case Failure::StaysClosed:
+                countOpen();
                 if( info )
                     *info = TestImage::getInfo();
                 return;
             case Failure::InfoNotValid:
+                // TestImage::open() counts the call.
                 TestImage::open( info );
                 if( info )
                     info->isValid = false;
@@ -254,12 +265,10 @@ class FailingOpenImage : public TestImage
         return TestImage::getInfo();
     }
 
-    uint32_t numOpens() const { return numOpens_; }
     uint32_t numGetInfos() const { return numGetInfos_; }
 
   private:
     Failure                       failure_;
-    std::atomic<uint32_t>         numOpens_{ 0 };
     mutable std::atomic<uint32_t> numGetInfos_{ 0 };
 };
 

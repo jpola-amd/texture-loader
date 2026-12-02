@@ -404,6 +404,56 @@ TEST_F( VmmPassFailureTest, ARequestThatFailsAfterAFailedOpenDoesNotOpenTheImage
     EXPECT_EQ( countLines( logged, "vmm loader: resource " + std::to_string( resource ) ), 1u ) << logged;
 }
 
+// The levels of an image get their pages one time. Here the request for the record of a texture fails after that
+// step: the retirement of its upload buffer fails. The next launch requests the record again. That request builds
+// the record from the layout of the image: it takes no new page, and it does not open the image again.
+// Before, the second request gave the levels new pages, and the pages of the first request were lost.
+TEST_F( VmmPassFailureTest, ARecordUploadThatFailsKeepsTheAddressesOfTheImage )
+{
+    createLoaderWithFaults( defaultOptions() );
+    ASSERT_NE( impl_, nullptr );
+    // 22 pages: 16, 4 and 1 tiles of the levels 0 to 2, and the mip tail.
+    const auto     image    = std::make_shared<TestImage>( 1024, 1024, 11, TestImage::Pattern::Tiles );
+    const uint32_t texture  = loader_->createTexture( image, TextureDescriptor{} );
+    const uint32_t resource = textureInfoResourceId( texture );
+
+    faults_->fail( HipOperation::VmmRetireUpload, hipErrorOutOfMemory );
+    Ticket ticket = pass( { resource } );
+    EXPECT_EQ( failedRetirements(), 1u );
+    EXPECT_EQ( ticket.numTasksTotal(), 1 );
+    EXPECT_EQ( ticket.numTasksRemaining(), 0 );
+    EXPECT_FALSE( isResourceResident( resource ) ) << "the request failed after the levels got their pages";
+    EXPECT_EQ( failedRequests(), 1u );
+    EXPECT_EQ( image->numOpens(), 1u );
+
+    // The next launch requests the record again, and it becomes resident, with the pages of the first request.
+    ticket = pass( { resource } );
+    EXPECT_EQ( ticket.numTasksTotal(), 1 );
+    EXPECT_EQ( ticket.numTasksRemaining(), 0 );
+    EXPECT_TRUE( isResourceResident( resource ) );
+    const DeviceTextureInfo info = readTextureInfo( texture );
+    EXPECT_TRUE( info.isLoaded() );
+    EXPECT_FALSE( info.isEmpty() );
+    EXPECT_EQ( info.getMipLevel( 0 ).startPage, 0u ) << "the second request gave the levels new pages";
+    EXPECT_EQ( info.getMipLevel( 1 ).startPage, 16u );
+    EXPECT_EQ( info.getMipLevel( 2 ).startPage, 20u );
+    EXPECT_EQ( info.mipTailPage, 21u );
+    EXPECT_EQ( image->numOpens(), 1u ) << "the second request opened the image again";
+    EXPECT_EQ( failedRequests(), 1u );
+
+    // No address was lost: the next image starts right after the 22 pages of this one.
+    const DeviceTextureInfo next = loadTextureInfo( loader_->createTexture( tilesImage(), TextureDescriptor{} ) );
+    EXPECT_EQ( next.getMipLevel( 0 ).startPage, 22u );
+
+    // A page of the first image is its tile.
+    const uint32_t page = tilePageId( info, 1, 1, 0 );
+    ticket              = pass( { pageResourceId( page ) } );
+    EXPECT_EQ( ticket.numTasksTotal(), 1 );
+    EXPECT_TRUE( isResident( page ) );
+    EXPECT_EQ( readPage( page, 4 ), TestImage::tileMarker( 1, 1, 0 ) );
+    EXPECT_EQ( image->getNumTilesRead(), 1u );
+}
+
 // Here a request fails, and the retirement of its buffer fails during the unwinding, in the destructor of the
 // buffer. The destructor throws nothing: the process lives, and the ticket completes. The request has the count
 // of its first failure only.

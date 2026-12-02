@@ -10,6 +10,7 @@
 #include "RequestProcessor.h"
 #include <DemandLoading/VmmDeviceContext.h>
 #include <ImageSource/ImageSource.h>
+#include <ImageSource/TextureInfo.h>
 #include <atomic>
 #include <cassert>
 #include <cstdint>
@@ -24,6 +25,9 @@
 
 namespace hip_demand::vmm {
 
+class DemandTextureImpl;
+struct ImageRecord;
+
 struct Resource
 {
     enum class Type
@@ -34,19 +38,20 @@ struct Resource
         Cascade
     };
 
+    // A tile and a mip tail are pages of an image. They name no texture: each texture of the image has them.
     struct Tile
     {
-        uint32_t textureId = 0;
-        uint32_t mipLevel  = 0;
-        uint32_t tileX     = 0;
-        uint32_t tileY     = 0;
-        uint32_t pageId    = 0;
+        ImageRecord* image    = nullptr;
+        uint32_t     mipLevel = 0;
+        uint32_t     tileX    = 0;
+        uint32_t     tileY    = 0;
+        uint32_t     pageId   = 0;
     };
 
     struct MipTail
     {
-        uint32_t textureId = 0;
-        uint32_t pageId    = 0;
+        ImageRecord* image  = nullptr;
+        uint32_t     pageId = 0;
     };
 
     // A request for the texture to get pages down to the given mip level; see DeviceTextureInfo::cascadeLevel.
@@ -106,6 +111,50 @@ struct ResourceBits
     uint32_t bitCount() const { return residence.bitCount(); }
 };
 
+/// The host record of one image. It has what does not depend on the descriptor of a texture: the image source and
+/// its open, and the place of the image in the virtual pages. A texture points to its image record.
+struct ImageRecord : NonCopyble
+{
+    enum class OpenState
+    {
+        NotOpened,
+        Open,
+        Failed
+    };
+
+    explicit ImageRecord( std::shared_ptr<ImageSource> imageSource )
+        : source( std::move( imageSource ) )
+    {
+    }
+
+    // The reference of the loader to the image source. A texture holds none of its own.
+    const std::shared_ptr<ImageSource> source;
+
+    // The open of the image: DemandTextureLoaderImpl::openImage(). The loader opens an image one time, and the
+    // result is for good. openMutex guards the three members after it, and a worker holds it during open() of the
+    // source. It is held during no HIP call. openState is atomic too: getStatistics() reads it with no lock.
+    std::mutex             openMutex;
+    std::atomic<OpenState> openState{ OpenState::NotOpened };
+    TextureInfo            info{};     // Of an image that is open: what open() gave.
+    std::string            openError;  // Of an image that did not open: why.
+
+    // What the device knows of the image: the size, the texel, the tiles and the levels, the first page of each
+    // level, the page of the mip tail, the cascade level, and the bit of the wide offsets. It has no field of a
+    // descriptor and no field of a UDIM grid. Its loaded bit says that the levels have their pages. The levels get
+    // them one time, and they keep them until the loader is destroyed.
+    // Guarded by DemandTextureLoaderImpl::metadataMutex_.
+    DeviceTextureInfo layout{};
+
+    // The textures of the image, in the order of their registration. texturesMutex guards the list. It is held
+    // for a change or a copy of the list only: during no HIP call, no call of an image source and no log line.
+    std::mutex                      texturesMutex;
+    std::vector<DemandTextureImpl*> textures;
+
+    // For unloadPendingTextures() only, which sets the mark and takes it away in one call: the pages of the image
+    // go in this unload. Guarded by DemandTextureLoaderImpl::mutex_.
+    bool unloadMarked = false;
+};
+
 class DemandTextureImpl : NonCopyble
 {
   public:
@@ -120,23 +169,28 @@ class DemandTextureImpl : NonCopyble
         bool isUdim() const { return startTexture != INVALID_TEXTURE; }
     };
 
-    DemandTextureImpl( uint32_t textureId, std::shared_ptr<ImageSource> imageSource, const TextureDescriptor& textureDescriptor )
+    DemandTextureImpl( uint32_t textureId, ImageRecord* imageRecord, const TextureDescriptor& textureDescriptor )
         : id( textureId )
-        , image( std::move( imageSource ) )
+        , image( imageRecord )
         , descriptor( textureDescriptor )
     {
     }
     // An empty cell of a UDIM grid: the texture has no image.
     bool isEmpty() const { return image == nullptr; }
 
-    uint32_t                     id = INVALID_TEXTURE;
-    std::shared_ptr<ImageSource> image{};
+    uint32_t id = INVALID_TEXTURE;
+    // The record of the image of the texture. Null for an empty cell of a UDIM grid.
+    ImageRecord* const image = nullptr;
+    // The owner of the image record: each texture has an image record of its own.
+    std::unique_ptr<ImageRecord> ownedImage{};
     TextureDescriptor            descriptor{};
-    DeviceTextureInfo            info{};
-    UdimGrid                     udim{};
-    // The image did not open: see DemandTextureLoaderImpl::openImage(). Set one time, for good. The texture is then
-    // loaded and empty, as an empty cell is, and the loader does not open its image again.
-    std::atomic<bool> openFailed{ false };
+    // The host copy of the device record of the texture: the layout of its image, with the fields of its
+    // descriptor and of its UDIM grid. Its loaded bit says that the record was built. Guarded by
+    // DemandTextureLoaderImpl::metadataMutex_.
+    DeviceTextureInfo info{};
+    UdimGrid          udim{};
+    // The log has the line of this texture for an image that did not open. Set one time.
+    std::atomic<bool> openFailureReported{ false };
 };
 
 /// The implementation of the VMM backend: tiles in virtual memory. hip_demand::DemandTextureLoader holds it behind
@@ -342,16 +396,19 @@ class DemandTextureLoaderImpl final : public internal::LoaderAccess::Impl, NonCo
     std::shared_ptr<TicketImpl> lastPassTicket();
 
   private:
+    // The pages of one level of an image, or the page of its mip tail.
     struct PageRange
     {
-        uint32_t           startPage = INVALID_PAGE;
-        uint32_t           level     = 0;
-        DemandTextureImpl* texture   = nullptr;
+        uint32_t     startPage = INVALID_PAGE;
+        uint32_t     level     = 0;
+        ImageRecord* image     = nullptr;
     };
 
     Resource           decodeResource( uint32_t resourceId ) const;
     DemandTextureImpl& getTexture( uint32_t textureId );
     DeviceTextureInfo  textureInfo( const DemandTextureImpl& texture ) const;
+    // A copy of the layout of an image.
+    DeviceTextureInfo  imageLayout( const ImageRecord& image ) const;
     void          setUdimFields( DeviceTextureInfo& info, const DemandTextureImpl::UdimGrid& udim ) const;
     void          clearEvictedPages( hipStream_t stream );
     void          releaseEvictedPages( uint32_t reusablePageCount );
@@ -365,25 +422,40 @@ class DemandTextureLoaderImpl final : public internal::LoaderAccess::Impl, NonCo
     void          failPass( Ticket& ticket, uint32_t requestCount, const char* message ) noexcept;
     // Leaves a request, by an exception, when the loader is aborted. Called before each HIP call of a request.
     void          throwIfAborted() const;
-    // Runs a read of an image source. One that fails or throws is counted, and logged for the first of its texture.
+    // Runs a read of an image source. One that fails or throws is counted one time, and logged one time for each
+    // texture of the image.
     template <class Read>
-    bool readOrReport( uint32_t textureId, const char* what, Read&& read );
+    bool readOrReport( ImageRecord& image, const char* what, Read&& read );
+    void reportFailedRead( const std::vector<uint32_t>& textureIds, const std::string& text );
     // Claims a resource for loading; false when it is resident or being loaded. endLoading() gives it back.
     bool          beginLoading( uint32_t resourceId );
     void          endLoading( uint32_t resourceId, bool resident );
     void          preloadTextures( hipStream_t stream, uint32_t firstTexture, uint32_t endTexture );
     void          unloadPendingTextures( hipStream_t stream );
     void          publishResources( hipStream_t stream, const HostSpan<uint32_t>& resourceIds, uint32_t count );
-    // Loads the record of a texture: it opens the image, gives the levels their pages and uploads the record. A
-    // texture with no image, and one whose image does not open, gets the record of an empty texture.
+    // Loads the record of a texture: it opens the image when no request opened it before, gives the levels of the
+    // image their pages when they have none, and uploads the record. A texture with no image, and one whose image
+    // does not open, gets the record of an empty texture.
     void          processTextureInfo( hipStream_t stream, DemandTextureImpl& texture );
-    // Opens the image of a texture and examines its info. False for an image that does not open. The first time it
-    // logs the failure and sets DemandTextureImpl::openFailed. Later calls do not open the image again.
-    bool          openImage( DemandTextureImpl& texture, TextureInfo& image );
+    // Opens an image and examines its info, one time for the image. True for an image that is open: info then has
+    // what open() gave. False for an image that did not open: error then says why. A later call makes no call of
+    // the image source and gives the result of the first one.
+    bool          openImage( ImageRecord& image, TextureInfo& info, std::string& error );
+    // Computes the layout of an image that is open, and gives its levels their pages. With metadataMutex_ held.
+    void          buildLayout( ImageRecord& image, TextureInfo info );
+    // The device record of a texture: the layout of its image, and the fields of its descriptor and of its UDIM
+    // grid. The record of an empty texture for a texture with no image and for an image with no layout. With
+    // metadataMutex_ held.
+    DeviceTextureInfo buildRecord( const DemandTextureImpl& texture ) const;
+    // Builds the record of a texture, stores it in the texture, and queues its copy to the device from the buffer.
+    // With metadataMutex_ held: the copies of one record are then on the stream in the order of the lock.
+    void          queueRecord( hipStream_t stream, DemandTextureImpl& texture, HostSpan<DeviceTextureInfo> buffer );
     bool          processTile( hipStream_t stream, const Resource::Tile& tile );
-    void          processMipTail( hipStream_t stream, const DemandTextureImpl& texture, uint32_t pageId );
+    void          processMipTail( hipStream_t stream, ImageRecord& image, uint32_t pageId );
     void          processCascade( hipStream_t stream, const Resource::Cascade& cascade );
-    void          assignLevelPages( DemandTextureImpl& texture, uint32_t firstLevel, uint32_t endLevel );
+    // Gives the levels firstLevel to endLevel of a layout their pages. The layout is that of the image, or a
+    // layout that becomes it.
+    void          assignLevelPages( ImageRecord& image, DeviceTextureInfo& layout, uint32_t firstLevel, uint32_t endLevel );
     void          addTransferredBytes( size_t bytes );
 
     mutable std::mutex mutex_;
@@ -414,13 +486,14 @@ class DemandTextureLoaderImpl final : public internal::LoaderAccess::Impl, NonCo
         bool                  unknownIdReported = false;
     } unload_{};
 
-    // Guards the layout of textures over the virtual pages: pageTable_.textureTiles.nextAvailablePage (the page
-    // allocator), pageRanges_, and DemandTextureImpl::info of every texture, which encodes that layout for the device.
+    // Guards the layout of the images over the virtual pages: pageTable_.textureTiles.nextAvailablePage (the page
+    // allocator), pageRanges_, ImageRecord::layout of every image, and DemandTextureImpl::info of every texture,
+    // which encodes that layout for the device. A copy of a record to the device is queued with this lock held.
     // resourceTable_ is fixed at construction and needs no lock.
     mutable std::mutex metadataMutex_;
     ResourceTable      resourceTable_{};
     PageTable          pageTable_{};
-    // Levels get their pages from one growing range, when their texture's metadata is loaded or when the texture is
+    // Levels get their pages from one growing range, when the layout of their image is built or when the image is
     // extended to finer levels (processCascade), so the list is ordered by startPage, which decodeResource() relies on.
     std::vector<PageRange> pageRanges_{};
 
