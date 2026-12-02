@@ -438,6 +438,14 @@ A registration:
   texture, or in `launchPrepare()` with `VmmOptions::preloadTextures`. A source that does not open then makes the
   texture empty: a device lookup returns zero and `true`, and no launch requests the texture again. The loader logs
   the failure one time for the texture, and `Statistics::numFailedOpens` counts the texture.
+- With `Backend::Vmm` each call of `createTexture()` returns a new id, also for the same image source. The ids of
+  one image source share the image: the loader opens the image one time, and it reads, copies and maps each tile
+  and the mip tail one time. A tile that one id loaded is resident for the other. Each id samples with its own
+  descriptor. The same image source is the same `ImageSource` object: `getHash()` has no part, and a wrapper
+  around a source is another image source. `unloadTexture()` of one id frees the memory of both ids, and the
+  other id requests it again.
+- With `Backend::HardwareTextures` the same source object, or a source with the same nonzero `getHash()`, gets
+  the id of the first call, and that texture keeps its descriptor.
 - `std::bad_alloc` leaves each function as it is.
 
 A launch and its request pass:
@@ -453,7 +461,8 @@ A launch and its request pass:
 - A read that the image source failed does not throw, with each backend. What failed is resident and reads as
   zero, and `Statistics::numFailedReads` counts it. The loader logs it one time for the texture, at the level
   `Warn`. No launch requests it again, so the launches of a client come to their end.
-  - With `Backend::Vmm`, what failed is a tile or a mip tail.
+  - With `Backend::Vmm`, what failed is a tile or a mip tail. A tile or a mip tail that the ids of one image
+    source share is one read: it counts 1, and the log has one line for each of these ids.
   - With `Backend::HardwareTextures`, it is the whole texture: the loader gives it one texel of zero in place of
     the image. Each lookup then returns `(0, 0, 0, 0)` and `true`. A read fails when `readMipLevel()` returns
     false, or when a call of the image source in the load throws an exception of each type. A read that fails
