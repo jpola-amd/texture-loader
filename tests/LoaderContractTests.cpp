@@ -38,6 +38,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <memory>
+#include <new>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -85,6 +86,18 @@ class ContractImage : public ImageSource
     // The calls of open().
     uint32_t opens() const { return opens_; }
 
+    // A switch of the test for the reads of the image, readMipLevel() and readTile(). While it is on, each read
+    // fails: it returns false, or it throws std::bad_alloc. A loader takes both as a read that failed.
+    enum class ReadFailure
+    {
+        None,
+        ReturnsFalse,
+        ThrowsBadAlloc
+    };
+    void failReads( ReadFailure failure ) { readFailure_ = failure; }
+    // The reads that failed.
+    uint32_t failedReads() const { return failedReads_; }
+
     void open( TextureInfo* info ) override
     {
         ++opens_;
@@ -100,6 +113,8 @@ class ContractImage : public ImageSource
 
     bool readMipLevel( char* dest, unsigned int mipLevel, unsigned int width, unsigned int height, hipStream_t ) override
     {
+        if( readFails() )
+            return false;
         if( mipLevel >= info_.numMipLevels || width != levelWidth( mipLevel ) || height != levelHeight( mipLevel ) )
             return false;
         for( uint32_t y = 0; y < height; ++y )
@@ -118,6 +133,8 @@ class ContractImage : public ImageSource
     // The texels of the tile that are in the level. A texel past the edge of the level gets 0xEE: no lookup reads it.
     bool readTile( char* dest, unsigned int mipLevel, const Tile& tile, hipStream_t ) override
     {
+        if( readFails() )
+            return false;
         if( mipLevel >= info_.numMipLevels )
             return false;
         for( uint32_t row = 0; row < tile.height; ++row )
@@ -145,13 +162,27 @@ class ContractImage : public ImageSource
     uint32_t tileReads() const { return tileReads_; }
 
   private:
-    TextureInfo           info_{};
-    uint32_t              seed_ = 0;
-    std::atomic<bool>     open_{ false };
-    std::atomic<bool>     failOpen_{ false };
-    std::atomic<uint32_t> opens_{ 0 };
-    std::atomic<uint32_t> wholeLevelZeroReads_{ 0 };
-    std::atomic<uint32_t> tileReads_{ 0 };
+    // True when the switch of the reads is on. It throws for the form of the switch that throws.
+    bool readFails()
+    {
+        const ReadFailure failure = readFailure_;
+        if( failure == ReadFailure::None )
+            return false;
+        ++failedReads_;
+        if( failure == ReadFailure::ThrowsBadAlloc )
+            throw std::bad_alloc();
+        return true;
+    }
+
+    TextureInfo              info_{};
+    uint32_t                 seed_ = 0;
+    std::atomic<bool>        open_{ false };
+    std::atomic<bool>        failOpen_{ false };
+    std::atomic<ReadFailure> readFailure_{ ReadFailure::None };
+    std::atomic<uint32_t>    opens_{ 0 };
+    std::atomic<uint32_t>    failedReads_{ 0 };
+    std::atomic<uint32_t>    wholeLevelZeroReads_{ 0 };
+    std::atomic<uint32_t>    tileReads_{ 0 };
 };
 
 // The hook of the library for the loaders that this thread makes while the object lives.
@@ -922,6 +953,98 @@ TEST_P( LoaderContractTest, AnImageThatDoesNotOpenThrowsOrMakesTheTextureEmpty )
         EXPECT_EQ( closed->opens(), 1u );
     }
     ASSERT_NO_FATAL_FAILURE( endOf( client ) );
+}
+
+// processRequests(): "A read that the image source failed. What failed is resident and reads as zero. See
+// Statistics::numFailedReads." One rule for both backends, and one body:
+//  - The pass and the wait for its ticket throw nothing, and the failure is no failed request.
+//  - The launches of a client that go on until a launch requests nothing come to their end.
+//  - Each lookup of the texture is zero and says "resident".
+//  - The log has one line for the texture, at the level Warn.
+//  - Statistics::numFailedReads counts what failed: the texture (hardware textures), or the tiles and the mip tail
+//    that the lookups read (VMM).
+// A read fails when it returns false, and when it throws: the test has the form that throws std::bad_alloc. The body
+// runs one time for each form, each with a loader of its own.
+// The loader goes on: the next image has its texels beside the texture that reads as zero. unloadTexture() frees
+// what reads as zero, and a later request reads the image again: with reads that pass, the texture has its texels.
+TEST_P( LoaderContractTest, AReadThatFailsMakesTheTextureResidentAndZero )
+{
+    const Backend backend = GetParam();
+    for( const ContractImage::ReadFailure form : { ContractImage::ReadFailure::ReturnsFalse, ContractImage::ReadFailure::ThrowsBadAlloc } )
+    {
+        SCOPED_TRACE( form == ContractImage::ReadFailure::ReturnsFalse ? "a read returns false" : "a read throws std::bad_alloc" );
+        Client& client = makeClient( optionsOf( backend ) );
+        ASSERT_NE( client.loader, nullptr );
+        DemandTextureLoader& loader  = *client.loader;
+        const auto           failing = std::make_shared<ContractImage>( 256, 256, 151 );
+        const auto           image   = std::make_shared<ContractImage>( 256, 256, 152 );
+        uint32_t             id      = InvalidTextureId;
+        ASSERT_NO_THROW( id = loader.createTexture( failing, pointDescriptor() ) );
+        ASSERT_EQ( id, 0u );
+        failing->failReads( form );
+        const std::vector<ContractLookup> lookupsOfZero = texelCenters( 0, *failing );
+        const Range                       allOfZero{ 0, lookupsOfZero.size() };
+
+        // The launches of a client that go on until a launch requests nothing. The loop has a limit: with the rule
+        // of before, each launch of the hardware backend requested the texture again, and the loop did not end.
+        // launch() fails the test when processRequests() or the wait for the ticket throws.
+        LoaderLogCapture log( LogLevel::Warn );
+        std::vector<int> requests;
+        Launch           last;
+        for( int i = 0; i < MaxLaunches; ++i )
+        {
+            ASSERT_NO_FATAL_FAILURE( launch( client, lookupsOfZero, last ) );
+            requests.push_back( last.ticket.numTasksTotal() );
+            if( requests.back() == 0 )
+                break;
+        }
+        const std::string text = log.stop();
+        EXPECT_GT( requests.front(), 0 ) << "the first launch requests the texture";
+        EXPECT_EQ( requests.back(), 0 ) << "a launch still requests the texture after " << requests.size() << " launches";
+        EXPECT_LT( requests.size(), static_cast<size_t>( MaxLaunches ) );
+        EXPECT_TRUE( areZeroAndResident( last.samples, allOfZero ) );
+        EXPECT_EQ( countLines( text, "could not be read and reads as zero" ), 1u ) << text;
+        EXPECT_EQ( countLines( text, "texture 0" ), 1u ) << text;
+
+        // What failed counts in numFailedReads, and in no other field of a failure.
+        // Hardware textures: 1, the texture. VMM: 6, what the lookups read: the 4 tiles of level 0, the tile of
+        // level 1, and the mip tail.
+        const size_t failedReads = backend == Backend::HardwareTextures ? 1u : 6u;
+        Statistics   statistics  = loader.getStatistics();
+        EXPECT_EQ( statistics.numFailedReads, failedReads );
+        EXPECT_EQ( statistics.numFailedOpens, 0u );
+        EXPECT_EQ( statistics.numFailedRequests, 0u );
+        EXPECT_GT( failing->failedReads(), 0u );
+
+        // The loader goes on: the next image gets the next id and has its texels. The first texture stays zero
+        // beside it, and no launch requests it: the loader does not read its image again.
+        const uint32_t readsThatFailed = failing->failedReads();
+        ASSERT_NO_FATAL_FAILURE( registerAndLoad( client, image, 1 ) );
+        std::vector<ContractLookup> lookups;
+        const Range                 ofTheFailedImage = append( lookups, lookupsOfZero );
+        const Range                 ofTheImage       = append( lookups, texelCenters( 1, *image ) );
+        Launch                      both;
+        ASSERT_NO_FATAL_FAILURE( launch( client, lookups, both ) );
+        EXPECT_TRUE( areZeroAndResident( both.samples, ofTheFailedImage ) );
+        EXPECT_TRUE( haveTheTexelsOf( *image, both.samples, lookups, ofTheImage ) );
+        EXPECT_EQ( both.ticket.numTasksTotal(), 0 );
+        EXPECT_EQ( failing->failedReads(), readsThatFailed ) << "the loader read the image again";
+        EXPECT_EQ( loader.getStatistics().numFailedReads, failedReads );
+
+        // unloadTexture() frees what reads as zero. The reads pass now: the next launches request the texture
+        // again, the loader reads the image again, and the texture has the texels of its image.
+        failing->failReads( ContractImage::ReadFailure::None );
+        loader.unloadTexture( 0 );
+        Launch reloaded;
+        ASSERT_NO_FATAL_FAILURE( loadUntilResident( client, lookups, reloaded ) );
+        EXPECT_TRUE( haveTheTexelsOf( *failing, reloaded.samples, lookups, ofTheFailedImage ) );
+        EXPECT_TRUE( haveTheTexelsOf( *image, reloaded.samples, lookups, ofTheImage ) );
+        statistics = loader.getStatistics();
+        EXPECT_EQ( statistics.numFailedReads, failedReads ) << "a read that passes adds no count";
+        EXPECT_EQ( statistics.numFailedRequests, 0u );
+        EXPECT_EQ( statistics.numTextures, 2u );
+        ASSERT_NO_FATAL_FAILURE( endOf( client ) );
+    }
 }
 
 // unloadTexture(): "The texture stays registered and keeps its id. A launch that samples it requests it again." "The
