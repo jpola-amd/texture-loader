@@ -182,10 +182,9 @@ struct Statistics
     /// VMM: the textures whose image did not open. Such a texture is no failed request, and
     /// no launch requests it again.
     size_t numFailedOpens = 0;
-    /// Reads that the image source failed.
-    /// VMM: tiles and mip tails. What failed is resident and reads as zero.
-    /// Hardware textures: 0. The loader does not count a failed read. The texture is not
-    /// resident, and the log of the loader has the failure one time for the texture.
+    /// Reads that the image source failed. What failed is resident and reads as zero.
+    /// VMM: tiles and mip tails. Hardware textures: textures, 1 for each load of a texture whose
+    /// read failed. The log of the loader has the failure one time for each texture.
     size_t numFailedReads = 0;
     /// Requests that a thread of the loader left with another error: a HIP error or a limit.
     /// Such a request is not resident. The next launch requests it again, and it counts again.
@@ -387,10 +386,8 @@ class DemandTextureLoader
     /// textures: the pass evicts on that thread, and it can load a texture on that thread, so an
     /// error of the eviction or of that load throws too.
     /// Two failures do not make the call throw:
-    ///  - A read that the image source failed. VMM: what failed is resident and reads as zero.
-    ///    See Statistics::numFailedReads. Hardware textures: the texture is not resident, the
-    ///    loader logs the failure one time for the texture, and the next launch requests it
-    ///    again.
+    ///  - A read that the image source failed. What failed is resident and reads as zero.
+    ///    See Statistics::numFailedReads.
     ///  - An error on a thread of the loader. It goes to the log of the loader one time for each
     ///    texture, and into Statistics::numFailedRequests. The request is not resident, and
     ///    the next launch requests it again.
@@ -407,7 +404,8 @@ class DemandTextureLoader
     /// Frees the memory of one texture: the pixels (hardware textures), or the tiles and the mip
     /// tail (VMM). The memory is free at the latest after the next launchPrepare(). The texture
     /// stays registered and keeps its id. A launch that samples it requests it again.
-    /// Hardware textures: the call frees the memory, with HIP calls.
+    /// Hardware textures: the call frees the memory, with HIP calls. A texture that reads as
+    /// zero after a read that failed is freed too, and the next request reads its image again.
     /// VMM: the call makes no HIP call. The next launchPrepare() clears the residence on the
     /// device and frees the memory. While a ticket is not complete, the unload waits for a later
     /// launchPrepare(). The metadata of the texture stays loaded.

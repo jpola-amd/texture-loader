@@ -66,7 +66,9 @@ std::string hipFailureText(const char* where, const char* step, hipError_t error
 
 // Build the device sampler record for a resident texture. Whole textures are one load unit,
 // so the tiling fields stay zero and the mip tail starts at level 0.
-TextureSampler makeSampler(const TextureMetadata& info) {
+// width and height are those of the texture object. They are the size of the image, but for an
+// image whose read failed: its texture object has 1 x 1 texels, and info keeps the size of the image.
+TextureSampler makeSampler(const TextureMetadata& info, unsigned int width, unsigned int height) {
     TextureSampler sampler{};
     sampler.texture = (TextureObject)info.texObj;
     sampler.desc.isInitialized = 1;
@@ -78,8 +80,8 @@ TextureSampler makeSampler(const TextureMetadata& info) {
     // object has no anisotropic filter, and no lookup of TextureSampling.h reads this field: a
     // client reads it, and gives it to tex2DGradLinearMip().
     sampler.desc.maxAnisotropy = info.desc.maxAnisotropy;
-    sampler.width = static_cast<unsigned int>(info.width);
-    sampler.height = static_cast<unsigned int>(info.height);
+    sampler.width = width;
+    sampler.height = height;
     sampler.mipTailFirstLevel = 0;
     sampler.filterMode = static_cast<unsigned int>(info.desc.filterMode);
     return sampler;
@@ -750,7 +752,7 @@ void DemandTextureLoaderImpl::processRequestsHost(uint32_t requestCount, const u
     // has no handler, and an exception that leaves a task ends the process. So the task catches
     // each type of exception, counts the failure and logs it one time for the texture. The pass
     // waits for the pool, and then returns its complete ticket. A read that the image source
-    // failed does not come here: loadTexture() returns false for it.
+    // failed does not come here: loadTexture() makes the texture resident with zeros for it.
     const auto loadOnLoaderThread = [this, &loaded](uint32_t texId) {
         try {
             if (loadTexture(texId)) {
@@ -815,10 +817,13 @@ void DemandTextureLoaderImpl::reportLoadFailureLocked(uint32_t texId, const char
 
 // Loads one texture and makes it resident. Returns true when the call made the texture resident.
 // Returns false when the call had nothing to do: after abort(), for a texture that is resident, and
-// for a texture that another thread loads now. It also returns false when the image source failed
-// the read: the texture stays not resident, and the loader logs that one time for the texture.
-// Throws std::runtime_error for a HIP error. The texture is then not resident and holds no device
-// memory that the loader does not know, so a later call can load it.
+// for a texture that another thread loads now.
+// A read of the image that fails makes the texture resident too, with one texel of zero in place of
+// the image: the call returns true, counts the failed read and logs it one time for the texture.
+// Throws std::runtime_error for a HIP error, also for a HIP error of the texture of zeros. The
+// texture is then not resident and holds no device memory that the loader does not know, so a
+// later call can load it.
+// Throws std::bad_alloc for an allocation of the loader that fails. That is no failed read.
 bool DemandTextureLoaderImpl::loadTexture(uint32_t texId) {
     // Early exit if aborted
     if (aborted_.load(std::memory_order_acquire)) {
@@ -877,20 +882,37 @@ bool DemandTextureLoaderImpl::loadTexture(uint32_t texId) {
 
     // Read each ImageSource using its native pixel width before expanding to
     // the upload representation. FLOAT RGBA sources require 16 bytes per pixel.
+    //
+    // A read that fails does not end the load: the texture gets one texel of zero in place of its
+    // image, and it becomes resident (see "The read of the image failed" below). A read that fails
+    // is one of these: a call of the image source returns false or throws an exception of each
+    // type, also std::bad_alloc; the image has a size or a format that the loader does not take;
+    // a file cannot be read. An allocation of the loader that fails is no failed read: its
+    // std::bad_alloc leaves the load. readImageSource() catches the exceptions of the image
+    // source, so a std::bad_alloc that comes to the handlers of this function is of the loader.
     internal::ImageData image;
+    bool readFailed = false;
+    // Why the read failed, for the log line and for the text of an exception.
+    std::string readFailure;
     try {
         bool loaded = false;
+        // The text of an exception of the image source.
+        std::string sourceFailure;
         if (imageSource) {
-            loaded = internal::readImageSource(*imageSource, image);
+            hipCalls_.registrationCheckpoint(HipOperation::LoadAllocation);
+            loaded = internal::readImageSource(*imageSource, image, 0, &sourceFailure);
         } else if (!filename.empty()) {
 #ifdef USE_OIIO
             try {
                 std::unique_ptr<ImageSource> source = createImageSource(filename);
                 if (source) {
-                    loaded = internal::readImageSource(*source, image);
+                    hipCalls_.registrationCheckpoint(HipOperation::LoadAllocation);
+                    loaded = internal::readImageSource(*source, image, 0, &sourceFailure);
                     if (loaded)
                         imageSource = std::move(source);
                 }
+            } catch (const std::bad_alloc&) {
+                throw;
             } catch (...) {
                 loaded = false;
             }
@@ -931,36 +953,46 @@ bool DemandTextureLoaderImpl::loadTexture(uint32_t texId) {
             loaded = true;
         }
         if (!loaded) {
-            lock.lock();
-            reportLoadFailureLocked(texId, "the read of the image failed");
-            return false;
+            readFailed = true;
+            readFailure = "the read of the image failed";
+            if (!sourceFailure.empty())
+                readFailure += ": " + sourceFailure;
         }
+    } catch (const std::bad_alloc&) {
+        // An allocation of the loader failed. That is no failed read: the exception leaves the
+        // load. The load made nothing on the device yet.
+        throw;
     } catch (const std::exception& e) {
-        lock.lock();
-        reportLoadFailureLocked(texId, (std::string("the read of the image failed: ") + e.what()).c_str());
-        return false;
+        readFailed = true;
+        readFailure = std::string("the read of the image failed: ") + e.what();
     } catch (...) {
-        lock.lock();
-        reportLoadFailureLocked(texId, "the read of the image failed with an exception that is no std::exception");
-        return false;
+        readFailed = true;
+        readFailure = "the read of the image failed with an exception that is no std::exception";
     }
-
-    if (desc.sRGB)
-        internal::linearizeFloatSRGB(image);
-    const int width = static_cast<int>(image.width);
-    const int height = static_cast<int>(image.height);
-    const hipChannelFormatDesc channelDesc = image.channelDesc();
-    const size_t rowBytes = image.rowBytes();
 
     hipError_t err = hipSuccess;
     bool success = false;
     // The HIP call that failed, for the text of the exception.
     const char* step = "a HIP call";
-    // What failed when the load has no HIP error: a mip level of the image source.
-    std::string readFailure = "a mip level of the image failed";
     // The texture gets the levels of the image source. The loader builds no level.
-    int numLevels = textureMipLevels(imageSource.get(), width, height);
-    bool useMipmaps = numLevels > 1;
+    int numLevels = 1;
+    if (!readFailed) {
+        if (desc.sRGB)
+            internal::linearizeFloatSRGB(image);
+        // The number of the levels is a call of the image source too. An exception of it is a
+        // read that failed.
+        std::string sourceFailure;
+        if (!internal::guardedSourceCall(&sourceFailure, [&] {
+                numLevels = textureMipLevels(imageSource.get(), static_cast<int>(image.width),
+                                             static_cast<int>(image.height));
+                return true;
+            })) {
+            readFailed = true;
+            readFailure = "the read of the image failed: " + sourceFailure;
+            numLevels = 1;
+        }
+    }
+    bool useMipmaps = !readFailed && numLevels > 1;
 
     if (useMipmaps) {
         // Check if mipmaps are supported on this GPU (one-time check)
@@ -999,7 +1031,9 @@ bool DemandTextureLoaderImpl::loadTexture(uint32_t texId) {
     }
 
     if (useMipmaps) {
-        hipExtent extent = make_hipExtent(width, height, 0);
+        const hipChannelFormatDesc channelDesc = image.channelDesc();
+        const size_t rowBytes = image.rowBytes();
+        hipExtent extent = make_hipExtent(image.width, image.height, 0);
 
         step = "hipMallocMipmappedArray";
         err = hipCalls_.call(HipOperation::AllocateMipmapped, [&] {
@@ -1017,18 +1051,36 @@ bool DemandTextureLoaderImpl::loadTexture(uint32_t texId) {
             step = "hipMemcpy2DToArray";
             err = hipCalls_.call(HipOperation::Upload, [&] {
                 return hipMemcpy2DToArray(level0Array, 0, 0, image.data(), rowBytes,
-                                         rowBytes, height, hipMemcpyHostToDevice);
+                                         rowBytes, image.height, hipMemcpyHostToDevice);
             });
         }
 
         if (err == hipSuccess) {
             step = "the upload of a mip level";
+            // A level that the image source fails is a read that failed: the whole texture is then
+            // zero. uploadSourceMipLevels() returns false with no HIP error for it.
+            std::string levelFailure;
             try {
                 success = uploadSourceMipLevels(info.mipmapArray, image, numLevels,
-                                                *imageSource, desc.sRGB, err);
+                                                *imageSource, desc.sRGB, err, levelFailure);
+                if (!success && err == hipSuccess) {
+                    readFailed = true;
+                    readFailure = "a mip level of the image failed";
+                    if (!levelFailure.empty())
+                        readFailure += ": " + levelFailure;
+                }
+            } catch (const std::bad_alloc&) {
+                // An allocation of the loader failed. That is no failed read: the load frees its
+                // levels, and the exception leaves the load. What the cleanup cannot free stays in
+                // the record of the texture, and the next load frees it first.
+                cleanupTextureResources(info);
+                throw;
             } catch (const std::exception& e) {
+                readFailed = true;
                 readFailure = std::string("a mip level of the image failed: ") + e.what();
-                success = false;
+            } catch (...) {
+                readFailed = true;
+                readFailure = "a mip level of the image failed with an exception that is no std::exception";
             }
         }
 
@@ -1060,17 +1112,50 @@ bool DemandTextureLoaderImpl::loadTexture(uint32_t texId) {
                 info.memoryUsage = internal::mipImageByteSize(image, numLevels);
             }
         }
-    } else {
+    }
+
+    // The read of the image failed. The texture becomes resident and reads as zero: one texel of
+    // zero, with 4 channels of 8 bits, takes the place of the image. The sampler does not know
+    // such a texture from another one: each lookup returns (0, 0, 0, 0) and says "resident", so no
+    // launch requests the texture again.
+    if (readFailed) {
+        // Count the failed read and log it now, before each HIP call of this path: a HIP error
+        // of such a call then does not hide the read that failed. The count is 1 for each load.
+        // The log has one line for each texture, for the life of the loader.
+        failedReads_.fetch_add(1, std::memory_order_acq_rel);
+        lock.lock();
+        if (!info.readFailureReported) {
+            info.readFailureReported = true;
+            logMessage(LogLevel::Warn, "hardware loader: texture %u: the image could not be read and reads as zero: %s",
+                       texId, readFailure.c_str());
+        }
+        lock.unlock();
+        // The levels that the load copied before a level failed. The whole texture is zero, so
+        // the load frees them. A HIP error of that free is a HIP error of the load.
+        if (!cleanupTextureResources(info)) {
+            info.primaryHipError = info.cleanupHipError;
+            throw std::runtime_error(hipFailureText(where.c_str(), "the free of the mip levels", info.cleanupHipError) +
+                                     ", for the texture of zeros of a read that failed (" + readFailure + ")");
+        }
+        image.reset(1, 1, false);
+        numLevels = 1;
+        useMipmaps = false;
+    }
+
+    if (!useMipmaps) {
+        const hipChannelFormatDesc channelDesc = image.channelDesc();
+        const size_t rowBytes = image.rowBytes();
+
         step = "hipMallocArray";
         err = hipCalls_.call(HipOperation::AllocateArray, [&] {
-            return hipMallocArray(&info.array, &channelDesc, width, height);
+            return hipMallocArray(&info.array, &channelDesc, image.width, image.height);
         });
 
         if (err == hipSuccess) {
             step = "hipMemcpy2DToArray";
             err = hipCalls_.call(HipOperation::Upload, [&] {
                 return hipMemcpy2DToArray(info.array, 0, 0, image.data(), rowBytes,
-                                         rowBytes, height, hipMemcpyHostToDevice);
+                                         rowBytes, image.height, hipMemcpyHostToDevice);
             });
         }
 
@@ -1102,32 +1187,35 @@ bool DemandTextureLoaderImpl::loadTexture(uint32_t texId) {
     }
 
     if (!success) {
-        // Free what the load allocated. What a cleanup cannot free stays in the record of the
-        // texture, and the next load frees it first.
+        // A HIP call of the load failed. Free what the load allocated. What a cleanup cannot free
+        // stays in the record of the texture, and the next load frees it first. That holds for
+        // the texture of zeros too: it is then not resident, and the next launch requests it.
         info.primaryHipError = err;
         const bool cleaned = cleanupTextureResources(info);
-        if (err != hipSuccess) {
-            std::string text = hipFailureText(where.c_str(), step, err);
-            if (!cleaned)
-                text += std::string(", and the cleanup failed: ") + hipGetErrorString(info.cleanupHipError) +
-                        " (" + std::to_string(static_cast<int>(info.cleanupHipError)) + ")";
-            throw std::runtime_error(text);
-        }
-        // No HIP error: the image source failed a mip level. That is a read that failed.
-        lock.lock();
-        reportLoadFailureLocked(texId, readFailure.c_str());
-        return false;
+        std::string text = hipFailureText(where.c_str(), step, err);
+        if (!cleaned)
+            text += std::string(", and the cleanup failed: ") + hipGetErrorString(info.cleanupHipError) +
+                    " (" + std::to_string(static_cast<int>(info.cleanupHipError)) + ")";
+        if (readFailed)
+            text += ", for the texture of zeros of a read that failed (" + readFailure + ")";
+        throw std::runtime_error(text);
     }
 
     // Publish results under lock
     lock.lock();
-    info.width = width;
-    info.height = height;
-    info.uploadBytesPerPixel = static_cast<unsigned int>(image.bytesPerPixel());
+    if (!readFailed) {
+        info.width = static_cast<int>(image.width);
+        info.height = static_cast<int>(image.height);
+        info.uploadBytesPerPixel = static_cast<unsigned int>(image.bytesPerPixel());
+    }
+    // For a read that failed, the host record keeps the size of the image: the memory estimate of
+    // a later load of the texture needs it. The sampler record has the size of the texture object,
+    // 1 x 1 texels and one level, so that no lookup asks the hardware for a level or a texel that
+    // the object does not have.
     // Keep the source channel count: cachedData still holds that native layout
     // and must be decoded with the same stride after unload or eviction.
     h_textures_[texId] = (TextureObject) info.texObj;
-    h_samplers_[texId] = makeSampler(info);
+    h_samplers_[texId] = makeSampler(info, image.width, image.height);
     uint32_t wordIdx = texId / 32;
     uint32_t bitIdx = texId % 32;
     h_residentFlags_[wordIdx] |= (1u << bitIdx);
@@ -1137,8 +1225,8 @@ bool DemandTextureLoaderImpl::loadTexture(uint32_t texId) {
     info.lastUsedFrame = currentFrame_;
     info.loadedFrame = currentFrame_;  // Track when loaded for thrashing prevention
     totalMemoryUsage_ += info.memoryUsage;
-    logMessage(LogLevel::Info, "loadTexture: id=%u size=%dx%d mipLevels=%d mem=%.2f MB total=%.2f MB",
-               texId, info.width, info.height, info.numMipLevels,
+    logMessage(LogLevel::Info, "loadTexture: id=%u size=%ux%u mipLevels=%d mem=%.2f MB total=%.2f MB",
+               texId, image.width, image.height, info.numMipLevels,
                static_cast<double>(info.memoryUsage) / (1024.0 * 1024.0),
                static_cast<double>(totalMemoryUsage_) / (1024.0 * 1024.0));
 
@@ -1148,15 +1236,21 @@ bool DemandTextureLoaderImpl::loadTexture(uint32_t texId) {
 // Reads the levels 1 to numLevels - 1 of the image source and copies them to the device. The
 // caller copied level 0. Each level comes from the image source: the loader builds none, so
 // numLevels is not more than the number of levels of the source.
+// Returns false with a HIP error in `error` for a HIP call that failed. Returns false with no HIP
+// error for a read that failed: the image source failed the level, or the level has a size or a
+// channel type that does not go with level 0. `failure` then has the text of an exception of the
+// image source, when one came.
 bool DemandTextureLoaderImpl::uploadSourceMipLevels(hipMipmappedArray_t mipmapArray,
                                                       const internal::ImageData& baseImage,
                                                       int numLevels, ImageSource& source,
-                                                      bool sourceSRGB, hipError_t& error) {
+                                                      bool sourceSRGB, hipError_t& error,
+                                                      std::string& failure) {
     unsigned int previousWidth = baseImage.width;
     unsigned int previousHeight = baseImage.height;
     for (int level = 1; level < numLevels; ++level) {
         internal::ImageData next;
-        if (!internal::readImageSource(source, next, level))
+        hipCalls_.registrationCheckpoint(HipOperation::LoadAllocation);
+        if (!internal::readImageSource(source, next, level, &failure))
             return false;
         if (sourceSRGB)
             internal::linearizeFloatSRGB(next);
@@ -1361,8 +1455,8 @@ void DemandTextureLoaderImpl::unloadAll() {
 
 // The counters of the loader. The function reads host state only: it makes no HIP call.
 // The fields of the VMM backend stay 0 and false. numFailedOpens stays 0: createTexture() opens the
-// image of an image source and throws. numFailedReads stays 0: the loader does not count a read
-// that the image source failed.
+// image of an image source and throws. numFailedReads is the number of the loads whose read of the
+// image failed: 1 for each such load, also when a HIP error of the texture of zeros came after it.
 Statistics DemandTextureLoaderImpl::getStatistics() const {
     Statistics stats{};
     {
@@ -1376,6 +1470,7 @@ Statistics DemandTextureLoaderImpl::getStatistics() const {
         }
         stats.residentTextureBytes = totalMemoryUsage_;
     }
+    stats.numFailedReads = failedReads_.load(std::memory_order_acquire);
     stats.numFailedRequests = failedRequests_.load(std::memory_order_acquire);
     stats.numRequests = lastRequestCount_.load(std::memory_order_acquire);
     stats.requestOverflow = lastRequestOverflow_.load(std::memory_order_acquire);

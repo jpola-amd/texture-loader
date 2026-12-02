@@ -90,12 +90,21 @@ public:
     /// that load throws too. The texture of that load is then not resident, and the next launch
     /// requests it again.
     /// Two failures do not make the call throw:
-    ///  - A read that the image source failed. The texture is not resident, and the loader logs
-    ///    the failure one time for the texture.
+    ///  - A read that the image source failed: readMipLevel() returns false, or a call of the
+    ///    image source in the load throws an exception of each type, also std::bad_alloc. The
+    ///    texture is resident and reads as zero: the loader gives it one texel of zero in place
+    ///    of the image, for each level and each format of the image. The failure counts in
+    ///    Statistics::numFailedReads, and the log of the loader has it one time for the texture.
+    ///    A read that fails for one mip level makes the whole texture zero.
+    ///    A HIP error of the texture of zeros is a HIP error of the load: the rules of this
+    ///    comment for a HIP error hold, the texture is not resident, and the failed read has its
+    ///    count and its log line.
     ///  - An error on a thread of the loader. The pass loads two or more textures on these
     ///    threads. The error goes to the log of the loader one time for each texture, and into
     ///    Statistics::numFailedRequests. The texture is not resident, and the next launch
     ///    requests it again.
+    /// An allocation of the loader that fails in a load is no failed read: its std::bad_alloc
+    /// leaves the call on the thread of the caller, and it is an error on a thread of the loader.
     /// After abort() the call returns a complete ticket with no request, and the loader does not
     /// examine the block.
     Ticket processRequests(hipStream_t stream, const DeviceContextBlock& block) override;
@@ -106,14 +115,20 @@ public:
     /// eviction of processRequests(), unloadTexture(), unloadAll(), and the test of the mip
     /// support in the first load of a texture with mip levels. That holds after abort() too.
     /// This loader fills the fields of both backends and the fields of the hardware backend. It
-    /// gives 0 and false for the fields of the VMM backend, and 0 for numFailedOpens and
-    /// numFailedReads.
+    /// gives 0 and false for the fields of the VMM backend, and 0 for numFailedOpens.
+    /// numFailedReads counts 1 for each load of a texture whose read of the image failed. A
+    /// texture that is unloaded or evicted and loaded again counts again when its read fails
+    /// again. A texture of zeros counts in numResidentTextures, and its one texel has 4 bytes in
+    /// residentTextureBytes.
     /// The fields are not one moment of the loader when another thread has a request pass in
     /// work: the loader reads them one after the other.
     Statistics getStatistics() const override;
 
     /// Frees the device memory of one texture, in the call. The texture stays registered and
     /// keeps its id. A launch that samples it requests it again.
+    /// That holds for a texture that reads as zero after a read that failed: the call frees its
+    /// texel, and the next request reads the image again. The eviction takes such a texture as
+    /// each other texture, with the same result.
     /// An id that no texture has is ignored, with no HIP call. The loader logs the first one.
     /// After abort() the call does nothing: it frees nothing and logs nothing.
     void unloadTexture(uint32_t texId) override;
@@ -160,7 +175,8 @@ public:
     // Each texture starts with EvictionPriority::Normal: see updateEvictionPriority().
 
     /// Registers the image of a file. The call does not open the file: a file that cannot be
-    /// read fails later, when a launch requests the texture.
+    /// read is a read that fails, when a launch requests the texture. The texture then reads as
+    /// zero: see processRequests().
     /// The texture has one mip level. In a build with OpenImageIO it has the mip levels of the file.
     /// Throws std::invalid_argument for a file name that is empty or has a NUL character.
     /// The same file name gets the id of the first call.
@@ -219,7 +235,8 @@ private:
 
     // The mip levels of the image source
     bool uploadSourceMipLevels(hipMipmappedArray_t mipmapArray, const internal::ImageData& baseImage,
-                               int numLevels, ImageSource& source, bool sourceSRGB, hipError_t& error);
+                               int numLevels, ImageSource& source, bool sourceSRGB, hipError_t& error,
+                               std::string& failure);
 
     // Configuration
     Options options_;
@@ -266,6 +283,9 @@ private:
     // loads that threw on a thread of the pool. One for each texture and pass. Such a texture is
     // not resident, and the next launch requests it again. Statistics::numFailedRequests.
     std::atomic<size_t> failedRequests_{0};
+    // The loads whose read of the image failed: 1 for each such load, counted when the load finds
+    // the failed read, before the HIP calls of the texture of zeros. Statistics::numFailedReads.
+    std::atomic<size_t> failedReads_{0};
 
     // The abort state of the loader. Each ticket of the loader shares it. abort() sets aborted_
     // first, for good, and isAborted() reads it: the loader has no other abort flag.

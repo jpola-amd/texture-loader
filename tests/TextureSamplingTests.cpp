@@ -1842,6 +1842,315 @@ TEST_F(TextureSamplingTest, SamplerRecordHasTheMaxAnisotropyOfTheDescriptor) {
     EXPECT_EQ(readRequestCount(context), 0u);
 }
 
+// The tests of a texture that is one texel of zero in place of an image: a texture of 1 x 1 texels from
+// createTextureFromMemory(), and the texture that the loader makes for a read that failed. A client can give
+// each descriptor of this list to such a texture.
+struct ZeroTexelDescriptor {
+    std::string name;
+    TextureDescriptor desc;
+};
+
+std::vector<ZeroTexelDescriptor> zeroTexelDescriptors() {
+    const auto modeName = [](hipTextureAddressMode mode) {
+        return mode == hipAddressModeWrap ? "wrap" : mode == hipAddressModeClamp ? "clamp"
+             : mode == hipAddressModeMirror ? "mirror" : "border";
+    };
+    std::vector<ZeroTexelDescriptor> list;
+    const auto add = [&](hipTextureAddressMode mode0, hipTextureAddressMode mode1, hipTextureFilterMode filter,
+                         hipTextureFilterMode mipFilter, bool sRGB, bool normalized) {
+        ZeroTexelDescriptor entry;
+        entry.desc.addressMode[0] = mode0;
+        entry.desc.addressMode[1] = mode1;
+        entry.desc.filterMode = filter;
+        entry.desc.mipmapFilterMode = mipFilter;
+        entry.desc.sRGB = sRGB;
+        entry.desc.normalizedCoords = normalized;
+        entry.name = std::string(modeName(mode0)) + "/" + modeName(mode1) +
+                     (filter == hipFilterModePoint ? " point" : " linear") +
+                     (mipFilter == hipFilterModePoint ? " mipPoint" : " mipLinear") + (sRGB ? " sRGB" : "") +
+                     (normalized ? "" : " notNormalized");
+        list.push_back(entry);
+    };
+    const std::array<hipTextureFilterMode, 2> filters{hipFilterModePoint, hipFilterModeLinear};
+    // Each address mode, with each filter, each mip filter, and sRGB on and off.
+    for (hipTextureAddressMode mode : {hipAddressModeWrap, hipAddressModeClamp, hipAddressModeMirror,
+                                       hipAddressModeBorder})
+        for (hipTextureFilterMode filter : filters)
+            for (hipTextureFilterMode mipFilter : filters)
+                for (bool sRGB : {false, true})
+                    add(mode, mode, filter, mipFilter, sRGB, true);
+    // Two different address modes on the two axes.
+    for (hipTextureFilterMode filter : filters) {
+        add(hipAddressModeWrap, hipAddressModeBorder, filter, filter, false, true);
+        add(hipAddressModeClamp, hipAddressModeMirror, filter, filter, false, true);
+    }
+    // Coordinates that are not normalized: the clamp mode, the border mode, and one on each axis. Outside the
+    // texel the border mode returns the border color, which is zero.
+    for (hipTextureFilterMode filter : filters) {
+        add(hipAddressModeClamp, hipAddressModeClamp, filter, filter, false, false);
+        add(hipAddressModeBorder, hipAddressModeBorder, filter, filter, false, false);
+        add(hipAddressModeClamp, hipAddressModeBorder, filter, filter, false, false);
+    }
+    return list;
+}
+
+// Each lookup of TextureSampling.h for one texture: the 9 paths, with coordinates inside the texel and outside
+// it, LODs from -2 to 8, gradients of zero, small, large and 64 to 1, the cubic filters 2 (bicubic) and 3
+// (smart bicubic), and the anisotropy 1 and 16 of tex2DGradLinearMip(). Arnold gives the anisotropy 16 and
+// the filters 2 and 3.
+// A texture of 1 x 1 texels has its texel from 0 to 1 with normalized coordinates and with coordinates that
+// are not normalized. So one list of coordinates is inside and outside the texel for both.
+std::vector<SamplingInput> zeroTexelLookups(uint32_t id) {
+    const std::array<std::array<float, 2>, 6> coordinates{
+        {{.5f, .5f}, {.25f, .75f}, {0, 1}, {-.75f, 1.5f}, {2.25f, -3.5f}, {17.375f, -9.625f}}};
+    struct Gradient { float2 ddx, ddy; };
+    const std::array<Gradient, 4> gradients{
+        {{{0, 0}, {0, 0}}, {{1.f / 1024, 0}, {0, 1.f / 1024}}, {{4, 0}, {0, 4}}, {{64, 0}, {0, 1}}}};
+    std::vector<SamplingInput> inputs;
+    for (SamplingPath path : LookupPaths) {
+        for (const auto& uv : coordinates) {
+            SamplingInput input = lookupInput(id, path);
+            input.u = uv[0];
+            input.v = uv[1];
+            if (path == SamplingPath::Implicit || path == SamplingPath::OtkImplicit) {
+                inputs.push_back(input);
+                continue;
+            }
+            if (path == SamplingPath::Lod || path == SamplingPath::OtkLod) {
+                for (float lod : {-2.f, 0.f, .25f, .75f, 4.f, 8.f}) {
+                    input.lod = lod;
+                    inputs.push_back(input);
+                }
+                continue;
+            }
+            for (const Gradient& gradient : gradients) {
+                input.ddx = gradient.ddx;
+                input.ddy = gradient.ddy;
+                if (path == SamplingPath::Gradient || path == SamplingPath::OtkGradient) {
+                    inputs.push_back(input);
+                    continue;
+                }
+                // lod is the filter mode of the cubic lookups, and the anisotropy of LinearMip.
+                const bool cubic = path == SamplingPath::Cubic || path == SamplingPath::OtkCubic;
+                for (float value : {cubic ? 2.f : 1.f, cubic ? 3.f : 16.f}) {
+                    input.lod = value;
+                    inputs.push_back(input);
+                }
+            }
+        }
+    }
+    return inputs;
+}
+
+// Samples the lookups, in parts of the size that the harness takes. Each sample must be zero in each channel,
+// and each lookup must say "resident". The default color of the lookups is CallerDefault, which has no channel
+// of zero: a lookup that returns its default color fails here.
+void expectZeroAndResident(TextureSamplingHarness& harness, const DeviceContextBlock& block,
+                           const std::vector<SamplingInput>& inputs) {
+    size_t notZero = 0;
+    for (size_t begin = 0; begin < inputs.size(); begin += TextureSamplingHarness::MaxSamples) {
+        const size_t end = std::min(inputs.size(), begin + size_t{TextureSamplingHarness::MaxSamples});
+        const std::vector<SamplingInput> part(inputs.begin() + begin, inputs.begin() + end);
+        std::vector<SamplingResult> results;
+        ASSERT_EQ(harness.sample(block, part, results), hipSuccess);
+        ASSERT_EQ(results.size(), part.size());
+        for (size_t i = 0; i < results.size(); ++i) {
+            const auto value = components(results[i].value);
+            if (results[i].resident == 1u && value == std::array<float, 4>{0, 0, 0, 0})
+                continue;
+            // One line for each of the first lookups that fail, and the number of the others.
+            if (++notZero > 8)
+                continue;
+            ADD_FAILURE() << "path=" << static_cast<int>(part[i].path) << " u=" << part[i].u << " v=" << part[i].v
+                          << " lod=" << part[i].lod << " ddx=(" << part[i].ddx.x << ", " << part[i].ddx.y
+                          << ") ddy=(" << part[i].ddy.x << ", " << part[i].ddy.y << "): resident="
+                          << results[i].resident << " value=(" << value[0] << ", " << value[1] << ", " << value[2]
+                          << ", " << value[3] << ")";
+        }
+    }
+    EXPECT_EQ(notZero, 0u) << "lookups that are not zero and resident, of " << inputs.size();
+}
+
+// The hardware sampler samples a texture of 1 x 1 texels of zero through each lookup, with each descriptor:
+// each sample is zero, and each lookup says "resident". The loader gives such a texture to an image whose
+// read failed. This test has no such image: it shows what the sampler does with the texture object.
+TEST_F(TextureSamplingTest, ATextureOfOneTexelOfZeroIsZeroThroughEachLookup) {
+    const auto descriptors = zeroTexelDescriptors();
+    ASSERT_EQ(descriptors.size(), 42u);
+    const std::array<uint8_t, 4> texel{};
+    std::vector<uint32_t> handles;
+    for (const auto& entry : descriptors) {
+        SCOPED_TRACE(entry.name);
+        uint32_t handle = InvalidTextureId;
+        ASSERT_NO_THROW(handle = hardware_->createTextureFromMemory(texel.data(), 1, 1, 4, entry.desc));
+        ASSERT_EQ(handle, handles.size());
+        handles.push_back(handle);
+    }
+
+    // The first launch requests each texture: the lookup returns the default color of the caller.
+    DeviceContextBlock block;
+    const DeviceContext& context = hip_demand::deviceContext(block);
+    loader_->launchPrepare(nullptr, block);
+    ASSERT_EQ(hipDeviceSynchronize(), hipSuccess);
+    ASSERT_TRUE(matches(block, Backend::HardwareTextures));
+    std::vector<SamplingInput> inputs;
+    for (uint32_t handle : handles)
+        inputs.push_back(lookupInput(handle, SamplingPath::Cubic));
+    std::vector<SamplingResult> results;
+    ASSERT_EQ(harness_.sample(block, inputs, results), hipSuccess);
+    ASSERT_EQ(results.size(), handles.size());
+    for (const SamplingResult& result : results) {
+        EXPECT_EQ(result.resident, 0u);
+        EXPECT_EQ(components(result.value), CallerDefault);
+    }
+    ASSERT_EQ(readRequestCount(context), handles.size());
+    ASSERT_EQ(loadedByPass(*loader_, nullptr, block), handles.size());
+    EXPECT_EQ(loader_->getStatistics().residentTextureBytes, 4 * handles.size());
+
+    loader_->launchPrepare(nullptr, block);
+    ASSERT_EQ(hipDeviceSynchronize(), hipSuccess);
+    ASSERT_TRUE(matches(block, Backend::HardwareTextures));
+    ASSERT_NO_FATAL_FAILURE(writeRequestCanary(context));
+    for (size_t i = 0; i < handles.size(); ++i) {
+        SCOPED_TRACE(testing::Message() << "texture " << handles[i] << ": " << descriptors[i].name);
+        // The texture object is an array of 1 x 1 texels with 4 channels of 8 bits, and its texel is zero.
+        hipTextureObject_t texture{};
+        ASSERT_EQ(hipMemcpy(&texture, context.textures + handles[i], sizeof(texture), hipMemcpyDeviceToHost),
+                  hipSuccess);
+        ASSERT_NE(texture, hipTextureObject_t{});
+        hipResourceDesc resource{};
+        ASSERT_EQ(hipGetTextureObjectResourceDesc(&resource, texture), hipSuccess);
+        ASSERT_EQ(resource.resType, hipResourceTypeArray);
+        hipChannelFormatDesc channel{};
+        hipExtent extent{};
+        unsigned int flags = 0;
+        ASSERT_EQ(hipArrayGetInfo(&channel, &extent, &flags, resource.res.array.array), hipSuccess);
+        EXPECT_EQ(extent.width, 1u);
+        EXPECT_EQ(extent.height, 1u);
+        EXPECT_EQ(channel.x, 8);
+        EXPECT_EQ(channel.w, 8);
+        std::array<uint8_t, 4> stored{1, 1, 1, 1};
+        ASSERT_EQ(hipMemcpy2DFromArray(stored.data(), stored.size(), resource.res.array.array, 0, 0,
+                                       stored.size(), 1, hipMemcpyDeviceToHost), hipSuccess);
+        EXPECT_EQ(stored, texel);
+        hipTextureDesc returned{};
+        ASSERT_EQ(hipGetTextureObjectTextureDesc(&returned, texture), hipSuccess);
+        EXPECT_EQ(returned.sRGB, descriptors[i].desc.sRGB ? 1 : 0);
+        EXPECT_EQ(returned.normalizedCoords, descriptors[i].desc.normalizedCoords ? 1 : 0);
+
+        ASSERT_NO_FATAL_FAILURE(expectZeroAndResident(harness_, block, zeroTexelLookups(handles[i])));
+    }
+    // No lookup recorded a request: each one found its texture resident.
+    ASSERT_NO_FATAL_FAILURE(expectNoRequest(context));
+    EXPECT_EQ(loader_->processRequests(nullptr, block).numTasksTotal(), 0) << "the launch asked for nothing";
+}
+
+// The texture of an image whose read failed, through each lookup, with the descriptors and the lookups of the
+// test above. The image is a float image with 3 channels and 3 mip levels, and none of its texels is zero. The
+// loader gives the texture one texel of zero with 4 channels of 8 bits: each lookup returns zero in each
+// channel, alpha too, and says "resident". No lookup returns the default color of the caller, and none
+// records a request. The sampler record says what the texture object is: 1 x 1 texels and one mip level.
+TEST_F(TextureSamplingTest, ATextureWhoseReadFailedIsZeroThroughEachLookup) {
+    const auto descriptors = zeroTexelDescriptors();
+    std::vector<uint32_t> handles;
+    std::vector<TextureDescriptor> descs;
+    for (size_t i = 0; i < descriptors.size(); ++i) {
+        SCOPED_TRACE(descriptors[i].name);
+        auto source = std::make_shared<TypedImageSource>();
+        source->info.width = source->info.height = 4;
+        source->info.numChannels = 3;
+        source->info.numMipLevels = 3;
+        source->info.format = HIP_AD_FORMAT_FLOAT;
+        source->info.isValid = true;
+        for (unsigned int level = 0; level < 3; ++level) {
+            const size_t side = size_t{4} >> level;
+            const std::vector<float> texels(side * side * 3, .75f);
+            source->mipPixels.emplace_back(texels.size() * sizeof(float));
+            std::memcpy(source->mipPixels.back().data(), texels.data(), source->mipPixels.back().size());
+        }
+        // The read of level 0 fails for one half of the textures, and the read of level 1 for the other half:
+        // the load of these copied level 0 into a mipmapped array before.
+        source->failReadLevel = static_cast<unsigned int>(i % 2);
+        TextureDescriptor desc = descriptors[i].desc;
+        desc.maxAnisotropy = 1 + static_cast<unsigned int>(i % 16);
+        descs.push_back(desc);
+        uint32_t handle = InvalidTextureId;
+        ASSERT_NO_THROW(handle = loader_->createTexture(source, desc));
+        ASSERT_EQ(handle, handles.size());
+        handles.push_back(handle);
+    }
+
+    // The first launch requests each texture.
+    DeviceContextBlock block;
+    const DeviceContext& context = hip_demand::deviceContext(block);
+    loader_->launchPrepare(nullptr, block);
+    ASSERT_EQ(hipDeviceSynchronize(), hipSuccess);
+    ASSERT_TRUE(matches(block, Backend::HardwareTextures));
+    std::vector<SamplingInput> inputs;
+    for (uint32_t handle : handles)
+        inputs.push_back(lookupInput(handle, SamplingPath::LinearMip));
+    std::vector<SamplingResult> results;
+    ASSERT_EQ(harness_.sample(block, inputs, results), hipSuccess);
+    ASSERT_EQ(results.size(), handles.size());
+    for (const SamplingResult& result : results) {
+        EXPECT_EQ(result.resident, 0u);
+        EXPECT_EQ(components(result.value), CallerDefault);
+    }
+    ASSERT_EQ(readRequestCount(context), handles.size());
+
+    // The pass does not throw, and each texture is resident after it.
+    Ticket ticket;
+    ASSERT_NO_THROW(ticket = loader_->processRequests(nullptr, block));
+    EXPECT_EQ(ticket.numTasksTotal(), static_cast<int>(handles.size()));
+    EXPECT_EQ(ticket.numTasksRemaining(), 0);
+    const Statistics stats = loader_->getStatistics();
+    EXPECT_EQ(stats.numResidentTextures, handles.size());
+    EXPECT_EQ(stats.residentTextureBytes, 4 * handles.size());
+    EXPECT_EQ(stats.numFailedReads, handles.size());
+    EXPECT_EQ(stats.numFailedRequests, 0u);
+
+    loader_->launchPrepare(nullptr, block);
+    ASSERT_EQ(hipDeviceSynchronize(), hipSuccess);
+    ASSERT_TRUE(matches(block, Backend::HardwareTextures));
+    ASSERT_NO_FATAL_FAILURE(writeRequestCanary(context));
+    for (size_t i = 0; i < handles.size(); ++i) {
+        SCOPED_TRACE(testing::Message() << "texture " << handles[i] << ": " << descriptors[i].name);
+        // The record, as a kernel reads it: the size and the levels of the texture object, the mip tail at
+        // level 0, the anisotropy and the modes of the descriptor, and the handle of the table.
+        ASSERT_EQ(harness_.sample(block, {inputFor(handles[i], SamplingPath::PagingSampler, 0, 0),
+                                          inputFor(handles[i], SamplingPath::PagingSamplerDesc, 0, 0)},
+                                  results), hipSuccess);
+        ASSERT_EQ(results.size(), 2u);
+        EXPECT_EQ(results[0].resident, 1u);
+        EXPECT_EQ(components(results[0].value), (std::array<float, 4>{1, 1, 1, 0}));
+        EXPECT_EQ(results[1].resident, 1u);
+        EXPECT_EQ(components(results[1].value),
+                  (std::array<float, 4>{static_cast<float>(descs[i].maxAnisotropy),
+                                        static_cast<float>(descs[i].addressMode[0]),
+                                        descs[i].mipmapFilterMode == hipFilterModeLinear ? 1.f : 0.f, 1.f}));
+        // The texture object is a plain array of 1 x 1 texels with 8 bits for each channel.
+        hipTextureObject_t texture{};
+        ASSERT_EQ(hipMemcpy(&texture, context.textures + handles[i], sizeof(texture), hipMemcpyDeviceToHost),
+                  hipSuccess);
+        ASSERT_NE(texture, hipTextureObject_t{});
+        hipResourceDesc resource{};
+        ASSERT_EQ(hipGetTextureObjectResourceDesc(&resource, texture), hipSuccess);
+        ASSERT_EQ(resource.resType, hipResourceTypeArray);
+        hipChannelFormatDesc channel{};
+        hipExtent extent{};
+        unsigned int flags = 0;
+        ASSERT_EQ(hipArrayGetInfo(&channel, &extent, &flags, resource.res.array.array), hipSuccess);
+        EXPECT_EQ(extent.width, 1u);
+        EXPECT_EQ(extent.height, 1u);
+        EXPECT_EQ(channel.x, 8);
+
+        ASSERT_NO_FATAL_FAILURE(expectZeroAndResident(harness_, block, zeroTexelLookups(handles[i])));
+    }
+    ASSERT_NO_FATAL_FAILURE(expectNoRequest(context));
+    EXPECT_EQ(loader_->processRequests(nullptr, block).numTasksTotal(), 0) << "the launch asked for nothing";
+    EXPECT_EQ(loader_->getStatistics().numFailedReads, handles.size()) << "no later pass read an image again";
+}
+
 TEST_F(SamplingHarnessDeviceTest, GetMipLevelMatchesOptixToolkitFootprint) {
     TextureSamplingHarness harness;
     std::filesystem::path module;

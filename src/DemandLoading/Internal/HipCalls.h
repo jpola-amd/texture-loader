@@ -31,7 +31,10 @@ enum class HipOperation {
     VmmStartPass, VmmPlanPass, VmmSubmitPass, VmmRequest, VmmPublish, VmmWorkerStart, VmmRetireUpload,
     // The other HIP calls of the hardware loader: hipSetDevice() of a load, the test of the mip
     // support of the device, hipGetMipmappedArrayLevel(), and the HIP calls of the teardown.
-    SetDevice, MipmapSupport, MipLevel, Teardown
+    SetDevice, MipmapSupport, MipLevel, Teardown,
+    // No HIP call: the allocations of the hardware loader for one read of an image in a load, the
+    // buffers of the texels. A test makes this point throw std::bad_alloc, before the read.
+    LoadAllocation
 };
 
 #ifdef HIP_DEMAND_TEST_HOOKS

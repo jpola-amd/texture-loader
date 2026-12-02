@@ -150,11 +150,12 @@ inline bool namesHipError(const std::string& text, hipError_t error) {
 }
 
 /// Takes what the loader writes to its log while the object lives. The log of the loader goes to
-/// stderr. The object sets the log level to Error, and stop() sets the level of before again.
+/// stderr. The object sets the log level, and stop() sets the level of before again. The level is
+/// Error when the test gives none: a line at the level Warn is then not in the text.
 class LoaderLogCapture {
 public:
-    LoaderLogCapture() : level_(getLogLevel()) {
-        setLogLevel(LogLevel::Error);
+    explicit LoaderLogCapture(LogLevel level = LogLevel::Error) : level_(getLogLevel()) {
+        setLogLevel(level);
         testing::internal::CaptureStderr();
     }
     ~LoaderLogCapture() {

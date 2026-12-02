@@ -62,6 +62,9 @@ struct TextureMetadata {
     hipError_t cleanupHipError = hipSuccess;
     // The loader logged a load of this texture that failed. It logs one failure for each texture.
     bool loadFailureReported = false;
+    // The loader logged a read of the image of this texture that failed: the line "reads as zero".
+    // It logs one such line for each texture, and it never sets the flag back.
+    bool readFailureReported = false;
     
     // Cached data for memory-based textures
     std::unique_ptr<uint8_t[]> cachedData;
@@ -92,6 +95,7 @@ struct TextureMetadata {
         , primaryHipError(other.primaryHipError)
         , cleanupHipError(other.cleanupHipError)
         , loadFailureReported(other.loadFailureReported)
+        , readFailureReported(other.readFailureReported)
         , cachedData(std::move(other.cachedData))
     {}
     
@@ -119,6 +123,7 @@ struct TextureMetadata {
             primaryHipError = other.primaryHipError;
             cleanupHipError = other.cleanupHipError;
             loadFailureReported = other.loadFailureReported;
+            readFailureReported = other.readFailureReported;
             cachedData = std::move(other.cachedData);
         }
         return *this;

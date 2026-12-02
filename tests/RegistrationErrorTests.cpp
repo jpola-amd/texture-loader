@@ -39,13 +39,25 @@ public:
     }
     void close() override { opened = false; }
     bool isOpen() const override { return opened; }
-    const TextureInfo& getInfo() const override { return info; }
+    const TextureInfo& getInfo() const override {
+        if (throwInfoAfterRead && reads > 0) throw std::runtime_error("Injected source info failure");
+        return info;
+    }
     bool readMipLevel(char* dest, unsigned int mip, unsigned int width,
                       unsigned int height, hipStream_t = nullptr) override {
         ++reads;
         // 2 x 2 texels. With info.numMipLevels = 2 the image has the level 1 x 1 too.
         const unsigned int side = mip == 0 ? 2 : 1;
-        if (failRead || mip >= info.numMipLevels || mip > 1 || width != side || height != side) return false;
+        if (failRead || static_cast<int>(mip) == failLevel) {
+            switch (failure) {
+            case Failure::ThrowsRuntimeError: throw std::runtime_error("Injected source read failure");
+            case Failure::ThrowsBadAlloc: throw std::bad_alloc();
+            case Failure::ThrowsInt: throw 7;
+            case Failure::ReturnsFalse: break;
+            }
+            return false;
+        }
+        if (mip >= info.numMipLevels || mip > 1 || width != side || height != side) return false;
         std::memcpy(dest, pixels.data(), side * side * 4);
         return true;
     }
@@ -62,6 +74,12 @@ public:
     unsigned long long hash = 0;
     bool opened = false, failOpen = false, failRead = false;
     bool throwOpen = false, throwHash = false, throwAllocation = false, throwNonstandard = false;
+    // What a read that fails does. failRead makes each read fail, and failLevel the read of one level.
+    enum class Failure { ReturnsFalse, ThrowsRuntimeError, ThrowsBadAlloc, ThrowsInt };
+    Failure failure = Failure::ReturnsFalse;
+    int failLevel = -1;
+    // getInfo() throws after the first read: the load asks for the number of the levels then.
+    bool throwInfoAfterRead = false;
     unsigned int reads = 0;
 };
 
@@ -521,14 +539,20 @@ TEST_F(RegistrationErrors, LazyFilenameFailureIsNotRegistrationFailure) {
     uint32_t id = InvalidTextureId;
     ASSERT_NO_THROW(id = hardwareImpl(loader)->createTexture("registration-deliberately-missing-file.exr"));
     EXPECT_EQ(id, 0u);
-    // The file cannot be read. That is no exception of the pass: the texture stays not resident, and
-    // the loader logs the read that failed one time, also when the next launch requests it again.
-    LoaderLogCapture log;
-    request(loader, {id}, 0);
+    // The file cannot be read. That is a read that failed, and no exception of the pass: the first
+    // pass makes the texture resident with one texel of zero, and the loader logs the read one
+    // time. The next launch does not request the texture: a second pass for it loads nothing.
+    LoaderLogCapture log(LogLevel::Warn);
+    request(loader, {id}, 1);
     request(loader, {id}, 0);
     const std::string text = log.stop();
-    EXPECT_EQ(countLines(text, "texture 0 did not load"), 1u) << text;
-    EXPECT_EQ(loader.getStatistics().numResidentTextures, 0u);
+    EXPECT_EQ(countLines(text, "texture 0: the image could not be read and reads as zero"), 1u) << text;
+    EXPECT_EQ(countLines(text, "did not load"), 0u) << text;
+    const Statistics stats = loader.getStatistics();
+    EXPECT_EQ(stats.numResidentTextures, 1u);
+    EXPECT_EQ(stats.residentTextureBytes, 4u);
+    EXPECT_EQ(stats.numFailedReads, 1u);
+    EXPECT_EQ(stats.numFailedRequests, 0u);
     EXPECT_EQ(hardwareImpl(loader)->createTexture("registration-deliberately-missing-file.exr"), id);
 }
 
@@ -539,16 +563,28 @@ TEST_F(RegistrationErrors, LaterSourceReadFailurePreservesRegistrationAndRetry) 
     const uint32_t id = loader.createTexture(source, singleLevel());
     ASSERT_EQ(id, 0u);
     EXPECT_EQ(source->reads, 0u);
-    LoaderLogCapture log;
-    request(loader, {id}, 0);
+    // The first pass reads the image one time and makes the texture resident with one texel of
+    // zero. The second pass has nothing to load: it reads nothing.
+    LoaderLogCapture log(LogLevel::Warn);
+    request(loader, {id}, 1);
     request(loader, {id}, 0);
     const std::string text = log.stop();
-    EXPECT_EQ(countLines(text, "texture 0 did not load"), 1u) << text;
-    EXPECT_EQ(source->reads, 2u);
-    EXPECT_EQ(loader.getStatistics().numResidentTextures, 0u);
+    EXPECT_EQ(countLines(text, "texture 0: the image could not be read and reads as zero"), 1u) << text;
+    EXPECT_EQ(countLines(text, "did not load"), 0u) << text;
+    EXPECT_EQ(source->reads, 1u);
+    EXPECT_EQ(loader.getStatistics().numResidentTextures, 1u);
+    EXPECT_EQ(loader.getStatistics().residentTextureBytes, 4u);
+    EXPECT_EQ(loader.getStatistics().numFailedReads, 1u);
+    // The registration stays: the source keeps its id. After an unload, with a read that passes,
+    // the next pass loads the texture with its 2 x 2 texels.
     source->failRead = false;
     EXPECT_EQ(loader.createTexture(source, singleLevel()), id);
+    loader.unloadTexture(id);
+    EXPECT_EQ(loader.getStatistics().numResidentTextures, 0u);
     request(loader, {id}, 1);
+    EXPECT_EQ(source->reads, 2u);
+    EXPECT_EQ(loader.getStatistics().residentTextureBytes, 16u);
+    EXPECT_EQ(loader.getStatistics().numFailedReads, 1u) << "a read that passes adds no count";
 }
 
 TEST_F(RegistrationErrors, PointerAndContentNamespacesAndUnretainedAliases) {
@@ -1477,10 +1513,11 @@ TEST_F(HardwareStatisticsTest, RequestsAndOverflowAreOfTheLastPass) {
     EXPECT_FALSE(stats.requestOverflow);
 }
 
-// The hardware loader does not fill numFailedOpens and numFailedReads. An image source that does
-// not open makes createTexture() throw. A read that the image source failed leaves the texture not
-// resident, with one line in the log: it is no failed request either.
-TEST_F(HardwareStatisticsTest, AFailedOpenAndAFailedReadHaveNoCount) {
+// numFailedOpens stays 0 for the hardware loader: an image source that does not open makes
+// createTexture() throw. numFailedReads counts a read that the image source failed: 1 for the load.
+// The texture is then resident with one texel of zero, so the next launch does not request it, and
+// the image is not read again. It is no failed request.
+TEST_F(HardwareStatisticsTest, AFailedOpenThrowsAndAFailedReadCounts) {
     DemandTextureLoader loader(smallOptions());
     auto closed = std::make_shared<RegistrationSource>();
     closed->throwOpen = true;
@@ -1492,15 +1529,17 @@ TEST_F(HardwareStatisticsTest, AFailedOpenAndAFailedReadHaveNoCount) {
     auto source = std::make_shared<RegistrationSource>();
     source->failRead = true;
     const uint32_t id = loader.createTexture(source, singleLevel());
+    request(loader, {id}, 1);
     request(loader, {id}, 0);
-    request(loader, {id}, 0);
-    EXPECT_EQ(source->reads, 2u);
+    EXPECT_EQ(source->reads, 1u);
     stats = loader.getStatistics();
     EXPECT_EQ(stats.numTextures, 1u);
-    EXPECT_EQ(stats.numResidentTextures, 0u);
+    EXPECT_EQ(stats.numResidentTextures, 1u);
+    EXPECT_EQ(stats.residentTextureBytes, 4u) << "one texel of zero with 4 channels of 8 bits";
     EXPECT_EQ(stats.numFailedOpens, 0u);
-    EXPECT_EQ(stats.numFailedReads, 0u);
+    EXPECT_EQ(stats.numFailedReads, 1u);
     EXPECT_EQ(stats.numFailedRequests, 0u);
+    expectNoVmmCount(stats);
 }
 
 // The fields of the VMM backend stay 0 and false, also after reads, an eviction and an unload.
@@ -1592,6 +1631,714 @@ TEST_F(RegistrationErrors, TheHookHasEachHipCallOfALoadAndOfTheDestructor) {
     // The destructor: hipSetDevice(), and the free of five pinned buffers and of five device buffers.
     EXPECT_EQ(countOf(HipOperation::Teardown), 11u);
 }
+
+// ---------------------------------------------------------------------------------------------------------
+// A read of the image that fails. The texture becomes resident with one texel of zero in place of its image.
+// ---------------------------------------------------------------------------------------------------------
+
+// What the device has for a texture, read through the block of the last launchPrepare(): the kind of its
+// array, and the size and the bytes of level 0. The textures of these tests have 4 channels of 8 bits.
+struct StoredTexture {
+    hipResourceType type{};
+    size_t width = 0, height = 0;
+    int channelBits = 0;
+    std::vector<unsigned char> texels;
+};
+
+void readStoredTexture(const DeviceContextBlock& block, uint32_t id, StoredTexture& stored) {
+    const hipTextureObject_t object = textureObject(block, id);
+    ASSERT_NE(object, hipTextureObject_t{}) << "the device has no texture object for the texture " << id;
+    hipResourceDesc resource{};
+    ASSERT_EQ(hipGetTextureObjectResourceDesc(&resource, object), hipSuccess);
+    stored.type = resource.resType;
+    hipArray_t array = nullptr;
+    if (resource.resType == hipResourceTypeMipmappedArray)
+        ASSERT_EQ(hipGetMipmappedArrayLevel(&array, resource.res.mipmap.mipmap, 0), hipSuccess);
+    else
+        array = resource.res.array.array;
+    hipChannelFormatDesc channel{};
+    hipExtent extent{};
+    unsigned int flags = 0;
+    ASSERT_EQ(hipArrayGetInfo(&channel, &extent, &flags, array), hipSuccess);
+    stored.width = extent.width;
+    stored.height = extent.height;
+    stored.channelBits = channel.x;
+    stored.texels.assign(extent.width * extent.height * 4, 0xEE);
+    ASSERT_EQ(hipMemcpy2DFromArray(stored.texels.data(), extent.width * 4, array, 0, 0, extent.width * 4,
+                                   extent.height, hipMemcpyDeviceToHost), hipSuccess);
+}
+
+TextureSampler samplerRecord(const DeviceContextBlock& block, uint32_t id) {
+    TextureSampler record{};
+    EXPECT_EQ(hipMemcpy(&record, deviceContext(block).samplers + id, sizeof(record), hipMemcpyDeviceToHost),
+              hipSuccess);
+    return record;
+}
+
+// The texture of zeros of a read that failed, on the device: the resident flag, a texture object of 1 x 1
+// texels with 4 channels of 8 bits whose texel is zero, and a sampler record that says what the object is:
+// 1 x 1 texels and one mip level.
+void expectTextureOfZeros(const DeviceContextBlock& block, uint32_t id) {
+    SCOPED_TRACE(testing::Message() << "texture " << id);
+    EXPECT_TRUE(residentFlag(block, id));
+    StoredTexture stored;
+    ASSERT_NO_FATAL_FAILURE(readStoredTexture(block, id, stored));
+    EXPECT_EQ(stored.type, hipResourceTypeArray);
+    EXPECT_EQ(stored.width, 1u);
+    EXPECT_EQ(stored.height, 1u);
+    EXPECT_EQ(stored.channelBits, 8);
+    EXPECT_EQ(stored.texels, (std::vector<unsigned char>{0, 0, 0, 0}));
+    const TextureSampler record = samplerRecord(block, id);
+    EXPECT_EQ(record.texture, (TextureObject)textureObject(block, id));
+    EXPECT_EQ(record.desc.isInitialized, 1u);
+    EXPECT_EQ(record.desc.numMipLevels, 1u);
+    EXPECT_EQ(record.width, 1u);
+    EXPECT_EQ(record.height, 1u);
+    EXPECT_EQ(record.mipTailFirstLevel, 0u);
+}
+
+// The texture of a RegistrationSource whose read passed: 2 x 2 texels with the bytes of the source.
+void expectTexelsOfTheSource(const DeviceContextBlock& block, uint32_t id, bool mipmapped = false) {
+    SCOPED_TRACE(testing::Message() << "texture " << id);
+    EXPECT_TRUE(residentFlag(block, id));
+    StoredTexture stored;
+    ASSERT_NO_FATAL_FAILURE(readStoredTexture(block, id, stored));
+    EXPECT_EQ(stored.type, mipmapped ? hipResourceTypeMipmappedArray : hipResourceTypeArray);
+    EXPECT_EQ(stored.width, 2u);
+    EXPECT_EQ(stored.height, 2u);
+    EXPECT_EQ(stored.texels, std::vector<unsigned char>(16, 63));
+    const TextureSampler record = samplerRecord(block, id);
+    EXPECT_EQ(record.width, 2u);
+    EXPECT_EQ(record.height, 2u);
+    EXPECT_EQ(record.desc.numMipLevels, mipmapped ? 2u : 1u);
+}
+
+// The number of the records of the hook for one operation.
+size_t recordsOf(const HipFaultState& state, HipOperation operation) {
+    size_t count = 0;
+    for (const auto& record : state.records())
+        count += record.operation == operation ? 1 : 0;
+    return count;
+}
+
+// The line that the loader writes one time for a texture whose read failed.
+std::string zeroLine(uint32_t id) {
+    return "texture " + std::to_string(id) + ": the image could not be read and reads as zero";
+}
+
+// Each kind of a read that fails, at level 0 and at level 1 of the image: the read returns false, or a call of
+// the image source in the load throws an exception of each type, also std::bad_alloc. processRequests() does
+// not throw. The texture is resident with one texel of zero, the failure counts one time in numFailedReads, and
+// the log has one line with the reason. The next launch does not request the texture: a second pass for it
+// loads nothing and reads nothing.
+TEST_F(RegistrationErrors, AReadThatFailsMakesTheTextureResidentAndZero) {
+    using Failure = RegistrationSource::Failure;
+    struct Case {
+        const char* name;
+        Failure failure;
+        int level;        // The level whose read fails. -1: no read fails.
+        bool infoThrows;  // getInfo() throws after the read of level 0.
+        const char* reason;
+    };
+    const Case cases[] = {
+        {"level 0 returns false", Failure::ReturnsFalse, 0, false, "reads as zero: the read of the image failed"},
+        {"level 0 throws std::runtime_error", Failure::ThrowsRuntimeError, 0, false,
+         "reads as zero: the read of the image failed: Injected source read failure"},
+        {"level 0 throws std::bad_alloc", Failure::ThrowsBadAlloc, 0, false,
+         "reads as zero: the read of the image failed: "},
+        {"level 0 throws a type that is no std::exception", Failure::ThrowsInt, 0, false,
+         "reads as zero: the read of the image failed: an exception that is no std::exception"},
+        {"level 1 returns false", Failure::ReturnsFalse, 1, false, "reads as zero: a mip level of the image failed"},
+        {"level 1 throws std::runtime_error", Failure::ThrowsRuntimeError, 1, false,
+         "reads as zero: a mip level of the image failed: Injected source read failure"},
+        {"level 1 throws std::bad_alloc", Failure::ThrowsBadAlloc, 1, false,
+         "reads as zero: a mip level of the image failed: "},
+        {"level 1 throws a type that is no std::exception", Failure::ThrowsInt, 1, false,
+         "reads as zero: a mip level of the image failed: an exception that is no std::exception"},
+        {"getInfo() throws after the read of level 0", Failure::ReturnsFalse, -1, true,
+         "reads as zero: the read of the image failed: Injected source info failure"},
+    };
+    for (const Case& c : cases) {
+        SCOPED_TRACE(c.name);
+        ScopedFaults faults;
+        DemandTextureLoader loader(smallOptions());
+        // The image has two levels when its level 1 fails.
+        auto source = sourceWithLevels(c.level == 1);
+        source->failure = c.failure;
+        source->failLevel = c.level;
+        source->throwInfoAfterRead = c.infoThrows;
+        const uint32_t id = loader.createTexture(source, singleLevel());
+        ASSERT_EQ(id, 0u);
+
+        LoaderLogCapture log(LogLevel::Warn);
+        DeviceContextBlock block;
+        ASSERT_NO_FATAL_FAILURE(recordRequests(loader, {id}, block));
+        Ticket ticket;
+        EXPECT_NO_THROW(ticket = loader.processRequests(nullptr, block));
+        EXPECT_EQ(ticket.numTasksTotal(), 1);
+        EXPECT_EQ(ticket.numTasksRemaining(), 0);
+        Statistics stats = loader.getStatistics();
+        EXPECT_EQ(stats.numResidentTextures, 1u);
+        EXPECT_EQ(stats.residentTextureBytes, 4u);
+        EXPECT_EQ(stats.numFailedReads, 1u);
+        EXPECT_EQ(stats.numFailedRequests, 0u);
+        EXPECT_EQ(stats.numFailedOpens, 0u);
+        const unsigned int reads = source->reads;
+        EXPECT_EQ(reads, c.level == 1 ? 2u : 1u);
+
+        loader.launchPrepare(nullptr, block);
+        ASSERT_EQ(hipDeviceSynchronize(), hipSuccess);
+        ASSERT_NO_FATAL_FAILURE(expectTextureOfZeros(block, id));
+
+        // A second pass with the same request: the texture is resident, so the pass has nothing to load.
+        const size_t hipCalls = faults.state->hipCallCount();
+        ASSERT_NO_FATAL_FAILURE(recordRequests(loader, {id}, block));
+        EXPECT_EQ(loadedByPass(loader, nullptr, block), 0u);
+        EXPECT_EQ(source->reads, reads) << "the second pass read the image again";
+        EXPECT_EQ(recordsOf(*faults.state, HipOperation::AllocateArray), 1u);
+        // The HIP calls of the second launchPrepare() and of the readback of the pass, and no call of a load.
+        EXPECT_EQ(recordsOf(*faults.state, HipOperation::SetDevice), 1u);
+        EXPECT_GT(faults.state->hipCallCount(), hipCalls);
+        const std::string text = log.stop();
+        stats = loader.getStatistics();
+        EXPECT_EQ(stats.numResidentTextures, 1u);
+        EXPECT_EQ(stats.numFailedReads, 1u);
+        EXPECT_EQ(stats.numFailedRequests, 0u);
+        EXPECT_EQ(countLines(text, zeroLine(id)), 1u) << text;
+        EXPECT_EQ(countLines(text, c.reason), 1u) << text;
+        EXPECT_EQ(countLines(text, "did not load"), 0u) << text;
+    }
+}
+
+// A pass with three textures loads them on the threads of the pool. The read of one fails: that texture is
+// resident with one texel of zero, and the two others have their texels.
+TEST_F(RegistrationErrors, APassOnPoolThreadsMakesATextureOfZerosBesideItsOtherTextures) {
+    DemandTextureLoader loader(smallOptions());
+    auto failing = std::make_shared<RegistrationSource>();
+    failing->failRead = true;
+    const uint32_t a = loader.createTexture(std::make_shared<RegistrationSource>(), singleLevel());
+    const uint32_t z = loader.createTexture(failing, singleLevel());
+    const uint32_t b = loader.createTexture(std::make_shared<RegistrationSource>(), singleLevel());
+
+    LoaderLogCapture log(LogLevel::Warn);
+    DeviceContextBlock block;
+    Ticket ticket;
+    ASSERT_NO_FATAL_FAILURE(recordRequests(loader, {a, z, b}, block));
+    EXPECT_NO_THROW(ticket = loader.processRequests(nullptr, block));
+    EXPECT_EQ(ticket.numTasksTotal(), 3);
+    EXPECT_EQ(ticket.numTasksRemaining(), 0);
+    loader.launchPrepare(nullptr, block);
+    ASSERT_EQ(hipDeviceSynchronize(), hipSuccess);
+    const std::string text = log.stop();
+
+    const Statistics stats = loader.getStatistics();
+    EXPECT_EQ(stats.numResidentTextures, 3u);
+    EXPECT_EQ(stats.residentTextureBytes, 16u + 4u + 16u);
+    EXPECT_EQ(stats.numFailedReads, 1u);
+    EXPECT_EQ(stats.numFailedRequests, 0u);
+    ASSERT_NO_FATAL_FAILURE(expectTextureOfZeros(block, z));
+    ASSERT_NO_FATAL_FAILURE(expectTexelsOfTheSource(block, a));
+    ASSERT_NO_FATAL_FAILURE(expectTexelsOfTheSource(block, b));
+    EXPECT_EQ(failing->reads, 1u);
+    EXPECT_EQ(countLines(text, zeroLine(z)), 1u) << text;
+    EXPECT_EQ(countLines(text, "reads as zero"), 1u) << text;
+    EXPECT_EQ(countLines(text, "did not load"), 0u) << text;
+}
+
+// numFailedReads counts 1 for each load whose read fails. The log has one line for the texture, for the life
+// of the loader.
+TEST_F(RegistrationErrors, EachLoadThatFailsCountsAndTheLogHasOneLine) {
+    DemandTextureLoader loader(smallOptions());
+    auto source = std::make_shared<RegistrationSource>();
+    source->failRead = true;
+    const uint32_t id = loader.createTexture(source, singleLevel());
+
+    LoaderLogCapture log(LogLevel::Warn);
+    for (unsigned int load = 1; load <= 3; ++load) {
+        SCOPED_TRACE(testing::Message() << "load " << load);
+        request(loader, {id}, 1);
+        EXPECT_EQ(loader.getStatistics().numFailedReads, load);
+        EXPECT_EQ(loader.getStatistics().numResidentTextures, 1u);
+        EXPECT_EQ(source->reads, load);
+        if (load < 3) {
+            loader.unloadTexture(id);
+            EXPECT_EQ(loader.getStatistics().numResidentTextures, 0u);
+        }
+    }
+    const std::string text = log.stop();
+    EXPECT_EQ(countLines(text, zeroLine(id)), 1u) << text;
+    EXPECT_EQ(loader.getStatistics().numFailedRequests, 0u);
+}
+
+// unloadTexture() and unloadAll() free the texture of zeros as each texture: 2 HIP calls, and the device has
+// no flag and no texture object for it. A launch that samples it requests it again, and the load reads the
+// image again. With a read that passes, the texture has its texels.
+TEST_F(RegistrationErrors, AnUnloadFreesTheTextureOfZerosAndTheLoaderReadsAgain) {
+    ScopedFaults faults;
+    DemandTextureLoader loader(smallOptions());
+    auto source = std::make_shared<RegistrationSource>();
+    source->failRead = true;
+    const uint32_t id = loader.createTexture(source, singleLevel());
+    DeviceContextBlock block;
+    request(loader, {id}, 1, block);
+    ASSERT_NO_FATAL_FAILURE(expectTextureOfZeros(block, id));
+    EXPECT_EQ(source->reads, 1u);
+
+    size_t hipCalls = faults.state->hipCallCount();
+    loader.unloadTexture(id);
+    EXPECT_EQ(faults.state->hipCallCount() - hipCalls, 2u) << "the texture object and the array";
+    EXPECT_EQ(recordsOf(*faults.state, HipOperation::DestroySampler), 1u);
+    EXPECT_EQ(recordsOf(*faults.state, HipOperation::FreeArray), 1u);
+    Statistics stats = loader.getStatistics();
+    EXPECT_EQ(stats.numResidentTextures, 0u);
+    EXPECT_EQ(stats.residentTextureBytes, 0u);
+    loader.launchPrepare(nullptr, block);
+    ASSERT_EQ(hipDeviceSynchronize(), hipSuccess);
+    EXPECT_FALSE(residentFlag(block, id));
+    EXPECT_EQ(textureObject(block, id), hipTextureObject_t{});
+
+    // The read passes now: the next pass reads the image again, and the texture has its texels.
+    source->failRead = false;
+    request(loader, {id}, 1, block);
+    ASSERT_NO_FATAL_FAILURE(expectTexelsOfTheSource(block, id));
+    EXPECT_EQ(source->reads, 2u);
+    stats = loader.getStatistics();
+    EXPECT_EQ(stats.residentTextureBytes, 16u);
+    EXPECT_EQ(stats.numFailedReads, 1u);
+
+    // unloadAll(), and a read that fails again: the texture is zero again, and the count grows.
+    loader.unloadAll();
+    source->failRead = true;
+    request(loader, {id}, 1, block);
+    ASSERT_NO_FATAL_FAILURE(expectTextureOfZeros(block, id));
+    EXPECT_EQ(source->reads, 3u);
+    EXPECT_EQ(loader.getStatistics().numFailedReads, 2u);
+    hipCalls = faults.state->hipCallCount();
+    loader.unloadAll();
+    EXPECT_EQ(faults.state->hipCallCount() - hipCalls, 2u);
+    stats = loader.getStatistics();
+    EXPECT_EQ(stats.numResidentTextures, 0u);
+    EXPECT_EQ(stats.residentTextureBytes, 0u);
+}
+
+// The eviction takes a texture of zeros as each other texture: no rule of its own. A pass that needs room
+// frees its 4 bytes. A later request for it reads the image again, and the pass of that request evicts for the
+// size of the image, which the host record keeps.
+TEST_F(RegistrationErrors, TheEvictionTakesATextureOfZerosAsEachTexture) {
+    ScopedFaults faults;
+    auto options = smallOptions();
+    options.enableEviction = true;
+    options.hardware.minResidentFrames = 0;
+    options.maxTextureBytes = 16;  // One texture of 2 x 2 texels with four bytes each.
+    DemandTextureLoader loader(options);
+    auto failing = std::make_shared<RegistrationSource>();
+    failing->failRead = true;
+    const uint32_t z = loader.createTexture(failing, singleLevel());
+    const uint32_t r = loader.createTexture(std::make_shared<RegistrationSource>(), singleLevel());
+
+    LoaderLogCapture log(LogLevel::Warn);
+    DeviceContextBlock block;
+    // Pass 1, for z: the read fails, and the texture of zeros takes 4 bytes of the 16.
+    ASSERT_NO_FATAL_FAILURE(requestWithEviction(loader, {z}, block));
+    ASSERT_NO_FATAL_FAILURE(expectTextureOfZeros(block, z));
+    EXPECT_EQ(loader.getStatistics().residentTextureBytes, 4u);
+    EXPECT_EQ(recordsOf(*faults.state, HipOperation::DestroySampler), 0u);
+
+    // Pass 2, for r: it needs the 16 bytes of the budget, so it evicts z, with the 2 HIP calls of a free.
+    ASSERT_NO_FATAL_FAILURE(requestWithEviction(loader, {r}, block));
+    EXPECT_EQ(recordsOf(*faults.state, HipOperation::DestroySampler), 1u);
+    EXPECT_EQ(recordsOf(*faults.state, HipOperation::FreeArray), 1u);
+    EXPECT_EQ(textureObject(block, z), hipTextureObject_t{});
+    EXPECT_FALSE(residentFlag(block, z));
+    ASSERT_NO_FATAL_FAILURE(expectTexelsOfTheSource(block, r));
+    Statistics stats = loader.getStatistics();
+    EXPECT_EQ(stats.numResidentTextures, 1u);
+    EXPECT_EQ(stats.residentTextureBytes, 16u);
+    EXPECT_EQ(failing->reads, 1u);
+
+    // Pass 3, for z again: the pass estimates the 16 bytes of the image of z and evicts r for them. The load
+    // reads the image again, the read fails again, and z is zero again.
+    ASSERT_NO_FATAL_FAILURE(requestWithEviction(loader, {z}, block));
+    EXPECT_EQ(recordsOf(*faults.state, HipOperation::DestroySampler), 2u);
+    EXPECT_EQ(textureObject(block, r), hipTextureObject_t{});
+    ASSERT_NO_FATAL_FAILURE(expectTextureOfZeros(block, z));
+    const std::string text = log.stop();
+    EXPECT_EQ(failing->reads, 2u);
+    stats = loader.getStatistics();
+    EXPECT_EQ(stats.numFailedReads, 2u);
+    EXPECT_EQ(stats.numFailedRequests, 0u);
+    EXPECT_EQ(stats.numResidentTextures, 1u);
+    EXPECT_EQ(stats.residentTextureBytes, 4u);
+    EXPECT_EQ(countLines(text, zeroLine(z)), 1u) << text;
+    expectNoVmmCount(stats);
+}
+
+// The budget of the hardware backend is a best effort, for textures of zeros as for each texture. Three
+// textures whose read fails, with a budget of 8 bytes: the pass evicts nothing, because nothing is resident,
+// and it makes three textures of zeros of 4 bytes each. residentTextureBytes is then above the budget, and no
+// field of Statistics says so. The loop of a client ends: the next launch requests nothing. A later pass that
+// needs room evicts the textures of zeros.
+TEST_F(RegistrationErrors, TexturesOfZerosAboveTheBudgetEndTheLoop) {
+    ScopedFaults faults;
+    auto options = smallOptions();
+    options.enableEviction = true;
+    options.hardware.minResidentFrames = 0;
+    options.maxTextureBytes = 8;
+    DemandTextureLoader loader(options);
+    std::vector<std::shared_ptr<RegistrationSource>> sources;
+    std::vector<uint32_t> ids;
+    for (int i = 0; i < 3; ++i) {
+        sources.push_back(std::make_shared<RegistrationSource>());
+        sources.back()->failRead = true;
+        ids.push_back(loader.createTexture(sources.back(), singleLevel()));
+    }
+
+    // The loop of a client: launches until a launch requests nothing, with a limit on their number. A launch
+    // requests each texture whose resident flag is not set on the device, as the lookups do.
+    constexpr int MaxLaunches = 8;
+    std::vector<size_t> requestsOfEachLaunch;
+    DeviceContextBlock block;
+    for (int launch = 0; launch < MaxLaunches; ++launch) {
+        loader.launchPrepare(nullptr, block);
+        ASSERT_EQ(hipDeviceSynchronize(), hipSuccess);
+        ASSERT_TRUE(matches(block, Backend::HardwareTextures));
+        std::vector<uint32_t> requested;
+        for (const uint32_t id : ids)
+            if (!residentFlag(block, id))
+                requested.push_back(id);
+        requestsOfEachLaunch.push_back(requested.size());
+        if (requested.empty())
+            break;
+        const DeviceContext& context = deviceContext(block);
+        const uint32_t count = static_cast<uint32_t>(requested.size());
+        ASSERT_EQ(hipMemcpy(context.requests, requested.data(), requested.size() * sizeof(uint32_t),
+                            hipMemcpyHostToDevice), hipSuccess);
+        ASSERT_EQ(hipMemcpy(context.requestCount, &count, sizeof(count), hipMemcpyHostToDevice), hipSuccess);
+        Ticket ticket;
+        ASSERT_NO_THROW(ticket = loader.processRequests(nullptr, block));
+        ASSERT_EQ(ticket.numTasksRemaining(), 0);
+    }
+    EXPECT_EQ(requestsOfEachLaunch, (std::vector<size_t>{3, 0})) << "the loop ends at the second launch";
+
+    Statistics stats = loader.getStatistics();
+    EXPECT_EQ(stats.numResidentTextures, 3u);
+    EXPECT_EQ(stats.residentTextureBytes, 12u) << "4 bytes above the budget";
+    EXPECT_EQ(hardwareImpl(loader)->getMaxTextureMemory(), 8u);
+    EXPECT_EQ(stats.numFailedReads, 3u);
+    EXPECT_EQ(stats.numFailedRequests, 0u);
+    // No flag says that the bytes are above the budget: the fields are those of the VMM backend.
+    expectNoVmmCount(stats);
+    for (size_t i = 0; i < ids.size(); ++i) {
+        EXPECT_EQ(sources[i]->reads, 1u) << "texture " << ids[i];
+        ASSERT_NO_FATAL_FAILURE(expectTextureOfZeros(block, ids[i]));
+    }
+    // The passes freed nothing.
+    EXPECT_EQ(recordsOf(*faults.state, HipOperation::DestroySampler), 0u);
+    EXPECT_EQ(recordsOf(*faults.state, HipOperation::FreeArray), 0u);
+    EXPECT_EQ(recordsOf(*faults.state, HipOperation::FreeMipmapped), 0u);
+
+    // A pass for a fourth texture, with texels of 16 bytes: it evicts the three textures of zeros.
+    const uint32_t r = loader.createTexture(std::make_shared<RegistrationSource>(), singleLevel());
+    ASSERT_NO_FATAL_FAILURE(requestWithEviction(loader, {r}, block));
+    for (const uint32_t id : ids) {
+        EXPECT_EQ(textureObject(block, id), hipTextureObject_t{}) << "texture " << id;
+        EXPECT_FALSE(residentFlag(block, id)) << "texture " << id;
+    }
+    EXPECT_EQ(recordsOf(*faults.state, HipOperation::DestroySampler), 3u);
+    ASSERT_NO_FATAL_FAILURE(expectTexelsOfTheSource(block, r));
+    stats = loader.getStatistics();
+    EXPECT_EQ(stats.numResidentTextures, 1u);
+    EXPECT_EQ(stats.residentTextureBytes, 16u);
+    EXPECT_EQ(stats.numFailedReads, 3u);
+}
+
+// A read that fails for level 1 makes the whole texture zero. The load allocated the mipmapped array and copied
+// level 0 before: it frees the array, and then it makes the array of one texel.
+TEST_F(RegistrationErrors, ALevelThatFailsFreesTheLevelsOfBefore) {
+    ScopedFaults faults;
+    DemandTextureLoader loader(smallOptions());
+    auto source = sourceWithLevels(true);
+    source->failLevel = 1;
+    const uint32_t id = loader.createTexture(source, singleLevel());
+    DeviceContextBlock block;
+    request(loader, {id}, 1, block);
+
+    std::vector<HipOperation> order;
+    for (const auto& record : faults.state->records())
+        if (record.operation == HipOperation::AllocateMipmapped || record.operation == HipOperation::FreeMipmapped ||
+            record.operation == HipOperation::AllocateArray || record.operation == HipOperation::CreateSampler)
+            order.push_back(record.operation);
+    EXPECT_EQ(order, (std::vector<HipOperation>{HipOperation::AllocateMipmapped, HipOperation::FreeMipmapped,
+                                                HipOperation::AllocateArray, HipOperation::CreateSampler}));
+    // Two uploads: level 0 of the image, and the texel of zero.
+    EXPECT_EQ(recordsOf(*faults.state, HipOperation::Upload), 2u);
+    EXPECT_EQ(source->reads, 2u);
+    ASSERT_NO_FATAL_FAILURE(expectTextureOfZeros(block, id));
+    const Statistics stats = loader.getStatistics();
+    EXPECT_EQ(stats.numResidentTextures, 1u);
+    EXPECT_EQ(stats.residentTextureBytes, 4u);
+    EXPECT_EQ(stats.numFailedReads, 1u) << "1 for the texture, and not 1 for each level";
+}
+
+// A HIP call that makes the texture of zeros can fail: the allocation, the copy, the texture object, or the
+// free of the levels of before. That is the HIP error of each load. On the thread of the caller,
+// processRequests() throws std::runtime_error, with the HIP error and the reason of the read. The texture is
+// not resident. The failed read has its count and its log line from before the HIP call. The next launch
+// requests the texture again, and the load reads the image again.
+TEST_F(RegistrationErrors, AHipErrorOfTheTextureOfZerosThrowsOnTheThreadOfTheCaller) {
+    struct Case {
+        const char* name;
+        HipOperation operation;
+        bool levelFails;  // The read of level 1 fails, and not that of level 0.
+    };
+    const Case cases[] = {{"the allocation", HipOperation::AllocateArray, false},
+                          {"the copy", HipOperation::Upload, false},
+                          {"the texture object", HipOperation::CreateSampler, false},
+                          {"the free of the levels", HipOperation::FreeMipmapped, true}};
+    for (const Case& c : cases) {
+        SCOPED_TRACE(c.name);
+        ScopedFaults faults;
+        DemandTextureLoader loader(smallOptions());
+        auto source = sourceWithLevels(c.levelFails);
+        if (c.levelFails)
+            source->failLevel = 1;
+        else
+            source->failRead = true;
+        const uint32_t id = loader.createTexture(source, singleLevel());
+        // With a read of level 0 that fails, the load makes no HIP call of these operations but for the
+        // texture of zeros. The free of the levels is the first free of a mipmapped array of the load.
+        faults.state->fail(c.operation, hipErrorInvalidValue);
+
+        std::string text;
+        DeviceContextBlock block;
+        {
+            LoaderLogCapture log(LogLevel::Warn);
+            ASSERT_NO_FATAL_FAILURE(requestThrows(loader, {id}, text, block));
+            const std::string logged = log.stop();
+            // The loader wrote the line of the failed read before the HIP call. The HIP error has no line: the
+            // caller has the exception.
+            EXPECT_EQ(countLines(logged, zeroLine(id)), 1u) << logged;
+            EXPECT_EQ(countLines(logged, "did not load"), 0u) << logged;
+        }
+        EXPECT_TRUE(namesHipError(text, hipErrorInvalidValue)) << text;
+        EXPECT_NE(text.find("texture 0"), std::string::npos) << text;
+        EXPECT_NE(text.find(c.levelFails ? "a mip level of the image failed" : "the read of the image failed"),
+                  std::string::npos) << text;
+        Statistics stats = loader.getStatistics();
+        EXPECT_EQ(stats.numResidentTextures, 0u);
+        EXPECT_EQ(stats.residentTextureBytes, 0u);
+        EXPECT_EQ(stats.numFailedReads, 1u) << "the loader found the failed read before the HIP call";
+        EXPECT_EQ(stats.numFailedRequests, 0u) << "a failure on the thread of the caller does not count";
+        EXPECT_FALSE(residentFlag(block, id));
+        EXPECT_EQ(textureObject(block, id), hipTextureObject_t{});
+        const unsigned int reads = source->reads;
+        EXPECT_EQ(reads, c.levelFails ? 2u : 1u);
+
+        // The next pass, with no fault: the load reads the image again and makes the texture of zeros. The
+        // log gets no second line for the texture.
+        LoaderLogCapture log(LogLevel::Warn);
+        request(loader, {id}, 1, block);
+        ASSERT_NO_FATAL_FAILURE(expectTextureOfZeros(block, id));
+        EXPECT_EQ(source->reads, 2 * reads);
+        const std::string logged = log.stop();
+        stats = loader.getStatistics();
+        EXPECT_EQ(stats.numFailedReads, 2u);
+        EXPECT_EQ(stats.numFailedRequests, 0u);
+        EXPECT_EQ(stats.residentTextureBytes, 4u);
+        EXPECT_EQ(countLines(logged, "reads as zero"), 0u) << logged;
+        EXPECT_EQ(countLines(logged, "did not load"), 0u) << logged;
+    }
+}
+
+// The same on a thread of the pool: a pass with two textures. The HIP error is a failed request there: 1 in
+// numFailedRequests, and one line "did not load" for the texture. The failed read has its count and its line
+// "reads as zero" too. The other texture of the pass loads.
+TEST_F(RegistrationErrors, AHipErrorOfTheTextureOfZerosIsAFailedRequestOnAPoolThread) {
+    struct Case {
+        const char* name;
+        HipOperation operation;
+        bool levelFails;
+    };
+    // The other texture of the pass makes no HIP call of the operation that fails. For the allocation of an
+    // array it has two levels: its load allocates a mipmapped array. For the free of the levels it has one.
+    const Case cases[] = {{"the allocation", HipOperation::AllocateArray, false},
+                          {"the free of the levels", HipOperation::FreeMipmapped, true}};
+    for (const Case& c : cases) {
+        SCOPED_TRACE(c.name);
+        ScopedFaults faults;
+        DemandTextureLoader loader(smallOptions());
+        auto failing = sourceWithLevels(c.levelFails);
+        if (c.levelFails)
+            failing->failLevel = 1;
+        else
+            failing->failRead = true;
+        const uint32_t z = loader.createTexture(failing, singleLevel());
+        const uint32_t other = loader.createTexture(sourceWithLevels(!c.levelFails), singleLevel());
+        faults.state->fail(c.operation, hipErrorInvalidValue);
+
+        DeviceContextBlock block;
+        Ticket ticket;
+        const std::string failedRequest = "texture " + std::to_string(z) + " did not load";
+        {
+            LoaderLogCapture log(LogLevel::Warn);
+            ASSERT_NO_FATAL_FAILURE(recordRequests(loader, {z, other}, block));
+            EXPECT_NO_THROW(ticket = loader.processRequests(nullptr, block));
+            const std::string logged = log.stop();
+            // One line of each kind for the texture: the failed read, from before the HIP call, and the
+            // failed request, with the HIP error and the reason of the read.
+            EXPECT_EQ(countLines(logged, zeroLine(z)), 1u) << logged;
+            EXPECT_EQ(countLines(logged, "reads as zero"), 1u) << logged;
+            EXPECT_EQ(countLines(logged, failedRequest), 1u) << logged;
+            EXPECT_EQ(countLines(logged, "did not load"), 1u) << logged;
+            EXPECT_EQ(countLines(logged, hipGetErrorString(hipErrorInvalidValue)), 1u) << logged;
+        }
+        EXPECT_EQ(ticket.numTasksTotal(), 2);
+        EXPECT_EQ(ticket.numTasksRemaining(), 0);
+        loader.launchPrepare(nullptr, block);
+        ASSERT_EQ(hipDeviceSynchronize(), hipSuccess);
+        Statistics stats = loader.getStatistics();
+        EXPECT_EQ(stats.numResidentTextures, 1u);
+        EXPECT_EQ(stats.numFailedRequests, 1u);
+        EXPECT_EQ(stats.numFailedReads, 1u);
+        EXPECT_FALSE(residentFlag(block, z));
+        EXPECT_EQ(textureObject(block, z), hipTextureObject_t{});
+        ASSERT_NO_FATAL_FAILURE(expectTexelsOfTheSource(block, other, !c.levelFails));
+
+        // The next pass, with no fault: the texture is resident and zero. The log gets no second line of
+        // either kind.
+        LoaderLogCapture log(LogLevel::Warn);
+        request(loader, {z}, 1, block);
+        ASSERT_NO_FATAL_FAILURE(expectTextureOfZeros(block, z));
+        const std::string logged = log.stop();
+        stats = loader.getStatistics();
+        EXPECT_EQ(stats.numResidentTextures, 2u);
+        EXPECT_EQ(stats.numFailedReads, 2u);
+        EXPECT_EQ(stats.numFailedRequests, 1u);
+        EXPECT_EQ(countLines(logged, "did not load"), 0u) << logged;
+        EXPECT_EQ(countLines(logged, "reads as zero"), 0u) << logged;
+    }
+}
+
+// The host record of a texture of zeros keeps the size of the image, and not the size of the one texel. The
+// memory estimate of a later load of the texture needs it: the pass makes room for the image. A budget of 20
+// bytes has room for the texture of zeros (4 bytes) beside a texture of 16 bytes. After an unload of the
+// texture of zeros, the pass for it estimates the 16 bytes of its image, and evicts the other texture.
+TEST_F(RegistrationErrors, TheHostRecordOfATextureOfZerosKeepsTheSizeOfTheImage) {
+    auto options = smallOptions();
+    options.enableEviction = true;
+    options.hardware.minResidentFrames = 0;
+    options.maxTextureBytes = 20;
+    DemandTextureLoader loader(options);
+    auto failing = std::make_shared<RegistrationSource>();
+    failing->failRead = true;
+    const uint32_t z = loader.createTexture(failing, singleLevel());
+    const uint32_t r = loader.createTexture(std::make_shared<RegistrationSource>(), singleLevel());
+    DeviceContextBlock block;
+    ASSERT_NO_FATAL_FAILURE(requestWithEviction(loader, {z}, block));
+    // 4 bytes and 16 bytes are the 20 bytes of the budget: the pass for r evicts nothing.
+    ASSERT_NO_FATAL_FAILURE(requestWithEviction(loader, {r}, block));
+    ASSERT_NO_FATAL_FAILURE(expectTextureOfZeros(block, z));
+    ASSERT_EQ(loader.getStatistics().residentTextureBytes, 20u);
+
+    loader.unloadTexture(z);
+    ASSERT_EQ(loader.getStatistics().residentTextureBytes, 16u);
+    // The pass for z needs 16 bytes for the image of z, and 16 of the 20 bytes are in use: it evicts r.
+    ASSERT_NO_FATAL_FAILURE(requestWithEviction(loader, {z}, block));
+    EXPECT_EQ(textureObject(block, r), hipTextureObject_t{}) << "the pass made room for one texel, and not for the image";
+    ASSERT_NO_FATAL_FAILURE(expectTextureOfZeros(block, z));
+    const Statistics stats = loader.getStatistics();
+    EXPECT_EQ(stats.numResidentTextures, 1u);
+    EXPECT_EQ(stats.residentTextureBytes, 4u);
+    EXPECT_EQ(stats.numFailedReads, 2u);
+}
+
+// An allocation of the loader that fails in a load is no failed read. The test makes the point before a read
+// of the image throw std::bad_alloc, as an allocation of the buffer of the texels does: before the read of
+// level 0, and before the read of level 1. A pass with one texture throws std::bad_alloc. In a pass with two
+// textures the failure is a failed request. In each case the texture is not zero and not resident, and
+// numFailedReads does not count. The next pass loads the texture with its texels.
+TEST_F(RegistrationErrors, AnAllocationOfTheLoaderThatFailsInALoadIsNoFailedRead) {
+    for (int level : {0, 1}) {
+        for (bool onPoolThread : {false, true}) {
+            SCOPED_TRACE(testing::Message() << "before the read of level " << level
+                                            << (onPoolThread ? ", on a pool thread" : ", on the thread of the caller"));
+            ScopedFaults faults;
+            DemandTextureLoader loader(smallOptions());
+            auto source = sourceWithLevels(true);
+            const uint32_t id = loader.createTexture(source, singleLevel());
+            // Pixels in memory: the load of this texture reads no image source, so it does not come to the
+            // point. The point of level 0 is then the first one of the pass, and that of level 1 the second.
+            const std::array<unsigned char, 16> pixels{};
+            const uint32_t other = hardwareImpl(loader)->createTextureFromMemory(pixels.data(), 2, 2, 4, singleLevel());
+            faults.state->fail(HipOperation::LoadAllocation, hipErrorOutOfMemory, static_cast<size_t>(level) + 1);
+
+            LoaderLogCapture log(LogLevel::Warn);
+            DeviceContextBlock block;
+            if (onPoolThread) {
+                request(loader, {id, other}, 1, block);
+            } else {
+                ASSERT_NO_FATAL_FAILURE(recordRequests(loader, {id}, block));
+                EXPECT_THROW(loader.processRequests(nullptr, block), std::bad_alloc);
+                loader.launchPrepare(nullptr, block);
+                ASSERT_EQ(hipDeviceSynchronize(), hipSuccess);
+            }
+            Statistics stats = loader.getStatistics();
+            EXPECT_EQ(stats.numFailedReads, 0u);
+            EXPECT_EQ(stats.numFailedRequests, onPoolThread ? 1u : 0u);
+            EXPECT_EQ(stats.numResidentTextures, onPoolThread ? 1u : 0u);
+            EXPECT_EQ(stats.residentTextureBytes, onPoolThread ? 16u : 0u);
+            EXPECT_FALSE(residentFlag(block, id));
+            EXPECT_EQ(textureObject(block, id), hipTextureObject_t{});
+            // The point is before the read: the image has the reads of the levels of before.
+            EXPECT_EQ(source->reads, static_cast<unsigned int>(level));
+            // Before the read of level 1 the load had its mipmapped array: it frees the array.
+            EXPECT_EQ(recordsOf(*faults.state, HipOperation::AllocateMipmapped), level == 1 ? 1u : 0u);
+            EXPECT_EQ(recordsOf(*faults.state, HipOperation::FreeMipmapped), level == 1 ? 1u : 0u);
+            EXPECT_EQ(recordsOf(*faults.state, HipOperation::AllocateArray), onPoolThread ? 1u : 0u)
+                << "the load made no texture of zeros";
+
+            // The next pass, with no fault: the texture has its two levels.
+            request(loader, {id}, 1, block);
+            ASSERT_NO_FATAL_FAILURE(expectTexelsOfTheSource(block, id, true));
+            const std::string logged = log.stop();
+            stats = loader.getStatistics();
+            EXPECT_EQ(stats.numFailedReads, 0u);
+            EXPECT_EQ(stats.residentTextureBytes, (onPoolThread ? 16u : 0u) + 16u + 4u);
+            EXPECT_EQ(countLines(logged, "reads as zero"), 0u) << logged;
+            EXPECT_EQ(countLines(logged, "did not load"), onPoolThread ? 1u : 0u) << logged;
+        }
+    }
+}
+
+#ifdef USE_OIIO
+// A build with OpenImageIO. A texture that was registered by the name of a file that cannot be opened has no
+// image source: its load makes an image source of the file, in a block of its own. The point before the read
+// of that block throws std::bad_alloc. The handler of the block lets it through: it is no failed read, and
+// processRequests() throws it. With no fault, the file cannot be read, and that is a read that failed.
+TEST_F(RegistrationErrors, AnAllocationOfTheLoaderThatFailsInTheLoadOfAFileIsNoFailedRead) {
+    ScopedFaults faults;
+    DemandTextureLoader loader(smallOptions(1));
+    uint32_t id = InvalidTextureId;
+    ASSERT_NO_THROW(id = hardwareImpl(loader)->createTexture("registration-deliberately-missing-file.exr"));
+    faults.state->fail(HipOperation::LoadAllocation, hipErrorOutOfMemory);
+
+    DeviceContextBlock block;
+    ASSERT_NO_FATAL_FAILURE(recordRequests(loader, {id}, block));
+    EXPECT_THROW(loader.processRequests(nullptr, block), std::bad_alloc);
+    EXPECT_EQ(recordsOf(*faults.state, HipOperation::LoadAllocation), 1u) << "the load came to the point";
+    Statistics stats = loader.getStatistics();
+    EXPECT_EQ(stats.numFailedReads, 0u);
+    EXPECT_EQ(stats.numFailedRequests, 0u);
+    EXPECT_EQ(stats.numResidentTextures, 0u);
+    EXPECT_EQ(recordsOf(*faults.state, HipOperation::AllocateArray), 0u) << "the load made no texture of zeros";
+
+    request(loader, {id}, 1, block);
+    ASSERT_NO_FATAL_FAILURE(expectTextureOfZeros(block, id));
+    stats = loader.getStatistics();
+    EXPECT_EQ(stats.numFailedReads, 1u);
+    EXPECT_EQ(stats.residentTextureBytes, 4u);
+}
+#endif
 } // namespace
 } // namespace test
 } // namespace hip_demand
