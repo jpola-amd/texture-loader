@@ -36,29 +36,9 @@ namespace hip_demand::vmm {
 //  - The fields of this backend only are in Options::vmm (VmmOptions).
 //  - The loader does not examine Options::hardware.
 
-struct Statistics
-{
-    size_t       numTilesRead             = 0;
-    size_t       numBytesRead             = 0;
-    double       readTime                 = 0.0;
-    size_t       numTextures              = 0;
-    size_t       virtualTextureBytes      = 0;
-    size_t       deviceMemoryUsed         = 0;
-    size_t       bytesTransferredToDevice = 0;
-    unsigned int numEvictions             = 0;
-    /// Memory of the image tiles that are mapped now, and the most it has been.
-    size_t residentTileBytes     = 0;
-    size_t peakResidentTileBytes = 0;
-    /// Tile requests a pass did not serve for lack of room, over all passes. With room made by eviction they are
-    /// served by a later pass; see VmmOptions::strictPhysicalLimit for those that are not.
-    size_t numDeniedRequests = 0;
-    /// The last pass refused requests and had no tile to evict for them (VmmOptions::strictPhysicalLimit).
-    bool budgetExhausted = false;
-    /// Tiles and mip tails that the image source failed to read. They are resident and read as zero.
-    size_t numFailedReads = 0;
-    /// Tiles and mip tails that unloadTexture() and unloadAll() took away. They do not count in numEvictions.
-    size_t numUnloadedPages = 0;
-};
+// The counters of this loader are hip_demand::Statistics of DemandTextureLoader.h, for this loader and for the
+// hardware loader. This loader fills the fields of both backends and the fields of the VMM backend. It gives 0 and
+// false for the fields of the hardware backend, and 0 for numFailedOpens.
 
 class DemandTextureLoader
 {
@@ -100,11 +80,16 @@ class DemandTextureLoader
     /// Throws std::runtime_error for a HIP error on the thread of the caller. The pass then has no request.
     /// An error on a thread of the loader does not make the call throw, and the ticket completes. A request that
     /// fails there, and is not a failed read, is not resident: the next launch requests it again. The loader logs
-    /// it one time for its resource. A read that the image source failed is resident and reads as zero.
+    /// it one time for its resource and counts it in Statistics::numFailedRequests. A read that the image source
+    /// failed is resident and reads as zero: see Statistics::numFailedReads.
     /// After abort(): a ticket that is complete and has no task. The loader does not examine the block.
     virtual Ticket processRequests( hipStream_t stream, const DeviceContextBlock& block ) = 0;
 
-    virtual Statistics getStatistics() const                                               = 0;
+    /// Returns the counters of the loader. The call makes no HIP call. It takes the lock of the loader, so it
+    /// waits for a caller that is inside launchPrepare() or processRequests(): see abort().
+    /// The fields are not one moment of the loader while the workers have a pass in work: the loader reads them
+    /// one after the other.
+    virtual Statistics getStatistics() const = 0;
 
     /// Schedules the tiles and the mip tail of a texture to be unloaded by the next launchPrepare(), which clears
     /// their residence on the device and frees their memory. The call itself makes no HIP call. The texture stays

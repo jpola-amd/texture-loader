@@ -719,12 +719,6 @@ void DemandTextureLoaderImpl::failPublication( const char* message ) noexcept
     }
 }
 
-size_t DemandTextureLoaderImpl::failedRequestCount() const
-{
-    std::lock_guard lock( stats_.mutex );
-    return stats_.failedRequests;
-}
-
 void DemandTextureLoaderImpl::addTransferredBytes( size_t bytes )
 {
     std::lock_guard lock( stats_.mutex );
@@ -1226,6 +1220,7 @@ Statistics DemandTextureLoaderImpl::getStatistics() const
         stats.bytesTransferredToDevice = stats_.bytesTransferredToDevice;
         stats.numDeniedRequests        = stats_.deniedRequests;
         stats.numFailedReads           = stats_.failedReads;
+        stats.numFailedRequests        = stats_.failedRequests;
         stats.numUnloadedPages         = stats_.unloadedPages;
         stats.budgetExhausted          = stats_.budgetExhausted;
         stats.peakResidentTileBytes    = static_cast<size_t>( stats_.peakPagesInUse ) * pageSystem_.pageBytes();
@@ -1253,6 +1248,9 @@ Statistics DemandTextureLoaderImpl::getStatistics() const
         stats.readTime += image->getTotalReadTime();
         stats.virtualTextureBytes += getTextureSizeInBytes( image->getInfo() );
     }
+    stats.numImageSources = images.size();
+    // The fields of the hardware backend stay 0 and false. numFailedOpens stays 0: an image that does not open is
+    // a failed request here.
     return stats;
 }
 

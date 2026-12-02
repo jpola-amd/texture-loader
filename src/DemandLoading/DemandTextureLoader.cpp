@@ -39,20 +39,8 @@ Ticket DemandTextureLoader::processRequests(hipStream_t stream, const DeviceCont
     return impl_->processRequests(stream, block);
 }
 
-size_t DemandTextureLoader::getResidentTextureCount() const {
-    return impl_->getResidentTextureCount();
-}
-
-size_t DemandTextureLoader::getTotalTextureMemory() const {
-    return impl_->getTotalTextureMemory();
-}
-
-size_t DemandTextureLoader::getRequestCount() const {
-    return impl_->getRequestCount();
-}
-
-bool DemandTextureLoader::hadRequestOverflow() const {
-    return impl_->hadRequestOverflow();
+Statistics DemandTextureLoader::getStatistics() const {
+    return impl_->getStatistics();
 }
 
 void DemandTextureLoader::enableEviction(bool enable) {

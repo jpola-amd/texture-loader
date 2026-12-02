@@ -77,10 +77,10 @@ TEST_F(LoaderTestFixture, ImageSourceFormatsUseCorrectGpuStorage) {
                 }
             }
             expectedMemory += pixels.size();
-            EXPECT_EQ(loader_->getTotalTextureMemory(), expectedMemory);
+            EXPECT_EQ(loader_->getStatistics().residentTextureBytes, expectedMemory);
         }
     }
-    EXPECT_EQ(loader_->getResidentTextureCount(), 32u);
+    EXPECT_EQ(loader_->getStatistics().numResidentTextures, 32u);
 }
 
 TEST_F(LoaderTestFixture, FloatMipUploadPreservesHdrValues) {
@@ -100,7 +100,7 @@ TEST_F(LoaderTestFixture, FloatMipUploadPreservesHdrValues) {
     ASSERT_EQ(hipGetTextureObjectResourceDesc(&resource, texture), hipSuccess);
     if (resource.resType == hipResourceTypeArray) {
         // Keep coverage of the supported non-mip fallback on older devices.
-        EXPECT_EQ(loader_->getTotalTextureMemory(), 4u * 16);
+        EXPECT_EQ(loader_->getStatistics().residentTextureBytes, 4u * 16);
         std::vector<float> pixels(colors.size());
         ASSERT_EQ(hipMemcpy2DFromArray(pixels.data(), 4 * 16, resource.res.array.array,
                                           0, 0, 4 * 16, 1, hipMemcpyDeviceToHost), hipSuccess);
@@ -113,7 +113,7 @@ TEST_F(LoaderTestFixture, FloatMipUploadPreservesHdrValues) {
         ASSERT_EQ(hipMemcpy2DFromArray(pixels.data(), 2 * 16, level, 0, 0, 2 * 16, 1,
                                           hipMemcpyDeviceToHost), hipSuccess);
         EXPECT_EQ(pixels, (std::vector<float>{0, 4, 8, .5f, 8, 12, 16, .5f}));
-        EXPECT_EQ(loader_->getTotalTextureMemory(), (4u + 2u + 1u) * 16);
+        EXPECT_EQ(loader_->getStatistics().residentTextureBytes, (4u + 2u + 1u) * 16);
     }
 }
 
@@ -137,7 +137,7 @@ TEST_F(LoaderTestFixture, NativeChannelMemoryTextureCanReloadAfterUnload) {
                     EXPECT_EQ(pixels[i * 4 + c], c < channels ? source.pixels[i * channels + c]
                                                              : (c == 3 ? 255 : 0));
             loader_->unloadTexture(handle);
-            EXPECT_EQ(loader_->getTotalTextureMemory(), 0u);
+            EXPECT_EQ(loader_->getStatistics().residentTextureBytes, 0u);
         }
     }
 }
@@ -170,7 +170,7 @@ TEST_F(LoaderTestFixture, SuppliedMipLevelsSurviveUpload) {
                                           width * 16, width, hipMemcpyDeviceToHost), hipSuccess);
         EXPECT_EQ(pixels, source->mipPixels[index]);
     }
-    EXPECT_EQ(loader_->getTotalTextureMemory(), (16u + 4u + 1u) * 16);
+    EXPECT_EQ(loader_->getStatistics().residentTextureBytes, (16u + 4u + 1u) * 16);
 }
 
 TEST_F(LoaderTestFixture, FilenameHdrAnd16BitPixelsKeepTheirPrecision) {
@@ -372,7 +372,7 @@ protected:
                 }
             }
         }
-        EXPECT_EQ(loader_->getTotalTextureMemory(), bytes);
+        EXPECT_EQ(loader_->getStatistics().residentTextureBytes, bytes);
         std::cout << "Mip rounding payload=" << bytes << " max channel error=" << maximumError << '\n';
     }
     // wrapped: the image goes into a MipMapImageSource, which gives the chain of an image with one
@@ -399,8 +399,8 @@ protected:
             EXPECT_EQ(source->readLevels, reads);
             EXPECT_EQ(source->baseColorReads, 0u);
             loader_->unloadTexture(handle);
-            EXPECT_EQ(loader_->getResidentTextureCount(), 0u);
-            EXPECT_EQ(loader_->getTotalTextureMemory(), 0u);
+            EXPECT_EQ(loader_->getStatistics().numResidentTextures, 0u);
+            EXPECT_EQ(loader_->getStatistics().residentTextureBytes, 0u);
         }
     }
     TextureSamplingHarness harness_;
@@ -501,8 +501,8 @@ TEST_P(MipRoundingUploadTest, FailedSourceLevelNeverPublishesAndCanRetry) {
         const std::string logged = log.stop();
         EXPECT_EQ(loaded, 0u);
         EXPECT_EQ(countLines(logged, "texture " + std::to_string(handle) + " did not load"), 1u) << logged;
-        EXPECT_EQ(loader_->getResidentTextureCount(), 0u);
-        EXPECT_EQ(loader_->getTotalTextureMemory(), 0u);
+        EXPECT_EQ(loader_->getStatistics().numResidentTextures, 0u);
+        EXPECT_EQ(loader_->getStatistics().residentTextureBytes, 0u);
         loader_->launchPrepare(nullptr, block);
         ASSERT_EQ(hipDeviceSynchronize(), hipSuccess);
         hipTextureObject_t texture{};
@@ -530,7 +530,7 @@ TEST_P(MipRoundingUploadTest, FailedSourceLevelNeverPublishesAndCanRetry) {
         reads.insert(reads.end(), {0, 1, 2});
         EXPECT_EQ(source->readLevels, reads);
         loader_->unloadTexture(handle);
-        EXPECT_EQ(loader_->getTotalTextureMemory(), 0u);
+        EXPECT_EQ(loader_->getStatistics().residentTextureBytes, 0u);
     }
 }
 

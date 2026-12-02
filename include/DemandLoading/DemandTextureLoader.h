@@ -7,7 +7,8 @@
 /// Errors. The constructor, createTexture(), launchPrepare() and processRequests() throw
 /// std::invalid_argument for a wrong option or argument, and std::runtime_error for a HIP error or
 /// a limit. An error on a thread of the loader cannot reach the caller: it goes to the log of the
-/// loader, one time for each texture. The loader has no error code and no "last error".
+/// loader, one time for each texture, and into Statistics::numFailedRequests. The loader has no
+/// error code and no "last error".
 /// std::bad_alloc leaves each function as it is: the loader does not change it into another type.
 
 #include "DemandLoading/DeviceContext.h"
@@ -180,6 +181,82 @@ inline bool operator!=( const TextureDescriptor& a, const TextureDescriptor& b )
 /// The loader gives this id to no texture. createTexture() never returns it.
 inline constexpr uint32_t InvalidTextureId = UINT32_MAX;
 
+/// The counters of one loader, from getStatistics(). Each loader returns this struct. A field
+/// that a backend does not count is 0 or false for that backend.
+struct Statistics
+{
+    // Both backends.
+
+    /// Textures that are registered. VMM: without the empty cells of a UDIM grid.
+    size_t numTextures = 0;
+    /// Different image sources of these textures. Two ids of one image source count one time.
+    /// Hardware textures: each id has an image of its own, so the number is numTextures.
+    size_t numImageSources = 0;
+    /// Images that did not open after createTexture(). No backend counts them yet: 0.
+    /// Hardware textures: createTexture() opens the image of an image source, and it throws
+    /// when the image does not open.
+    /// VMM: an image that does not open is a failed request. See numFailedRequests.
+    size_t numFailedOpens = 0;
+    /// Reads that the image source failed.
+    /// VMM: tiles and mip tails. What failed is resident and reads as zero.
+    /// Hardware textures: 0. The loader does not count a failed read. The texture is not
+    /// resident, and the log of the loader has the failure one time for the texture.
+    size_t numFailedReads = 0;
+    /// Requests that a thread of the loader left with another error: a HIP error or a limit.
+    /// Such a request is not resident. The next launch requests it again, and it counts again.
+    /// A count that grows with each launch says that the cause stays.
+    /// Hardware textures: 1 for each texture whose load failed on a thread of the loader.
+    /// VMM: 1 for each request that failed on a worker. Two more failures count:
+    ///  - A pass that failed before a worker got its requests: each request of the pass.
+    ///  - A pass whose last update of the device failed: each resource that the pass loaded.
+    ///    Such a resource is not lost. It is loaded, and the device does not know it yet. It
+    ///    becomes resident with the next launchPrepare() or processRequests(), and a launch
+    ///    after that does not request it again.
+    /// A failure on the thread of the caller does not count: the call throws it.
+    size_t numFailedRequests = 0;
+
+    // Hardware textures. The VMM backend gives 0 and false.
+
+    /// Textures that are resident now.
+    size_t numResidentTextures = 0;
+    /// Bytes of the texels of the textures that are resident now. A texture whose device
+    /// memory a HIP error did not let the loader free counts until a later call frees it.
+    /// Options::maxTextureBytes limits this number.
+    size_t residentTextureBytes = 0;
+    /// Requests of the last launch, as the device counted them: the number that the last
+    /// processRequests() read. Can be more than Options::maxRequests.
+    size_t numRequests = 0;
+    /// The last launch had more requests than Options::maxRequests.
+    bool requestOverflow = false;
+
+    // VMM. The hardware backend gives 0 and false.
+
+    /// Tiles and bytes that the image sources read, and the time of these reads in seconds.
+    size_t numTilesRead = 0;
+    size_t numBytesRead = 0;
+    double readTime     = 0.0;
+    /// Bytes of each mip level of each image source.
+    size_t virtualTextureBytes = 0;
+    /// Device memory of the loader: the pages of the tiles and the buffers of the loader.
+    size_t deviceMemoryUsed = 0;
+    /// Bytes of the tiles and the mip tails that the loader copied to the device.
+    size_t bytesTransferredToDevice = 0;
+    /// Tiles that the loader evicted.
+    unsigned int numEvictions = 0;
+    /// Memory of the tiles that are mapped now, and the largest value so far.
+    /// Options::maxTextureBytes limits this number.
+    size_t residentTileBytes     = 0;
+    size_t peakResidentTileBytes = 0;
+    /// Requests for a tile that a pass did not serve because the budget had no room, over all
+    /// passes. A later pass serves them when an eviction made room. See
+    /// VmmOptions::strictPhysicalLimit for those that no pass serves.
+    size_t numDeniedRequests = 0;
+    /// The last pass refused requests and had no tile to evict (VmmOptions::strictPhysicalLimit).
+    bool budgetExhausted = false;
+    /// Tiles and mip tails that unloadTexture() and unloadAll() took. Not a part of numEvictions.
+    size_t numUnloadedPages = 0;
+};
+
 /// The state of one request pass. A copy shares the state. Each loader returns this type from
 /// processRequests().
 /// A ticket with no pass has both counts at 0, and wait() returns at once.
@@ -300,17 +377,23 @@ public:
     ///  - A read that the image source failed. The texture is not resident, and the loader logs
     ///    the failure one time for the texture.
     ///  - An error on a thread of the loader. The pass loads two or more textures on these
-    ///    threads. The error goes to the log of the loader one time for each texture. The texture
-    ///    is not resident, and the next launch requests it again.
+    ///    threads. The error goes to the log of the loader one time for each texture, and into
+    ///    Statistics::numFailedRequests. The texture is not resident, and the next launch
+    ///    requests it again.
     /// After abort() the call returns a complete ticket with no request, and the loader does not
     /// examine the block.
     Ticket processRequests(hipStream_t stream, const DeviceContextBlock& block);
 
-    // Statistics
-    size_t getResidentTextureCount() const;
-    size_t getTotalTextureMemory() const;
-    size_t getRequestCount() const;
-    bool hadRequestOverflow() const;
+    /// Returns the counters of the loader. The call makes no HIP call.
+    /// The call takes the lock of the loader. So it waits while another thread is inside a
+    /// function of the loader that holds the lock during its HIP calls: launchPrepare(), an
+    /// eviction of processRequests(), unloadTexture() and unloadAll().
+    /// This loader fills the fields of both backends and the fields of the hardware backend. It
+    /// gives 0 and false for the fields of the VMM backend, and 0 for numFailedOpens and
+    /// numFailedReads.
+    /// The fields are not one moment of the loader when another thread has a request pass in
+    /// work: the loader reads them one after the other.
+    Statistics getStatistics() const;
 
     // Eviction control
     void enableEviction(bool enable);

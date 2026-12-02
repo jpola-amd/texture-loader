@@ -257,9 +257,7 @@ hip_demand::Ticket ticket = loader.processRequests(stream, block);
 | `launchPrepare(stream, block)` | Prepare the launch and fill a `DeviceContextBlock` |
 | `processRequests(stream, block)` | Load the requests of the launch that used the block |
 | `unloadTexture(id)` / `unloadTextureTiles(id)` | Unload a texture immediately |
-| `getResidentTextureCount()` | Number of loaded textures |
-| `getTotalTextureMemory()` | GPU memory usage |
-| `hadRequestOverflow()` | Check if buffer overflowed |
+| `getStatistics()` | The counters of the loader, as one `Statistics` struct |
 
 #### The device context block
 
@@ -485,7 +483,8 @@ options.maxRequests = 1920 * 1080;  // ~8 MB GPU memory
     `std::invalid_argument`. The tiles of one launch can go beyond the budget: see `VmmOptions::strictPhysicalLimit`.
 - Enable `enableEviction` for large texture sets
 - Disable eviction if working set fits in memory (faster)
-- Monitor with `getTotalTextureMemory()` and `getResidentTextureCount()`
+- Monitor with `getStatistics()`: `residentTextureBytes` and `numResidentTextures` (hardware loader),
+  `residentTileBytes` (VMM loader)
 
 ### Mip Levels
 

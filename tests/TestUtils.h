@@ -93,14 +93,14 @@ inline DeviceContext preparedContext(DemandTextureLoader& loader, hipStream_t st
 }
 
 /// One request pass of a hardware loader for the block. Returns the number of textures that the
-/// pass made resident: the growth of getResidentTextureCount(). A pass that also evicts gives a
-/// smaller number.
+/// pass made resident: the growth of Statistics::numResidentTextures. A pass that also evicts
+/// gives a smaller number.
 /// The hardware pass does its work in the call, so its ticket must be complete here.
 inline size_t loadedByPass(DemandTextureLoader& loader, hipStream_t stream, const DeviceContextBlock& block) {
-    const size_t before = loader.getResidentTextureCount();
+    const size_t before = loader.getStatistics().numResidentTextures;
     const Ticket ticket = loader.processRequests(stream, block);
     EXPECT_EQ(ticket.numTasksRemaining(), 0) << "the ticket of a hardware pass is complete when the call returns";
-    const size_t after = loader.getResidentTextureCount();
+    const size_t after = loader.getStatistics().numResidentTextures;
     return after > before ? after - before : 0;
 }
 

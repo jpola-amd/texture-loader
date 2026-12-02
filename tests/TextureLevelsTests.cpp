@@ -171,7 +171,7 @@ protected:
             EXPECT_NE(hipGetMipmappedArrayLevel(&extra, resource.res.mipmap.mipmap, static_cast<unsigned int>(levels)),
                       hipSuccess) << "The texture has a level that the image source does not have";
         }
-        EXPECT_EQ(loader_->getTotalTextureMemory(), bytes);
+        EXPECT_EQ(loader_->getStatistics().residentTextureBytes, bytes);
         // The sampler record: the lookups tex2DCubic() and tex2DGradLinearMip() take the number of
         // levels from it.
         TextureSampler record{};
@@ -249,7 +249,7 @@ TEST_F(TextureLevelsTest, ImageWithOneLevelGivesOneLevel) {
         ASSERT_NO_FATAL_FAILURE(expectLookups(handle, chain));
         EXPECT_EQ(source->readLevels, (std::vector<unsigned int>{0}));
         loader_->unloadTexture(handle);
-        EXPECT_EQ(loader_->getTotalTextureMemory(), 0u);
+        EXPECT_EQ(loader_->getStatistics().residentTextureBytes, 0u);
     }
 }
 
@@ -272,7 +272,7 @@ TEST_F(TextureLevelsTest, ImageWithLevelsGivesEachLevel) {
             reads.push_back(level);
         EXPECT_EQ(source->readLevels, reads);
         loader_->unloadTexture(handle);
-        EXPECT_EQ(loader_->getTotalTextureMemory(), 0u);
+        EXPECT_EQ(loader_->getStatistics().residentTextureBytes, 0u);
     }
 }
 
@@ -294,7 +294,7 @@ TEST_F(TextureLevelsTest, ImageInAMipMapImageSourceGivesTheChainOfTheWrapper) {
         ASSERT_NO_FATAL_FAILURE(expectLookups(handle, chain));
         EXPECT_EQ(source->readLevels, (std::vector<unsigned int>{0}));
         loader_->unloadTexture(handle);
-        EXPECT_EQ(loader_->getTotalTextureMemory(), 0u);
+        EXPECT_EQ(loader_->getStatistics().residentTextureBytes, 0u);
     }
 }
 
@@ -322,7 +322,7 @@ TEST_F(TextureLevelsTest, ImageWithAPartOfTheChainGivesExactlyItsLevels) {
 
         // The same levels after an unload and a new load.
         loader_->unloadTexture(handle);
-        EXPECT_EQ(loader_->getTotalTextureMemory(), 0u);
+        EXPECT_EQ(loader_->getStatistics().residentTextureBytes, 0u);
         uint32_t again = InvalidTextureId;
         ASSERT_NO_FATAL_FAILURE(load(source, again, texture));
         EXPECT_EQ(again, handle);
@@ -364,7 +364,7 @@ TEST_F(TextureLevelsTest, PixelsInMemoryGiveOneLevel) {
     hipResourceDesc resource{};
     ASSERT_EQ(hipGetTextureObjectResourceDesc(&resource, texture), hipSuccess);
     EXPECT_EQ(resource.resType, hipResourceTypeArray);
-    EXPECT_EQ(loader_->getTotalTextureMemory(), pixels.size());
+    EXPECT_EQ(loader_->getStatistics().residentTextureBytes, pixels.size());
     TextureSampler record{};
     ASSERT_EQ(hipMemcpy(&record, context.samplers + handle, sizeof(record), hipMemcpyDeviceToHost), hipSuccess);
     EXPECT_EQ(record.desc.numMipLevels, 1u);

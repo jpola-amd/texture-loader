@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: MIT
-// Tests for the VMM loader's getStatistics().
+// Tests for the VMM loader's getStatistics(). The struct is hip_demand::Statistics of DemandTextureLoader.h, for
+// both loaders. The tests of the request pass (VmmPassFailureTests.cpp) show numFailedRequests, and those of the
+// eviction and of the unloads show the counters of their work.
 
+#include "TestUtils.h"
 #include "VmmLoaderTestUtils.h"
 #include <ImageSource/TextureInfo.h>
 
@@ -12,6 +15,38 @@ constexpr size_t pageBytes = PageSystem::PAGE_BYTES;
 
 class VmmStatisticsTest : public VmmLoaderTest
 {
+  protected:
+    // The four fields that only the hardware backend fills.
+    static void expectNoHardwareCount( const Statistics& stats )
+    {
+        EXPECT_EQ( stats.numResidentTextures, 0u );
+        EXPECT_EQ( stats.residentTextureBytes, 0u );
+        EXPECT_EQ( stats.numRequests, 0u );
+        EXPECT_FALSE( stats.requestOverflow );
+    }
+};
+
+// An image whose open() throws.
+class ClosedImage : public TestImage
+{
+  public:
+    using TestImage::TestImage;
+    void open( TextureInfo* ) override { throw std::runtime_error( "the image of the test does not open" ); }
+};
+
+// An image that says how long its reads took.
+class TimedImage : public TestImage
+{
+  public:
+    TimedImage( double readTime )
+        : TestImage( 256, 256, 1, true, 0 )
+        , readTime_( readTime )
+    {
+    }
+    double getTotalReadTime() const override { return readTime_; }
+
+  private:
+    double readTime_;
 };
 
 }  // namespace
@@ -30,6 +65,17 @@ TEST_F( VmmStatisticsTest, FreshLoaderHasNoActivity )
     EXPECT_EQ( stats.deviceMemoryUsed, context_.residenceBits.sizeInBytes() + options_.maxTextures * sizeof( DeviceTextureInfo )
                                            + context_.referenceBits.sizeInBytes() + context_.requestedResources.sizeInBytes()
                                            + context_.processedResources.sizeInBytes() + context_.counters.sizeInBytes() );
+    // The other fields of the VMM backend and of both backends.
+    EXPECT_EQ( stats.numImageSources, 0u );
+    EXPECT_EQ( stats.numFailedOpens, 0u );
+    EXPECT_EQ( stats.numFailedReads, 0u );
+    EXPECT_EQ( stats.numFailedRequests, 0u );
+    EXPECT_EQ( stats.residentTileBytes, 0u );
+    EXPECT_EQ( stats.peakResidentTileBytes, 0u );
+    EXPECT_EQ( stats.numDeniedRequests, 0u );
+    EXPECT_FALSE( stats.budgetExhausted );
+    EXPECT_EQ( stats.numUnloadedPages, 0u );
+    expectNoHardwareCount( stats );
 }
 
 TEST_F( VmmStatisticsTest, LoadedTilesAreCounted )
@@ -40,6 +86,7 @@ TEST_F( VmmStatisticsTest, LoadedTilesAreCounted )
     const Statistics            before  = loader_->getStatistics();
     const size_t                contextBytes = before.deviceMemoryUsed;
     EXPECT_EQ( before.numTextures, 1u );
+    EXPECT_EQ( before.numImageSources, 1u );
     EXPECT_EQ( before.numTilesRead, 0u );
     EXPECT_EQ( before.bytesTransferredToDevice, 0u );
 
@@ -67,8 +114,86 @@ TEST_F( VmmStatisticsTest, SharedImagesAreCountedOnce )
 
     const Statistics stats = loader_->getStatistics();
     EXPECT_EQ( stats.numTextures, 2u );
+    EXPECT_EQ( stats.numImageSources, 1u ) << "two ids of one image source count one time";
     EXPECT_EQ( stats.numTilesRead, 16u );
     EXPECT_EQ( stats.virtualTextureBytes, getTextureSizeInBytes( image->getInfo() ) );
+}
+
+// numImageSources is the number of different image sources of the textures.
+TEST_F( VmmStatisticsTest, EachImageSourceCountsOneTime )
+{
+    createLoader( false );
+    const auto first  = std::make_shared<TestImage>( 256, 256, 1, true, 1 );
+    const auto second = std::make_shared<TestImage>( 256, 256, 1, true, 2 );
+    loader_->createTexture( first, TextureDescriptor{} );
+    loader_->createTexture( second, TextureDescriptor{} );
+    loader_->createTexture( first, TextureDescriptor{} );
+
+    const Statistics stats = loader_->getStatistics();
+    EXPECT_EQ( stats.numTextures, 3u );
+    EXPECT_EQ( stats.numImageSources, 2u );
+}
+
+// readTime is the sum of the read times of the image sources. An image source of two ids counts one time.
+TEST_F( VmmStatisticsTest, ReadTimeIsTheSumOfTheImageSources )
+{
+    createLoader( false );
+    const auto first = std::make_shared<TimedImage>( 0.25 );
+    loader_->createTexture( first, TextureDescriptor{} );
+    loader_->createTexture( std::make_shared<TimedImage>( 0.5 ), TextureDescriptor{} );
+    loader_->createTexture( first, TextureDescriptor{} );
+
+    EXPECT_EQ( loader_->getStatistics().readTime, 0.75 );
+}
+
+// The fields of the hardware backend stay 0 and false: the resident textures and their bytes, the number of
+// requests of the last launch, and the overflow flag. The loader takes Options::maxRequests requests of a launch
+// and gives no sign of more.
+TEST_F( VmmStatisticsTest, TheFieldsOfTheHardwareBackendStayZero )
+{
+    Options options     = defaultOptions();
+    options.maxRequests = 2;
+    createLoader( options );
+    const DeviceTextureInfo info =
+        loadTextureInfo( loader_->createTexture( std::make_shared<TestImage>( 1024, 1024, 1, false, 0 ), TextureDescriptor{} ) );
+
+    // The launch reads three tiles that are not resident. The pass takes two requests.
+    std::vector<uint32_t> tiles;
+    for( uint32_t x = 0; x < 3; ++x )
+        tiles.push_back( pageResourceId( tilePageId( info, 0, x, 0 ) ) );
+    Ticket ticket = requestResources( tiles );
+    EXPECT_EQ( ticket.numTasksTotal(), 2 );
+
+    const Statistics stats = loader_->getStatistics();
+    EXPECT_EQ( stats.numTextures, 1u );
+    EXPECT_EQ( stats.residentTileBytes, 2 * pageBytes ) << "the number of this backend for its resident memory";
+    expectNoHardwareCount( stats );
+}
+
+// No backend fills numFailedOpens yet. An image that does not open is a failed request of this loader: the
+// texture is not resident, the next launch requests it again, and each failure counts in numFailedRequests.
+TEST_F( VmmStatisticsTest, AnImageThatDoesNotOpenIsAFailedRequest )
+{
+    createLoader( false );
+    const uint32_t texture = loader_->createTexture( std::make_shared<ClosedImage>( 256, 256, 1, true, 0 ), TextureDescriptor{} );
+    const uint32_t resource = textureInfoResourceId( texture );
+
+    hip_demand::test::LoaderLogCapture log;
+    for( uint32_t launch = 1; launch <= 2; ++launch )
+    {
+        SCOPED_TRACE( testing::Message() << "launch " << launch );
+        Ticket ticket = requestResources( { resource } );
+        EXPECT_EQ( ticket.numTasksTotal(), 1 );
+        EXPECT_EQ( ticket.numTasksRemaining(), 0 );
+        EXPECT_FALSE( isResourceResident( resource ) );
+        const Statistics stats = loader_->getStatistics();
+        EXPECT_EQ( stats.numFailedRequests, launch );
+        EXPECT_EQ( stats.numFailedOpens, 0u );
+        EXPECT_EQ( stats.numFailedReads, 0u );
+        EXPECT_EQ( stats.numTextures, 1u );
+    }
+    const std::string logged = log.stop();
+    EXPECT_EQ( hip_demand::test::countLines( logged, "the image of the test does not open" ), 1u ) << logged;
 }
 
 TEST_F( VmmStatisticsTest, EmptyUdimCellsAreNotTextures )
@@ -79,6 +204,7 @@ TEST_F( VmmStatisticsTest, EmptyUdimCellsAreNotTextures )
 
     const Statistics stats = loader_->getStatistics();
     EXPECT_EQ( stats.numTextures, 2u );
+    EXPECT_EQ( stats.numImageSources, 1u );
     EXPECT_EQ( stats.virtualTextureBytes, getTextureSizeInBytes( image->getInfo() ) );
 }
 

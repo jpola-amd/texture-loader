@@ -383,8 +383,8 @@ TEST_F( VmmBlockTest, EachLoaderRefusesTheBlockOfTheOther )
 
     // The hardware loader refuses the block of the VMM loader, with the same exception.
     EXPECT_THROW( hardware.processRequests( stream_, vmmBlock ), std::invalid_argument );
-    EXPECT_EQ( hardware.getRequestCount(), 0u );
-    EXPECT_EQ( hardware.getResidentTextureCount(), 0u );
+    EXPECT_EQ( hardware.getStatistics().numRequests, 0u );
+    EXPECT_EQ( hardware.getStatistics().numResidentTextures, 0u );
     ASSERT_EQ( hipStreamSynchronize( stream_ ), hipSuccess );
     EXPECT_EQ( readWord( vmm::deviceContext( vmmBlock ).counters ), counterMarker );
 
@@ -392,7 +392,7 @@ TEST_F( VmmBlockTest, EachLoaderRefusesTheBlockOfTheOther )
     Ticket hardwareTicket = hardware.processRequests( stream_, hardwareBlock );
     EXPECT_EQ( hardwareTicket.numTasksTotal(), 1 );
     EXPECT_EQ( hardwareTicket.numTasksRemaining(), 0 );
-    EXPECT_EQ( hardware.getResidentTextureCount(), 1u );
+    EXPECT_EQ( hardware.getStatistics().numResidentTextures, 1u );
     ASSERT_NO_FATAL_FAILURE( expectOwnBlockLoadsTheTile( vmmBlock ) );
 }
 
