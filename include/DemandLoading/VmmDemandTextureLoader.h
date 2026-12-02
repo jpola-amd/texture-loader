@@ -1,6 +1,9 @@
 #pragma once
 
 #include <DemandLoading/VmmDeviceContext.h>
+// TextureDescriptor. This include is here until the one loader class has each type. It stays after
+// VmmDeviceContext.h, which includes the HIP header that DemandTextureLoader.h needs.
+#include <DemandLoading/DemandTextureLoader.h>
 #include <ImageSource/ImageSource.h>
 #include <cstdint>
 #include <filesystem>
@@ -10,21 +13,15 @@
 
 namespace hip_demand::vmm {
 
-struct TextureDescriptor
-{
-    hipTextureAddressMode addressMode[2]   = { hipAddressModeWrap, hipAddressModeWrap };
-    hipTextureFilterMode  filterMode       = hipFilterModeLinear;
-    hipTextureFilterMode  mipmapFilterMode = hipFilterModeLinear;
-    bool                  normalizedCoords = true;
-    /// Maximum number of samples tex2DGrad takes along the major axis of a pixel's footprint, 1 to 16, like
-    /// hipTextureDesc::maxAnisotropy. 1 selects isotropic filtering.
-    unsigned int maxAnisotropy = 1;
-    /// The image is sRGB encoded. The sampler decodes the first three channels of a texel to linear before it
-    /// filters, like hipTextureDesc::sRGB. A fourth channel is alpha and is not decoded.
-    /// Only for images of HIP_AD_FORMAT_UNSIGNED_INT8. The flag has no effect on another format: the image source
-    /// must give linear values for it.
-    bool sRGB = false;
-};
+// The descriptor of a texture is hip_demand::TextureDescriptor of DemandTextureLoader.h, for this loader and for the
+// hardware loader. The VMM sampler obeys each field:
+//  - maxAnisotropy is the most samples that tex2DGrad takes along the long axis of the footprint of a pixel, like
+//    hipTextureDesc::maxAnisotropy.
+//  - sRGB: the sampler decodes the first three channels of a texel to linear before it filters, like
+//    hipTextureDesc::sRGB. A fourth channel is alpha and is not decoded. Only for images of
+//    HIP_AD_FORMAT_UNSIGNED_INT8. The flag has no effect on another format: the image source must give linear
+//    values for it.
+// The texture has the mip levels of its image source. The loader builds no level.
 
 // Declared here, so that the names in Ticket mean this class also where hip_demand::TicketImpl of Ticket.h is visible.
 class TicketImpl;
