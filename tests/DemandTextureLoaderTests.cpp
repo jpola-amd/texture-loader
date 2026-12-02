@@ -131,12 +131,13 @@ TEST_F(HipTestFixture, DefaultConstruction) {
     std::unique_ptr<DemandTextureLoader> created;
     ASSERT_NO_THROW(created = std::make_unique<DemandTextureLoader>());
     DemandTextureLoader& loader = *created;
-    EXPECT_NE(loader.getDeviceContext().samplers, nullptr);
+    const DeviceContext context = preparedContext(loader);
+    EXPECT_NE(context.samplers, nullptr);
     EXPECT_EQ(loader.getResidentTextureCount(), 0u);
     EXPECT_EQ(loader.getTotalTextureMemory(), 0u);
     EXPECT_FALSE(loader.isAborted());
     // The defaults of Options: 8192 requests for one launch, and no memory budget.
-    EXPECT_EQ(loader.getDeviceContext().maxRequests, 8192u);
+    EXPECT_EQ(context.maxRequests, 8192u);
     EXPECT_EQ(loader.getMaxTextureMemory(), 0u);
 }
 
@@ -176,7 +177,7 @@ TEST_F(HipTestFixture, CustomOptions) {
     std::unique_ptr<DemandTextureLoader> created;
     ASSERT_NO_THROW(created = std::make_unique<DemandTextureLoader>(options));
     DemandTextureLoader& loader = *created;
-    EXPECT_EQ(loader.getDeviceContext().maxRequests, 512u);
+    EXPECT_EQ(preparedContext(loader).maxRequests, 512u);
     EXPECT_EQ(loader.getMaxTextureMemory(), 512u * 1024u * 1024u);
 }
 
@@ -189,13 +190,15 @@ TEST_F(HipTestFixture, CustomOptions) {
 // and reads that record.
 static TextureSampler loadedSampler(DemandTextureLoader& loader, uint32_t id) {
     TextureSampler sampler{};
-    loader.launchPrepare();
-    const DeviceContext context = loader.getDeviceContext();
+    DeviceContextBlock block;
+    loader.launchPrepare(nullptr, block);
+    EXPECT_TRUE(matches(block, Backend::HardwareTextures));
+    const DeviceContext& context = hip_demand::deviceContext(block);
     const uint32_t count = 1;
     EXPECT_EQ(hipMemcpy(context.requests, &id, sizeof(id), hipMemcpyHostToDevice), hipSuccess);
     EXPECT_EQ(hipMemcpy(context.requestCount, &count, sizeof(count), hipMemcpyHostToDevice), hipSuccess);
-    EXPECT_EQ(loader.processRequests(nullptr, context), 1u);
-    loader.launchPrepare();
+    EXPECT_EQ(loader.processRequests(nullptr, block), 1u);
+    loader.launchPrepare(nullptr, block);
     EXPECT_EQ(hipDeviceSynchronize(), hipSuccess);
     EXPECT_EQ(hipMemcpy(&sampler, context.samplers + id, sizeof(sampler), hipMemcpyDeviceToHost), hipSuccess);
     return sampler;
@@ -250,7 +253,7 @@ TEST_F(LoaderTestFixture, CreateTextureFromNullImageSource) {
     
     EXPECT_THROW(loader_->createTexture(nullSource), std::invalid_argument);
     // The call that threw used no id.
-    EXPECT_EQ(loader_->getDeviceContext().maxTextures, 0u);
+    EXPECT_EQ(preparedContext(*loader_).maxTextures, 0u);
 }
 
 TEST_F(LoaderTestFixture, CreateMultipleTextures) {
@@ -283,7 +286,7 @@ TEST_F(LoaderTestFixture, CreateTextureInvalidParams) {
     EXPECT_THROW(loader_->createTextureFromMemory(imageData.data(), 64, 64, 0), std::invalid_argument);
 
     // No call above used an id.
-    EXPECT_EQ(loader_->getDeviceContext().maxTextures, 0u);
+    EXPECT_EQ(preparedContext(*loader_).maxTextures, 0u);
 }
 
 TEST_F(LoaderTestFixture, CreateTextureWithDescriptor) {
@@ -305,9 +308,12 @@ TEST_F(LoaderTestFixture, CreateTextureWithDescriptor) {
 // Device Context Tests
 // ============================================================================
 
-TEST_F(LoaderTestFixture, GetDeviceContext) {
-    DeviceContext ctx = loader_->getDeviceContext();
-    
+TEST_F(LoaderTestFixture, ContextOfTheFirstLaunch) {
+    DeviceContextBlock block;
+    loader_->launchPrepare(nullptr, block);
+    ASSERT_TRUE(matches(block, Backend::HardwareTextures));
+    const DeviceContext& ctx = hip_demand::deviceContext(block);
+
     EXPECT_NE(ctx.textures, nullptr);
     EXPECT_NE(ctx.requests, nullptr);
     EXPECT_NE(ctx.residentFlags, nullptr);
@@ -326,10 +332,11 @@ TEST_F(LoaderTestFixture, LaunchPrepare) {
     ASSERT_EQ(hipStreamCreate(&stream), hipSuccess);
     
     // Should not throw or fail
-    loader_->launchPrepare(stream);
-    
-    DeviceContext ctx = loader_->getDeviceContext();
-    EXPECT_NE(ctx.textures, nullptr);
+    DeviceContextBlock block;
+    loader_->launchPrepare(stream, block);
+
+    EXPECT_TRUE(matches(block, Backend::HardwareTextures));
+    EXPECT_NE(hip_demand::deviceContext(block).textures, nullptr);
     
     ASSERT_EQ(hipStreamDestroy(stream), hipSuccess) << "Failed to destroy stream";
 }
@@ -397,18 +404,22 @@ TEST_F(HipTestFixture, EvictionPriorityStartsNormalAndUpdateDecidesTheEviction) 
         const uint32_t b = loader.createTextureFromMemory(pixels.data(), 16, 16, 4);
         const uint32_t c = loader.createTextureFromMemory(pixels.data(), 16, 16, 4);
         const auto request = [&](uint32_t id) {
-            loader.launchPrepare();
-            const DeviceContext context = loader.getDeviceContext();
+            DeviceContextBlock block;
+            loader.launchPrepare(nullptr, block);
+            ASSERT_TRUE(matches(block, Backend::HardwareTextures));
+            const DeviceContext& context = hip_demand::deviceContext(block);
             const uint32_t count = 1;
             ASSERT_EQ(hipMemcpy(context.requests, &id, sizeof(id), hipMemcpyHostToDevice), hipSuccess);
             ASSERT_EQ(hipMemcpy(context.requestCount, &count, sizeof(count), hipMemcpyHostToDevice), hipSuccess);
-            ASSERT_EQ(loader.processRequests(nullptr, context), 1u);
+            ASSERT_EQ(loader.processRequests(nullptr, block), 1u);
         };
         const auto resident = [&](uint32_t id) {
-            loader.launchPrepare();
+            DeviceContextBlock block;
+            loader.launchPrepare(nullptr, block);
             EXPECT_EQ(hipDeviceSynchronize(), hipSuccess);
+            EXPECT_TRUE(matches(block, Backend::HardwareTextures));
             hipTextureObject_t texture{};
-            EXPECT_EQ(hipMemcpy(&texture, loader.getDeviceContext().textures + id, sizeof(texture),
+            EXPECT_EQ(hipMemcpy(&texture, hip_demand::deviceContext(block).textures + id, sizeof(texture),
                                 hipMemcpyDeviceToHost), hipSuccess);
             return texture != hipTextureObject_t{};
         };
@@ -479,17 +490,26 @@ TEST_F(LoaderTestFixture, AbortPreventsNewRequests) {
         imageData.data(), 64, 64, 4);
     
     ASSERT_NE(handle, InvalidTextureId);
-    
-    loader_->abort();
-    
+
     hipStream_t stream;
     ASSERT_EQ(hipStreamCreate(&stream), hipSuccess);
-    
-    DeviceContext ctx = loader_->getDeviceContext();
-    
+
+    // The block of the last launch before abort(), with a request for the texture.
+    DeviceContextBlock block;
+    loader_->launchPrepare(stream, block);
+    ASSERT_EQ(hipStreamSynchronize(stream), hipSuccess);
+    ASSERT_TRUE(matches(block, Backend::HardwareTextures));
+    const DeviceContext& ctx = hip_demand::deviceContext(block);
+    const uint32_t count = 1;
+    ASSERT_EQ(hipMemcpy(ctx.requests, &handle, sizeof(handle), hipMemcpyHostToDevice), hipSuccess);
+    ASSERT_EQ(hipMemcpy(ctx.requestCount, &count, sizeof(count), hipMemcpyHostToDevice), hipSuccess);
+
+    loader_->abort();
+
     // processRequests should return 0 after abort
-    size_t loaded = loader_->processRequests(stream, ctx);
+    size_t loaded = loader_->processRequests(stream, block);
     EXPECT_EQ(loaded, 0u);
+    EXPECT_EQ(loader_->getResidentTextureCount(), 0u);
     
     ASSERT_EQ(hipStreamDestroy(stream), hipSuccess) << "Failed to destroy stream";
 }
@@ -572,32 +592,36 @@ TEST_F(HardwareBlockTest, LaunchPrepareFillsTheBlock) {
     EXPECT_TRUE(matches(block, Backend::HardwareTextures));
     EXPECT_FALSE(matches(block, Backend::Vmm));
 
-    // The bytes are the typed context of the same moment. The bytes after it are zeros.
-    DeviceContext typed = loader_->getDeviceContext();
-    ASSERT_NE(typed.samplers, nullptr);
-    EXPECT_EQ(std::memcmp(block.context, &typed, sizeof(typed)), 0);
-    for (size_t i = sizeof(typed); i < sizeof(block.context); ++i)
+    // The bytes are the typed context of the loader: each pointer is set, and the two sizes are those of this
+    // loader. No byte of the block of before is left: the bytes after the context are zeros.
+    const DeviceContext& context = hip_demand::deviceContext(block);
+    EXPECT_NE(context.residentFlags, nullptr);
+    EXPECT_NE(context.textures, nullptr);
+    EXPECT_NE(context.requests, nullptr);
+    EXPECT_NE(context.requestCount, nullptr);
+    EXPECT_NE(context.requestOverflow, nullptr);
+    EXPECT_NE(context.samplers, nullptr);
+    EXPECT_EQ(context.maxTextures, 0u);
+    EXPECT_EQ(context.maxRequests, 256u);
+    for (size_t i = sizeof(DeviceContext); i < sizeof(block.context); ++i)
         ASSERT_EQ(block.context[i], 0) << "byte " << i << " after the context";
-    EXPECT_EQ(hip_demand::deviceContext(block).maxTextures, 0u);
+    // The request count is that of the loader: launchPrepare() set it to zero on the device.
+    EXPECT_EQ(deviceRequestCount(block), 0u);
 
     // The limit of the ids in the block is the number of textures that are registered at the call.
     createTexture();
     createTexture();
     block = usedBlock();
     ASSERT_NO_FATAL_FAILURE(prepare(*loader_, block));
-    EXPECT_EQ(hip_demand::deviceContext(block).maxTextures, 2u);
-    typed = loader_->getDeviceContext();
-    EXPECT_EQ(std::memcmp(block.context, &typed, sizeof(typed)), 0);
-
-    // The function of today for a typed context gives the same bytes.
-    DeviceContext fromTypedCall{};
-    ASSERT_TRUE(loader_->launchPrepare(nullptr, fromTypedCall));
-    EXPECT_EQ(std::memcmp(block.context, &fromTypedCall, sizeof(fromTypedCall)), 0);
     EXPECT_TRUE(matches(block, Backend::HardwareTextures));
+    EXPECT_EQ(context.maxTextures, 2u);
+    EXPECT_EQ(context.maxRequests, 256u);
+    for (size_t i = sizeof(DeviceContext); i < sizeof(block.context); ++i)
+        ASSERT_EQ(block.context[i], 0) << "byte " << i << " after the context";
 }
 
-// launchPrepare( stream, block ) does the work of launchPrepare( stream ): it sets the request count
-// on the device to zero for the next launch.
+// launchPrepare( stream, block ) prepares the launch: it sets the request count on the device to zero
+// for the next launch.
 TEST_F(HardwareBlockTest, LaunchPrepareWithABlockPreparesTheLaunch) {
     const uint32_t handle = createTexture();
     DeviceContextBlock block;
@@ -716,8 +740,14 @@ TEST_F(HardwareBlockTest, LaunchPrepareThatThrowsLeavesTheBlock) {
 
     ASSERT_NO_FATAL_FAILURE(prepare(loader, block));
     EXPECT_TRUE(matches(block, Backend::HardwareTextures));
-    const DeviceContext typed = loader.getDeviceContext();
-    EXPECT_EQ(std::memcmp(block.context, &typed, sizeof(typed)), 0);
+    // The context of this loader, with the defaults of Options: no byte of the block of before is left.
+    const DeviceContext& context = hip_demand::deviceContext(block);
+    EXPECT_NE(context.textures, nullptr);
+    EXPECT_NE(context.samplers, nullptr);
+    EXPECT_EQ(context.maxTextures, 0u);
+    EXPECT_EQ(context.maxRequests, 8192u);
+    for (size_t i = sizeof(DeviceContext); i < sizeof(block.context); ++i)
+        ASSERT_EQ(block.context[i], 0) << "byte " << i << " after the context";
 }
 
 // After abort() the loader returns 0 and does not examine the block: an empty block is no error.

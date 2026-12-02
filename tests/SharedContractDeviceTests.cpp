@@ -191,15 +191,20 @@ TEST_F(SharedContractDevice, LegacyEntryPointAndTextureZeroAreUnchanged) {
     const uint8_t pixel[]{64, 128, 192, 255};
     const uint32_t id = loader.createTextureFromMemory(pixel, 1, 1, 4, descriptor);
     ASSERT_EQ(id, 0u);
-    auto context = loader.getDeviceContext();
+    hip_demand::DeviceContextBlock block;
+    loader.launchPrepare(nullptr, block);
+    ASSERT_TRUE(hip_demand::matches(block, hip_demand::Backend::HardwareTextures));
+    const hip_demand::DeviceContext& context = hip_demand::deviceContext(block);
     const uint32_t count = 1;
     ASSERT_EQ(hipMemcpy(context.requests, &id, sizeof(id), hipMemcpyHostToDevice), hipSuccess);
     ASSERT_EQ(hipMemcpy(context.requestCount, &count, sizeof(count), hipMemcpyHostToDevice), hipSuccess);
-    ASSERT_EQ(loader.processRequests(nullptr, context), 1);
-    loader.launchPrepare(nullptr);
+    ASSERT_EQ(loader.processRequests(nullptr, block), 1);
+    loader.launchPrepare(nullptr, block);
+    ASSERT_TRUE(hip_demand::matches(block, hip_demand::Backend::HardwareTextures));
     hipFunction_t sampler = nullptr;
     ASSERT_EQ(hipModuleGetFunction(&sampler, module_, "sampleLegacyContract"), hipSuccess);
-    void* args[]{&context, &output_};
+    // The kernel takes the block, and takes the typed context out of it.
+    void* args[]{&block, &output_};
     ASSERT_EQ(hipModuleLaunchKernel(sampler, 1, 1, 1, 1, 1, 1, 0, nullptr, args, nullptr), hipSuccess);
     float4 color{};
     ASSERT_EQ(hipMemcpy(&color, output_, sizeof(color), hipMemcpyDeviceToHost), hipSuccess);
