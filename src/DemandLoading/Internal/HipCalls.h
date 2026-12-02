@@ -8,6 +8,7 @@
 #include <utility>
 
 #ifdef HIP_DEMAND_TEST_HOOKS
+#include <functional>
 #include <mutex>
 #include <vector>
 #endif
@@ -54,11 +55,16 @@ public:
     // The number of the records of a place that makes a HIP call. A test that says "the function
     // makes no HIP call" compares this number, and not the number of the records.
     size_t hipCallCount() const;
+    // A function of a test that runs before each call of the hook, on the thread of that call,
+    // with the operation of the call. No lock of the hook is held then: a test from two threads
+    // can hold the thread there. The thread keeps each lock that the loader holds at that call.
+    void setBeforeCall(std::function<void(HipOperation)> beforeCall);
 private:
     struct Rule { HipOperation operation; hipError_t error; size_t remaining; };
     mutable std::mutex mutex_;
     std::vector<Rule> rules_;
     std::vector<HipCallRecord> records_;
+    std::function<void(HipOperation)> beforeCall_;
 };
 
 std::shared_ptr<HipFaultState> currentHipFaultState();

@@ -136,9 +136,162 @@ class VmmRunHardwareAbortTest : public ::testing::Test
     // The number of HIP calls that the loaders of the test made so far.
     size_t hipCallCount() const { return hipCalls_->hipCallCount(); }
 
+    // A function of the loader in work when abort() comes. Thread A is inside processRequests(), in the load of a
+    // texture: the hook of the library holds it before a HIP call of holdOperation. Thread B calls abort(), and
+    // abort() returns while thread A is held. After the release thread A ends its function, with each HIP call that
+    // the function has left: the test does not limit them. Then each function of the class makes no HIP call, and
+    // each ticket is complete.
+    // onPoolThread is false: a pass with one texture, which loads on the thread of the caller. True: a pass with two
+    // textures and a pool of one thread, so the first load is on the pool thread and the second one waits for it.
+    // Each wait of the test has a time limit: a thread that does not come or does not return fails the test.
+    void abortWhileALoadIsHeld( bool onPoolThread, internal::HipOperation holdOperation );
+
     hipStream_t                                    stream_   = nullptr;
     const std::shared_ptr<internal::HipFaultState> hipCalls_ = std::make_shared<internal::HipFaultState>();
 };
+
+void VmmRunHardwareAbortTest::abortWhileALoadIsHeld( bool onPoolThread, internal::HipOperation holdOperation )
+{
+    std::unique_ptr<DemandTextureLoader> loader = makeLoader( 1 );
+    ASSERT_NE( loader, nullptr );
+    // Each image has two mip levels: the first load of the loader then makes the test of the mip support, which is
+    // a HIP call under the lock of the loader.
+    std::vector<std::shared_ptr<AbortTestImage>> images;
+    std::vector<uint32_t>                        ids;
+    for( size_t i = 0; i < ( onPoolThread ? 2u : 1u ); ++i )
+    {
+        images.push_back( std::make_shared<AbortTestImage>( 64, 64, 2 ) );
+        ids.push_back( loader->createTexture( images.back(), TextureDescriptor{} ) );
+    }
+    DeviceContextBlock block;
+    ASSERT_NO_FATAL_FAILURE( launchWithRequests( *loader, block, ids ) );
+
+    // What the threads share with the test. The threads are detached, so each of them owns what it uses.
+    struct Shared
+    {
+        HoldPoint       hold;
+        std::mutex      mutex;
+        std::thread::id heldThread;
+        std::thread::id passThread;
+        Ticket          ticket;
+    };
+    const auto shared = std::make_shared<Shared>();
+    hipCalls_->setBeforeCall( [shared, holdOperation]( internal::HipOperation operation ) {
+        if( operation != holdOperation )
+            return;
+        {
+            std::lock_guard<std::mutex> lock( shared->mutex );
+            if( shared->heldThread == std::thread::id() )
+                shared->heldThread = std::this_thread::get_id();
+        }
+        shared->hold.hold();
+    } );
+
+    // Thread A: the pass.
+    DetachedCall pass( [shared, loader = loader.get(), stream = stream_, block] {
+        {
+            std::lock_guard<std::mutex> lock( shared->mutex );
+            shared->passThread = std::this_thread::get_id();
+        }
+        Ticket                      ticket = loader->processRequests( stream, block );
+        std::lock_guard<std::mutex> lock( shared->mutex );
+        shared->ticket = ticket;
+    } );
+    // At each end of this function thread A is let go, and the test waits for it. A thread that does not return is
+    // still inside the loader: the loader then stays alive.
+    struct Release
+    {
+        Shared&                               shared;
+        DetachedCall&                         pass;
+        internal::HipFaultState&              hipCalls;
+        std::unique_ptr<DemandTextureLoader>& loader;
+        ~Release()
+        {
+            shared.hold.release();
+            if( !pass.finished() )
+                (void)loader.release();
+            hipCalls.setBeforeCall( nullptr );
+        }
+    } release{ *shared, pass, *hipCalls_, loader };
+
+    ASSERT_TRUE( shared->hold.reached() ) << "no thread of the pass came to the HIP call of the hold";
+    EXPECT_FALSE( pass.isDone() );
+    {
+        std::lock_guard<std::mutex> lock( shared->mutex );
+        if( onPoolThread )
+            EXPECT_NE( shared->heldThread, shared->passThread ) << "the load is on a thread of the pool";
+        else
+            EXPECT_EQ( shared->heldThread, shared->passThread ) << "the load is on the thread of the caller";
+    }
+    const size_t hipCallsAtAbort = hipCallCount();
+
+    // Thread B: abort() returns while thread A is held.
+    DetachedCall aborter( [loader = loader.get()] { loader->abort(); } );
+    if( !aborter.finished() )
+    {
+        ADD_FAILURE() << "abort() waits for the thread that is held";
+        // Both threads are let go. A thread that does not return then is still inside the loader: the loader stays
+        // alive.
+        shared->hold.release();
+        if( !aborter.finished() )
+            (void)loader.release();
+        return;
+    }
+    EXPECT_TRUE( loader->isAborted() );
+    EXPECT_FALSE( pass.isDone() ) << "the pass is still in work";
+    EXPECT_EQ( hipCallCount(), hipCallsAtAbort ) << "abort() made a HIP call";
+
+    // Thread A ends its function.
+    shared->hold.release();
+    ASSERT_TRUE( pass.finished() ) << "the thread that was held did not end its function";
+    hipCalls_->setBeforeCall( nullptr );
+    const size_t hipCalls = hipCallCount();
+
+    // The ticket of the pass is complete, and it records nothing.
+    Ticket ticket;
+    {
+        std::lock_guard<std::mutex> lock( shared->mutex );
+        ticket = shared->ticket;
+    }
+    EXPECT_EQ( ticket.numTasksTotal(), static_cast<int>( ids.size() ) );
+    EXPECT_EQ( ticket.numTasksRemaining(), 0 );
+    RecordDetector ofTicket;
+    ticket.wait( ofTicket.event() );
+    EXPECT_FALSE( ofTicket.recorded() );
+
+    // What the pass leaves. The load that was in work went on to its end: the test does not limit it, and it prints
+    // what it finds. A load that had not started reads the abort flag at its start, and it reads no image.
+    const Statistics statistics = loader->getStatistics();
+    std::cout << "the pass in work at abort(): " << ( hipCalls - hipCallsAtAbort ) << " HIP calls after abort() returned, "
+              << statistics.numResidentTextures << " of " << ids.size() << " textures resident, "
+              << statistics.residentTextureBytes << " bytes, " << images[0]->reads() << " reads of the first image\n";
+    EXPECT_LE( statistics.numResidentTextures, 1u );
+    if( onPoolThread )
+        EXPECT_EQ( images[1]->reads(), 0u ) << "the load of the second texture started after abort()";
+
+    // Then each function of the class makes no HIP call.
+    DeviceContextBlock used;
+    std::memset( static_cast<void*>( &used ), 0xA5, sizeof( used ) );
+    const DeviceContextBlock usedBefore = used;
+    EXPECT_NO_THROW( loader->launchPrepare( stream_, used ) );
+    EXPECT_EQ( std::memcmp( &used, &usedBefore, sizeof( used ) ), 0 );
+    Ticket afterAbort;
+    EXPECT_NO_THROW( afterAbort = loader->processRequests( stream_, block ) );
+    EXPECT_EQ( afterAbort.numTasksTotal(), 0 );
+    EXPECT_EQ( afterAbort.numTasksRemaining(), 0 );
+    RecordDetector ofTicketAfterAbort;
+    afterAbort.wait( ofTicketAfterAbort.event() );
+    EXPECT_FALSE( ofTicketAfterAbort.recorded() );
+    EXPECT_NO_THROW( loader->unloadTexture( ids[0] ) );
+    EXPECT_NO_THROW( loader->unloadAll() );
+    EXPECT_NO_THROW( loader->createTexture( std::make_shared<AbortTestImage>( 8, 8, 1 ), TextureDescriptor{} ) );
+    const Statistics later = loader->getStatistics();
+    EXPECT_EQ( later.numResidentTextures, statistics.numResidentTextures );
+    EXPECT_EQ( later.residentTextureBytes, statistics.residentTextureBytes );
+    loader->abort();
+    EXPECT_TRUE( loader->isAborted() );
+    EXPECT_EQ( hipCallCount(), hipCalls ) << "a function made a HIP call after abort()";
+}
 
 }  // namespace
 
@@ -359,5 +512,34 @@ TEST_F( VmmRunHardwareAbortTest, TheDestructorOfAnAbortedLoaderFreesNothing )
     }
 }
 
+// A function in work when abort() comes: a pass with one texture, whose load is on the thread of the caller. The
+// thread is held at two places of the load, one after the other with a new loader for each. The upload of the texels:
+// the thread holds no lock there. The test of the mip support: the thread holds the lock of the loader there, so
+// abort() takes no lock that a thread holds during a HIP call.
+TEST_F( VmmRunHardwareAbortTest, AbortReturnsWhileTheCallerIsHeldInTheLoadOfATexture )
+{
+    {
+        SCOPED_TRACE( "held before the upload of the texels" );
+        ASSERT_NO_FATAL_FAILURE( abortWhileALoadIsHeld( false, internal::HipOperation::Upload ) );
+    }
+    {
+        SCOPED_TRACE( "held before the test of the mip support, with the lock of the loader" );
+        ASSERT_NO_FATAL_FAILURE( abortWhileALoadIsHeld( false, internal::HipOperation::MipmapSupport ) );
+    }
+}
+
+// The same for a pass with two textures, whose loads are on a thread of the pool. abort() does not join the pool: it
+// returns while the pool thread is held, and the thread of the caller waits for the pool.
+TEST_F( VmmRunHardwareAbortTest, AbortReturnsWhileAPoolThreadIsHeldInTheLoadOfATexture )
+{
+    {
+        SCOPED_TRACE( "held before the upload of the texels" );
+        ASSERT_NO_FATAL_FAILURE( abortWhileALoadIsHeld( true, internal::HipOperation::Upload ) );
+    }
+    {
+        SCOPED_TRACE( "held before the test of the mip support, with the lock of the loader" );
+        ASSERT_NO_FATAL_FAILURE( abortWhileALoadIsHeld( true, internal::HipOperation::MipmapSupport ) );
+    }
+}
 }  // namespace test
 }  // namespace hip_demand
