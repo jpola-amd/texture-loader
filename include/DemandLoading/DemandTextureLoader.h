@@ -406,7 +406,7 @@ class DemandTextureLoader
     /// VMM: the call makes no HIP call. The next launchPrepare() clears the residence on the
     /// device and frees the memory. While a ticket is not complete, the unload waits for a later
     /// launchPrepare(). The metadata of the texture stays loaded.
-    /// The call unloads the texture of this id only, also in a UDIM grid.
+    /// The call unloads the texture of this id only.
     /// An id that no texture has is ignored, with no HIP call. The loader logs the first one.
     /// Complete the ticket of the last pass before the launchPrepare() that follows, and have no
     /// launch in work that samples the textures of this loader.
