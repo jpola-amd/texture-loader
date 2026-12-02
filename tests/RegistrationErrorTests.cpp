@@ -2109,10 +2109,17 @@ TEST_F(RegistrationErrors, AHipErrorOfTheTextureOfZerosThrowsOnTheThreadOfTheCal
         // texture of zeros. The free of the levels is the first free of a mipmapped array of the load.
         faults.state->fail(c.operation, hipErrorInvalidValue);
 
-        LoaderLogCapture log(LogLevel::Warn);
         std::string text;
         DeviceContextBlock block;
-        ASSERT_NO_FATAL_FAILURE(requestThrows(loader, {id}, text, block));
+        {
+            LoaderLogCapture log(LogLevel::Warn);
+            ASSERT_NO_FATAL_FAILURE(requestThrows(loader, {id}, text, block));
+            const std::string logged = log.stop();
+            // The loader wrote the line of the failed read before the HIP call. The HIP error has no line: the
+            // caller has the exception.
+            EXPECT_EQ(countLines(logged, zeroLine(id)), 1u) << logged;
+            EXPECT_EQ(countLines(logged, "did not load"), 0u) << logged;
+        }
         EXPECT_TRUE(namesHipError(text, hipErrorInvalidValue)) << text;
         EXPECT_NE(text.find("texture 0"), std::string::npos) << text;
         EXPECT_NE(text.find(c.levelFails ? "a mip level of the image failed" : "the read of the image failed"),
@@ -2127,7 +2134,9 @@ TEST_F(RegistrationErrors, AHipErrorOfTheTextureOfZerosThrowsOnTheThreadOfTheCal
         const unsigned int reads = source->reads;
         EXPECT_EQ(reads, c.levelFails ? 2u : 1u);
 
-        // The next pass, with no fault: the load reads the image again and makes the texture of zeros.
+        // The next pass, with no fault: the load reads the image again and makes the texture of zeros. The
+        // log gets no second line for the texture.
+        LoaderLogCapture log(LogLevel::Warn);
         request(loader, {id}, 1, block);
         ASSERT_NO_FATAL_FAILURE(expectTextureOfZeros(block, id));
         EXPECT_EQ(source->reads, 2 * reads);
@@ -2136,7 +2145,7 @@ TEST_F(RegistrationErrors, AHipErrorOfTheTextureOfZerosThrowsOnTheThreadOfTheCal
         EXPECT_EQ(stats.numFailedReads, 2u);
         EXPECT_EQ(stats.numFailedRequests, 0u);
         EXPECT_EQ(stats.residentTextureBytes, 4u);
-        EXPECT_EQ(countLines(logged, zeroLine(id)), 1u) << logged;
+        EXPECT_EQ(countLines(logged, "reads as zero"), 0u) << logged;
         EXPECT_EQ(countLines(logged, "did not load"), 0u) << logged;
     }
 }
@@ -2167,11 +2176,22 @@ TEST_F(RegistrationErrors, AHipErrorOfTheTextureOfZerosIsAFailedRequestOnAPoolTh
         const uint32_t other = loader.createTexture(sourceWithLevels(!c.levelFails), singleLevel());
         faults.state->fail(c.operation, hipErrorInvalidValue);
 
-        LoaderLogCapture log(LogLevel::Warn);
         DeviceContextBlock block;
         Ticket ticket;
-        ASSERT_NO_FATAL_FAILURE(recordRequests(loader, {z, other}, block));
-        EXPECT_NO_THROW(ticket = loader.processRequests(nullptr, block));
+        const std::string failedRequest = "texture " + std::to_string(z) + " did not load";
+        {
+            LoaderLogCapture log(LogLevel::Warn);
+            ASSERT_NO_FATAL_FAILURE(recordRequests(loader, {z, other}, block));
+            EXPECT_NO_THROW(ticket = loader.processRequests(nullptr, block));
+            const std::string logged = log.stop();
+            // One line of each kind for the texture: the failed read, from before the HIP call, and the
+            // failed request, with the HIP error and the reason of the read.
+            EXPECT_EQ(countLines(logged, zeroLine(z)), 1u) << logged;
+            EXPECT_EQ(countLines(logged, "reads as zero"), 1u) << logged;
+            EXPECT_EQ(countLines(logged, failedRequest), 1u) << logged;
+            EXPECT_EQ(countLines(logged, "did not load"), 1u) << logged;
+            EXPECT_EQ(countLines(logged, hipGetErrorString(hipErrorInvalidValue)), 1u) << logged;
+        }
         EXPECT_EQ(ticket.numTasksTotal(), 2);
         EXPECT_EQ(ticket.numTasksRemaining(), 0);
         loader.launchPrepare(nullptr, block);
@@ -2184,7 +2204,9 @@ TEST_F(RegistrationErrors, AHipErrorOfTheTextureOfZerosIsAFailedRequestOnAPoolTh
         EXPECT_EQ(textureObject(block, z), hipTextureObject_t{});
         ASSERT_NO_FATAL_FAILURE(expectTexelsOfTheSource(block, other, !c.levelFails));
 
-        // The next pass, with no fault: the texture is resident and zero.
+        // The next pass, with no fault: the texture is resident and zero. The log gets no second line of
+        // either kind.
+        LoaderLogCapture log(LogLevel::Warn);
         request(loader, {z}, 1, block);
         ASSERT_NO_FATAL_FAILURE(expectTextureOfZeros(block, z));
         const std::string logged = log.stop();
@@ -2192,13 +2214,42 @@ TEST_F(RegistrationErrors, AHipErrorOfTheTextureOfZerosIsAFailedRequestOnAPoolTh
         EXPECT_EQ(stats.numResidentTextures, 2u);
         EXPECT_EQ(stats.numFailedReads, 2u);
         EXPECT_EQ(stats.numFailedRequests, 1u);
-        const std::string failedRequest = "texture " + std::to_string(z) + " did not load";
-        EXPECT_EQ(countLines(logged, failedRequest), 1u) << logged;
-        EXPECT_EQ(countLines(logged, "did not load"), 1u) << logged;
-        EXPECT_EQ(countLines(logged, hipGetErrorString(hipErrorInvalidValue)), 1u) << logged;
-        EXPECT_EQ(countLines(logged, zeroLine(z)), 1u) << logged;
-        EXPECT_EQ(countLines(logged, "reads as zero"), 1u) << logged;
+        EXPECT_EQ(countLines(logged, "did not load"), 0u) << logged;
+        EXPECT_EQ(countLines(logged, "reads as zero"), 0u) << logged;
     }
+}
+
+// The host record of a texture of zeros keeps the size of the image, and not the size of the one texel. The
+// memory estimate of a later load of the texture needs it: the pass makes room for the image. A budget of 20
+// bytes has room for the texture of zeros (4 bytes) beside a texture of 16 bytes. After an unload of the
+// texture of zeros, the pass for it estimates the 16 bytes of its image, and evicts the other texture.
+TEST_F(RegistrationErrors, TheHostRecordOfATextureOfZerosKeepsTheSizeOfTheImage) {
+    auto options = smallOptions();
+    options.enableEviction = true;
+    options.hardware.minResidentFrames = 0;
+    options.maxTextureBytes = 20;
+    DemandTextureLoader loader(options);
+    auto failing = std::make_shared<RegistrationSource>();
+    failing->failRead = true;
+    const uint32_t z = loader.createTexture(failing, singleLevel());
+    const uint32_t r = loader.createTexture(std::make_shared<RegistrationSource>(), singleLevel());
+    DeviceContextBlock block;
+    ASSERT_NO_FATAL_FAILURE(requestWithEviction(loader, {z}, block));
+    // 4 bytes and 16 bytes are the 20 bytes of the budget: the pass for r evicts nothing.
+    ASSERT_NO_FATAL_FAILURE(requestWithEviction(loader, {r}, block));
+    ASSERT_NO_FATAL_FAILURE(expectTextureOfZeros(block, z));
+    ASSERT_EQ(loader.getStatistics().residentTextureBytes, 20u);
+
+    loader.unloadTexture(z);
+    ASSERT_EQ(loader.getStatistics().residentTextureBytes, 16u);
+    // The pass for z needs 16 bytes for the image of z, and 16 of the 20 bytes are in use: it evicts r.
+    ASSERT_NO_FATAL_FAILURE(requestWithEviction(loader, {z}, block));
+    EXPECT_EQ(textureObject(block, r), hipTextureObject_t{}) << "the pass made room for one texel, and not for the image";
+    ASSERT_NO_FATAL_FAILURE(expectTextureOfZeros(block, z));
+    const Statistics stats = loader.getStatistics();
+    EXPECT_EQ(stats.numResidentTextures, 1u);
+    EXPECT_EQ(stats.residentTextureBytes, 4u);
+    EXPECT_EQ(stats.numFailedReads, 2u);
 }
 
 // An allocation of the loader that fails in a load is no failed read. The test makes the point before a read
