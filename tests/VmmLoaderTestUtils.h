@@ -16,6 +16,7 @@
 #include <cstring>
 #include <memory>
 #include <mutex>
+#include <stdexcept>
 #include <vector>
 
 namespace hip_demand::vmm::test {
@@ -185,6 +186,81 @@ class TestImage : public ImageSource
     std::atomic<unsigned long long> numBytesRead_{ 0 };
     mutable std::mutex              mutex_;
     std::vector<MipTailRead>        mipTailReads_;
+};
+
+// An image that does not open, in each way that an image source has for that. It is a uniform image of 256 x 256
+// texels with 4 channels of the value 0x55, so a lookup that reads its texels is not zero.
+class FailingOpenImage : public TestImage
+{
+  public:
+    enum class Failure
+    {
+        Throws,                // open() throws a std::exception.
+        ThrowsNoStdException,  // open() throws an exception of another type.
+        StaysClosed,           // open() returns with a valid info, and isOpen() stays false.
+        InfoNotValid           // open() returns, the source is open, and the info has isValid not set.
+    };
+
+    explicit FailingOpenImage( Failure failure )
+        : TestImage( 256, 256, 1, true, 0x55, 4 )
+        , failure_( failure )
+    {
+    }
+
+    static const char* nameOf( Failure failure )
+    {
+        switch( failure )
+        {
+            case Failure::Throws:
+                return "open() throws";
+            case Failure::ThrowsNoStdException:
+                return "open() throws an exception that is no std::exception";
+            case Failure::StaysClosed:
+                return "the source is not open after open()";
+            default:
+                return "the info is not valid";
+        }
+    }
+    static std::vector<Failure> eachFailure()
+    {
+        return { Failure::Throws, Failure::ThrowsNoStdException, Failure::StaysClosed, Failure::InfoNotValid };
+    }
+
+    void open( TextureInfo* info ) override
+    {
+        ++numOpens_;
+        switch( failure_ )
+        {
+            case Failure::Throws:
+                throw std::runtime_error( "the image of the test does not open" );
+            case Failure::ThrowsNoStdException:
+                throw 42;
+            case Failure::StaysClosed:
+                if( info )
+                    *info = TestImage::getInfo();
+                return;
+            case Failure::InfoNotValid:
+                TestImage::open( info );
+                if( info )
+                    info->isValid = false;
+                return;
+        }
+    }
+
+    // The loader must not read the info of an image that did not open.
+    const TextureInfo& getInfo() const override
+    {
+        ++numGetInfos_;
+        return TestImage::getInfo();
+    }
+
+    uint32_t numOpens() const { return numOpens_; }
+    uint32_t numGetInfos() const { return numGetInfos_; }
+
+  private:
+    Failure                       failure_;
+    std::atomic<uint32_t>         numOpens_{ 0 };
+    mutable std::atomic<uint32_t> numGetInfos_{ 0 };
 };
 
 class VmmLoaderTest : public ::testing::Test

@@ -364,6 +364,46 @@ TEST_F( VmmPassFailureTest, ARetirementThatFailsAtTheEndOfARequestFailsTheReques
     EXPECT_EQ( failedRequests(), 1u );
 }
 
+// A failed open is for good, also when the request of the texture fails after it. Here the image does not open,
+// and then the retirement of the upload buffer of the empty record fails. That is a failed request: the record is
+// not resident, and the next launch requests the texture again. That request does not open the image again. So the
+// texture counts one time in numFailedOpens, and the log has one line for the failed open.
+TEST_F( VmmPassFailureTest, ARequestThatFailsAfterAFailedOpenDoesNotOpenTheImageAgain )
+{
+    createLoaderWithFaults( defaultOptions() );
+    ASSERT_NE( impl_, nullptr );
+    const auto     image    = std::make_shared<FailingOpenImage>( FailingOpenImage::Failure::Throws );
+    const uint32_t texture  = loader_->createTexture( image, TextureDescriptor{} );
+    const uint32_t resource = textureInfoResourceId( texture );
+
+    faults_->fail( HipOperation::VmmRetireUpload, hipErrorOutOfMemory );
+    LoaderLogCapture log;
+    Ticket           ticket = pass( { resource } );
+    EXPECT_EQ( failedRetirements(), 1u );
+    EXPECT_EQ( ticket.numTasksTotal(), 1 );
+    EXPECT_EQ( ticket.numTasksRemaining(), 0 );
+    EXPECT_FALSE( isResourceResident( resource ) ) << "the request failed after the open";
+    EXPECT_EQ( failedRequests(), 1u );
+    EXPECT_EQ( loader_->getStatistics().numFailedOpens, 1u );
+    EXPECT_EQ( image->numOpens(), 1u );
+
+    // The next launch requests the texture again, and its record becomes resident: loaded and empty.
+    ticket = pass( { resource } );
+    EXPECT_EQ( ticket.numTasksTotal(), 1 );
+    EXPECT_EQ( ticket.numTasksRemaining(), 0 );
+    EXPECT_TRUE( isResourceResident( resource ) );
+    const DeviceTextureInfo info = readTextureInfo( texture );
+    EXPECT_TRUE( info.isLoaded() );
+    EXPECT_TRUE( info.isEmpty() );
+    EXPECT_EQ( pass( { resource } ).numTasksTotal(), 0 );
+    const std::string logged = log.stop();
+    EXPECT_EQ( image->numOpens(), 1u ) << "the second request opened the image again";
+    EXPECT_EQ( loader_->getStatistics().numFailedOpens, 1u );
+    EXPECT_EQ( failedRequests(), 1u );
+    EXPECT_EQ( countLines( logged, "the image did not open" ), 1u ) << logged;
+    EXPECT_EQ( countLines( logged, "vmm loader: resource " + std::to_string( resource ) ), 1u ) << logged;
+}
+
 // Here a request fails, and the retirement of its buffer fails during the unwinding, in the destructor of the
 // buffer. The destructor throws nothing: the process lives, and the ticket completes. The request has the count
 // of its first failure only.

@@ -126,6 +126,7 @@ class DemandTextureImpl : NonCopyble
         , descriptor( textureDescriptor )
     {
     }
+    // An empty cell of a UDIM grid: the texture has no image.
     bool isEmpty() const { return image == nullptr; }
 
     uint32_t                     id = INVALID_TEXTURE;
@@ -133,6 +134,9 @@ class DemandTextureImpl : NonCopyble
     TextureDescriptor            descriptor{};
     DeviceTextureInfo            info{};
     UdimGrid                     udim{};
+    // The image did not open: see DemandTextureLoaderImpl::openImage(). Set one time, for good. The texture is then
+    // loaded and empty, as an empty cell is, and the loader does not open its image again.
+    std::atomic<bool> openFailed{ false };
 };
 
 /// The implementation of the VMM backend: tiles in virtual memory. hip_demand::DemandTextureLoader holds it behind
@@ -158,7 +162,19 @@ class DemandTextureImpl : NonCopyble
 ///  - The loader does not examine Options::hardware.
 ///
 /// The counters (Statistics). The loader fills the fields of both backends and the fields of the VMM backend. It
-/// gives 0 and false for the fields of the hardware backend, and 0 for numFailedOpens.
+/// gives 0 and false for the fields of the hardware backend. numFailedOpens is the number of the textures whose
+/// image did not open.
+///
+/// An image that does not open. The loader opens the image of a texture on a worker, when a launch first samples
+/// the texture, or in launchPrepare() with VmmOptions::preloadTextures. The open fails when open() of the
+/// image source throws, when the source is not open after it (isOpen()), or when its info is not valid: isValid is
+/// not set, or a size, a format or a count of mip levels or of channels is one that the loader does not serve.
+/// The texture is then loaded and empty, as an empty cell of a UDIM grid is: a lookup returns zero and says
+/// "resident", and no launch requests the texture again. The loader logs the failure one time for the texture and
+/// counts the texture in Statistics::numFailedOpens. It is no failed request.
+/// Such a texture stays empty until the loader is destroyed. The loader does not open its image again, also not
+/// after unloadTexture(), which has nothing to unload: the texture has no tile and no mip tail. The loader does not
+/// read getInfo() of such an image source.
 class DemandTextureLoaderImpl final : public internal::LoaderAccess::Impl, NonCopyble
 {
   public:
@@ -205,7 +221,8 @@ class DemandTextureLoaderImpl final : public internal::LoaderAccess::Impl, NonCo
     Backend backend() const override { return Backend::Vmm; }
 
     /// Registers an image and returns the id of its texture. The first id is 0, and each texture takes the next id.
-    /// Each call returns a new id, also for the same image source. The call does not open the image.
+    /// Each call returns a new id, also for the same image source. The call does not open the image: see "An image
+    /// that does not open" above.
     /// Throws std::invalid_argument for a wrong descriptor (see TextureDescriptor) and for no image source, and
     /// std::runtime_error when Options::maxTextures ids are in use. A call that throws one of them registers nothing
     /// and uses no id.
@@ -241,7 +258,8 @@ class DemandTextureLoaderImpl final : public internal::LoaderAccess::Impl, NonCo
     /// An error on a thread of the loader does not make the call throw, and the ticket completes. A request that
     /// fails there, and is not a failed read, is not resident: the next launch requests it again. The loader logs
     /// it one time for its resource and counts it in Statistics::numFailedRequests. A read that the image source
-    /// failed is resident and reads as zero: see Statistics::numFailedReads.
+    /// failed is resident and reads as zero: see Statistics::numFailedReads. An image that does not open is no
+    /// failed request either: its texture is loaded and empty, see Statistics::numFailedOpens.
     /// After abort(): a ticket that is complete and has no task. The loader does not examine the block.
     Ticket processRequests( hipStream_t stream, const DeviceContextBlock& block ) override;
 
@@ -356,7 +374,12 @@ class DemandTextureLoaderImpl final : public internal::LoaderAccess::Impl, NonCo
     void          preloadTextures( hipStream_t stream, uint32_t firstTexture, uint32_t endTexture );
     void          unloadPendingTextures( hipStream_t stream );
     void          publishResources( hipStream_t stream, const HostSpan<uint32_t>& resourceIds, uint32_t count );
+    // Loads the record of a texture: it opens the image, gives the levels their pages and uploads the record. A
+    // texture with no image, and one whose image does not open, gets the record of an empty texture.
     void          processTextureInfo( hipStream_t stream, DemandTextureImpl& texture );
+    // Opens the image of a texture and examines its info. False for an image that does not open. The first time it
+    // logs the failure and sets DemandTextureImpl::openFailed. Later calls do not open the image again.
+    bool          openImage( DemandTextureImpl& texture, TextureInfo& image );
     bool          processTile( hipStream_t stream, const Resource::Tile& tile );
     void          processMipTail( hipStream_t stream, const DemandTextureImpl& texture, uint32_t pageId );
     void          processCascade( hipStream_t stream, const Resource::Cascade& cascade );

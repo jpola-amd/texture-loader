@@ -796,6 +796,8 @@ void DemandTextureLoaderImpl::preloadTextures( hipStream_t stream, uint32_t firs
     loaded.reserve( 2 * static_cast<size_t>( endTexture - firstTexture ) );
 
     // A resource that fails here is not resident: a launch that samples its texture requests it, and a worker tries again.
+    // An image that does not open is no failure here: processTextureInfo() makes its texture loaded and empty, and
+    // its record is resident with the records of the other textures. The log has the failed open one time.
     const auto load = [&]( uint32_t resourceId, auto&& process ) {
         if( !beginLoading( resourceId ) )
             return false;
@@ -832,7 +834,8 @@ void DemandTextureLoaderImpl::preloadTextures( hipStream_t stream, uint32_t firs
             } ) )
             continue;
 
-        // An empty UDIM cell and a texture without a level that fits in a page have no mip tail.
+        // An empty UDIM cell, a texture whose image did not open and a texture without a level that fits in a
+        // page have no mip tail.
         const uint32_t mipTailPage = textureInfo( texture ).mipTailPage;
         if( mipTailPage == INVALID_PAGE )
             continue;
@@ -932,7 +935,8 @@ void DemandTextureLoaderImpl::processRequest( hipStream_t stream, uint32_t resou
     }
     // The request owns its failures: each type of exception ends here, so that the worker ends the task of the
     // ticket. The resource stays not resident. A read that the image source failed does not come here: the
-    // resource is then resident and reads as zero.
+    // resource is then resident and reads as zero. An image that does not open does not come here either: its
+    // texture is then loaded and empty.
     catch( const std::exception& e )
     {
         if( acquired )
@@ -961,14 +965,56 @@ DeviceTextureInfo DemandTextureLoaderImpl::textureInfo( const DemandTextureImpl&
     return texture.info;
 }
 
+// The open fails in three ways: open() throws, the source is not open after it, or its info is not valid. Each
+// type of exception is a failed open, as each type is a failed read in readOrReport().
+// A failed open is for good. The record of the texture can fail after it, at its upload, and the texture is then
+// requested again: that request does not open the image again, so the log has one line for the texture.
+bool DemandTextureLoaderImpl::openImage( DemandTextureImpl& texture, TextureInfo& image )
+{
+    if( texture.openFailed.load() )
+        return false;
+
+    std::string error;
+    try
+    {
+        texture.image->open( &image );
+        if( !texture.image->isOpen() )
+            error = "the image source is not open after open()";
+        else
+            validateImage( image );
+    }
+    catch( const std::exception& e )
+    {
+        error = e.what();
+    }
+    catch( ... )
+    {
+        error = "an exception that is no std::exception";
+    }
+    // The open can take long. A request that abort() ended is no failed open.
+    throwIfAborted();
+    if( error.empty() )
+        return true;
+
+    if( !texture.openFailed.exchange( true ) )
+        logMessage( LogLevel::Error, "vmm loader: texture %u: the image did not open, and the texture is empty: %s",
+                    texture.id, error.c_str() );
+    return false;
+}
+
 void DemandTextureLoaderImpl::processTextureInfo( hipStream_t stream, DemandTextureImpl& texture )
 {
     throwIfAborted();
     const uint32_t textureId = texture.id;
     auto           upload    = uploadPool_.acquire<DeviceTextureInfo>( 1, stream );
 
-    // An empty UDIM cell has no image and no pages: its descriptor only marks it loaded and empty, with the grid.
-    if( texture.isEmpty() )
+    // A texture with no texel is loaded and empty. Its record has these two bits and the grid, and it has no level
+    // and no page: a lookup returns zero and says "resident". There are two such textures:
+    //  - An empty UDIM cell, which has no image.
+    //  - A texture whose image does not open. Its record is resident, so no launch requests the texture again, and
+    //    a client that launches until nothing is requested comes to its end.
+    TextureInfo image{};
+    if( texture.isEmpty() || !openImage( texture, image ) )
     {
         DeviceTextureInfo info{};
         info.setLoaded( true );
@@ -982,11 +1028,6 @@ void DemandTextureLoaderImpl::processTextureInfo( hipStream_t stream, DemandText
         upload.retire();
         return;
     }
-
-    TextureInfo image{};
-    texture.image->open( &image );
-    throwIfAborted();
-    validateImage( image );
     image.numMipLevels = std::min( image.numMipLevels, maxMipLevels );
 
     const uint32_t bytesPerTexel = getBytesPerChannel( image.format ) * image.numChannels;
@@ -1245,23 +1286,29 @@ Statistics DemandTextureLoaderImpl::getStatistics() const
                              + deviceContext_.lru.sizeInBytes() + deviceContext_.counters.sizeInBytes();
 
     std::set<const ImageSource*> images;
+    std::set<const ImageSource*> sizedImages;
     for( const auto& texture : textures_ )
     {
         if( texture->isEmpty() )
             continue;
         stats.numTextures++;
+        const bool openFailed = texture->openFailed.load();
+        stats.numFailedOpens += openFailed ? 1 : 0;
 
         const ImageSource* image = texture->image.get();
-        if( !images.insert( image ).second )
-            continue;
-        stats.numTilesRead += image->getNumTilesRead();
-        stats.numBytesRead += image->getNumBytesRead();
-        stats.readTime += image->getTotalReadTime();
-        stats.virtualTextureBytes += getTextureSizeInBytes( image->getInfo() );
+        if( images.insert( image ).second )
+        {
+            stats.numTilesRead += image->getNumTilesRead();
+            stats.numBytesRead += image->getNumBytesRead();
+            stats.readTime += image->getTotalReadTime();
+        }
+        // The loader does not read the info of an image that did not open. An image source of two textures counts
+        // one time, through a texture whose open did not fail.
+        if( !openFailed && sizedImages.insert( image ).second )
+            stats.virtualTextureBytes += getTextureSizeInBytes( image->getInfo() );
     }
     stats.numImageSources = images.size();
-    // The fields of the hardware backend stay 0 and false. numFailedOpens stays 0: an image that does not open is
-    // a failed request here.
+    // The fields of the hardware backend stay 0 and false.
     return stats;
 }
 

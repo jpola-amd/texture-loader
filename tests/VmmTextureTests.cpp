@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: MIT
 // Tests for the VMM loader's texture creation, image validation and the page layout of a loaded texture.
 
+#include "TestUtils.h"
 #include "VmmLoaderTestUtils.h"
 #include <climits>
+#include <cstring>
 #include <functional>
 #include <stdexcept>
 #include <string>
@@ -19,6 +21,26 @@ class VmmTextureTest : public VmmLoaderTest
 std::shared_ptr<TestImage> image1024( uint32_t numChannels = 1, uint32_t numMipLevels = 11 )
 {
     return std::make_shared<TestImage>( 1024, 1024, numMipLevels, true, 0xAA, numChannels );
+}
+
+// The record of a texture that is loaded and empty and is not in a UDIM grid: the two bits, and each other byte
+// is that of a record with no texture. So it has no size, no level, no page and no grid. What a caller of
+// loadTextureMetadata() of VmmTextureSampling.h reads from it: 0 mip levels, an anisotropy of 0, and a mip tail that
+// starts at level 0 and has no page.
+testing::AssertionResult isEmptyRecord( const DeviceTextureInfo& info )
+{
+    DeviceTextureInfo expected{};
+    expected.setLoaded( true );
+    expected.setEmpty( true );
+    const bool fields = info.isLoaded() && info.isEmpty() && !info.isUdim() && info.width == 0 && info.height == 0
+                        && info.mipCount() == 0 && info.mipTailFirstLevel() == 0 && info.maxAnisotropy() == 0
+                        && info.mipTailPage == INVALID_PAGE;
+    if( fields && std::memcmp( &info, &expected, sizeof( info ) ) == 0 )
+        return testing::AssertionSuccess();
+    return testing::AssertionFailure()
+           << "the record is not that of an empty texture: loaded " << info.isLoaded() << ", empty " << info.isEmpty()
+           << ", in a grid " << info.isUdim() << ", " << info.width << " x " << info.height << ", " << info.mipCount()
+           << " levels, sampling word " << info.sampling << ", mip tail page " << info.mipTailPage;
 }
 
 // Names the type that a member function returns. For decltype() only: the function has no body.
@@ -429,9 +451,121 @@ TEST_F( VmmTextureTest, AllEmptyUdimGridIsValid )
     EXPECT_EQ( info.udim(), 2u );
 }
 
+// --- an image that does not open ---
+
+// An image source whose open() fails, in each way: it throws, it returns with the source not open, or it returns an
+// info that is not valid. The texture is loaded and empty, the state of an empty cell of a UDIM grid: its record is
+// resident, so no launch requests the texture again. The loop of the test launches until nothing is requested, and
+// it ends. The statistics count one failed open, and the log has one line for the texture.
+// Before L14 the texture was never resident, and each launch requested it again.
+TEST_F( VmmTextureTest, AnImageThatDoesNotOpenMakesTheTextureLoadedAndEmpty )
+{
+    for( FailingOpenImage::Failure failure : FailingOpenImage::eachFailure() )
+    {
+        SCOPED_TRACE( FailingOpenImage::nameOf( failure ) );
+        createLoader( defaultOptions() );
+        loader_->createTexture( image1024(), TextureDescriptor{} );  // Texture 0, so the texture of the test is not 0.
+        const auto     image    = std::make_shared<FailingOpenImage>( failure );
+        const uint32_t texture  = loader_->createTexture( image, TextureDescriptor{} );
+        const uint32_t resource = textureInfoResourceId( texture );
+        ASSERT_EQ( texture, 1u );
+        EXPECT_EQ( image->numOpens(), 0u ) << "createTexture() does not open the image";
+        EXPECT_FALSE( readTextureInfo( texture ).isLoaded() );
+
+        // The launches of a client: until a launch requests nothing. The limit makes a loop with no end a failed test.
+        hip_demand::test::LoaderLogCapture log;
+        const int                          maxLaunches = 8;
+        std::vector<int>                   requests;
+        for( int launch = 0; launch < maxLaunches; ++launch )
+        {
+            Ticket ticket = requestResources( { resource } );
+            EXPECT_EQ( ticket.numTasksRemaining(), 0 );
+            requests.push_back( ticket.numTasksTotal() );
+            if( requests.back() == 0 )
+                break;
+        }
+        const std::string logged = log.stop();
+        EXPECT_EQ( requests, ( std::vector<int>{ 1, 0 } ) ) << "the first launch requests the texture, and the second "
+                                                               "one requests nothing";
+
+        EXPECT_TRUE( isResourceResident( resource ) );
+        EXPECT_TRUE( isEmptyRecord( readTextureInfo( texture ) ) );
+        EXPECT_EQ( image->numOpens(), 1u );
+        EXPECT_EQ( image->getNumTilesRead(), 0u );
+
+        const Statistics stats = loader_->getStatistics();
+        EXPECT_EQ( stats.numFailedOpens, 1u );
+        EXPECT_EQ( stats.numFailedRequests, 0u );
+        EXPECT_EQ( stats.numFailedReads, 0u );
+        EXPECT_EQ( stats.numTextures, 2u ) << "the texture stays registered";
+        EXPECT_EQ( stats.residentTileBytes, 0u ) << "an empty texture has no page";
+        EXPECT_EQ( image->numGetInfos(), 0u ) << "the loader read the info of an image that did not open";
+
+        // One line, and it names the texture. For open() that throws a std::exception it has the text of the image.
+        EXPECT_EQ( hip_demand::test::countLines( logged, "the image did not open" ), 1u ) << logged;
+        EXPECT_EQ( hip_demand::test::countLines( logged,
+                                                 "vmm loader: texture 1: the image did not open, and the texture is "
+                                                 "empty" ),
+                   1u )
+            << logged;
+        EXPECT_EQ( hip_demand::test::countLines( logged, "vmm loader: resource" ), 0u )
+            << "no line of a failed request: " << logged;
+        if( failure == FailingOpenImage::Failure::Throws )
+            EXPECT_EQ( hip_demand::test::countLines( logged, "the image of the test does not open" ), 1u ) << logged;
+
+        // The end of this loader, before the loop makes the next one.
+        loader_.reset();
+    }
+}
+
+// A texture whose image did not open stays empty until the loader is destroyed. unloadTexture() and unloadAll() have
+// nothing to unload, and a launch after them does not request the texture: the loader does not open the image again.
+// The loader goes on with the textures whose image opens.
+TEST_F( VmmTextureTest, ATextureWhoseImageDidNotOpenStaysEmpty )
+{
+    createLoader( defaultOptions() );
+    const auto     image    = std::make_shared<FailingOpenImage>( FailingOpenImage::Failure::Throws );
+    const uint32_t texture  = loader_->createTexture( image, TextureDescriptor{} );
+    const uint32_t resource = textureInfoResourceId( texture );
+    requestUntilResident( { resource } );
+    ASSERT_TRUE( isResourceResident( resource ) );
+    ASSERT_EQ( image->numOpens(), 1u );
+
+    hip_demand::test::LoaderLogCapture log;
+    loader_->unloadTexture( texture );
+    EXPECT_EQ( requestResources( { resource } ).numTasksTotal(), 0 ) << "the launch after unloadTexture()";
+    EXPECT_EQ( impl_->pendingUnloadCount(), 0u );
+    loader_->unloadAll();
+    EXPECT_EQ( requestResources( { resource } ).numTasksTotal(), 0 ) << "the launch after unloadAll()";
+    EXPECT_TRUE( isResourceResident( resource ) );
+    EXPECT_TRUE( isEmptyRecord( readTextureInfo( texture ) ) );
+    EXPECT_EQ( image->numOpens(), 1u ) << "the loader opened the image again";
+    Statistics stats = loader_->getStatistics();
+    EXPECT_EQ( stats.numFailedOpens, 1u );
+    EXPECT_EQ( stats.numUnloadedPages, 0u );
+    EXPECT_EQ( stats.numFailedRequests, 0u );
+    const std::string logged = log.stop();
+    EXPECT_EQ( hip_demand::test::countLines( logged, "the image did not open" ), 0u ) << "a second line: " << logged;
+
+    // A texture that comes later gets its pages from the first page: the empty texture has none.
+    const uint32_t          valid = loader_->createTexture( image1024(), TextureDescriptor{} );
+    const DeviceTextureInfo info  = loadTextureInfo( valid );
+    EXPECT_FALSE( info.isEmpty() );
+    EXPECT_EQ( info.getMipLevel( 0 ).startPage, 0u );
+    EXPECT_EQ( loadLevel0( info ).size(), 16u );
+    stats = loader_->getStatistics();
+    EXPECT_EQ( stats.numFailedOpens, 1u );
+    EXPECT_EQ( stats.numTextures, 2u );
+}
+
 // --- validation ---
 
-TEST_F( VmmTextureTest, InvalidImagesDoNotLoad )
+// An image whose info the loader cannot serve does not open: its texture is loaded and empty, and no launch requests
+// it again. The info is not valid, or it has a size, a count of mip levels, a count of channels or a format that the
+// loader does not serve.
+// Before L14 the name of the test was InvalidImagesDoNotLoad: such a texture was never resident, and each launch
+// requested it again.
+TEST_F( VmmTextureTest, InvalidImagesAreEmptyTextures )
 {
     createLoader( defaultOptions() );
     const auto broken = []( auto&& change ) {
@@ -448,13 +582,22 @@ TEST_F( VmmTextureTest, InvalidImagesDoNotLoad )
         broken( []( TextureInfo& info ) { info.numChannels = 5; } ),
         broken( []( TextureInfo& info ) { info.format = static_cast<hipArray_Format>( 0xFF ); } ),
     };
+    hip_demand::test::LoaderLogCapture log;
     for( const auto& image : images )
     {
         const uint32_t texture = loader_->createTexture( image, TextureDescriptor{} );
-        requestResources( { textureInfoResourceId( texture ) } );
-        EXPECT_FALSE( isResourceResident( textureInfoResourceId( texture ) ) ) << "texture " << texture;
-        EXPECT_FALSE( readTextureInfo( texture ).isLoaded() ) << "texture " << texture;
+        SCOPED_TRACE( testing::Message() << "texture " << texture );
+        EXPECT_EQ( requestResources( { textureInfoResourceId( texture ) } ).numTasksTotal(), 1 );
+        EXPECT_TRUE( isResourceResident( textureInfoResourceId( texture ) ) );
+        EXPECT_TRUE( isEmptyRecord( readTextureInfo( texture ) ) );
+        EXPECT_EQ( requestResources( { textureInfoResourceId( texture ) } ).numTasksTotal(), 0 ) << "the second launch";
     }
+    const std::string logged = log.stop();
+    EXPECT_EQ( hip_demand::test::countLines( logged, "the image did not open, and the texture is empty" ), images.size() ) << logged;
+    const Statistics stats = loader_->getStatistics();
+    EXPECT_EQ( stats.numFailedOpens, images.size() );
+    EXPECT_EQ( stats.numFailedRequests, 0u );
+    EXPECT_EQ( stats.numTextures, images.size() );
 
     // The loader goes on serving valid textures, from the first page: the failed ones got none.
     const uint32_t          texture = loader_->createTexture( image1024(), TextureDescriptor{} );
@@ -487,6 +630,11 @@ TEST_F( VmmTextureTest, TextureBeyondTheVirtualPagesDoesNotLoad )
     const uint32_t last = loader_->createTexture( std::make_shared<TestImage>( 512, 512, 1, true, 0xAA ), TextureDescriptor{} );
     requestResources( { textureInfoResourceId( last ) } );
     EXPECT_FALSE( readTextureInfo( last ).isLoaded() );
+
+    // A limit is no failed open: the image opened. The request is a failed request, and it stays not resident.
+    const Statistics stats = loader_->getStatistics();
+    EXPECT_EQ( stats.numFailedOpens, 0u );
+    EXPECT_EQ( stats.numFailedRequests, 2u );
 }
 
 // --- layout ---

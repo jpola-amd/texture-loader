@@ -80,8 +80,16 @@ class ContractImage : public ImageSource
         return static_cast<uint8_t>( hash );
     }
 
+    // A switch of the test: from now on open() throws, as for a file that the source cannot open.
+    void failOpen() { failOpen_ = true; }
+    // The calls of open().
+    uint32_t opens() const { return opens_; }
+
     void open( TextureInfo* info ) override
     {
+        ++opens_;
+        if( failOpen_ )
+            throw std::runtime_error( "the image of the contract test does not open" );
         open_ = true;
         if( info )
             *info = info_;
@@ -140,6 +148,8 @@ class ContractImage : public ImageSource
     TextureInfo           info_{};
     uint32_t              seed_ = 0;
     std::atomic<bool>     open_{ false };
+    std::atomic<bool>     failOpen_{ false };
+    std::atomic<uint32_t> opens_{ 0 };
     std::atomic<uint32_t> wholeLevelZeroReads_{ 0 };
     std::atomic<uint32_t> tileReads_{ 0 };
 };
@@ -792,6 +802,126 @@ TEST_P( LoaderContractTest, OneImageObjectGoesThroughBothBackends )
     ASSERT_NO_FATAL_FAILURE( endOf( a ) );
     ASSERT_NO_FATAL_FAILURE( endOf( b ) );
     EXPECT_EQ( image.use_count(), 1 );
+}
+
+// createTexture(): "The call can open the image, and it throws when that fails. A backend that opens the image
+// later logs the failure one time and makes the texture empty: a lookup returns zero and says "resident"."
+// The image of the test has an open() that throws. The rule of each backend:
+//  - Hardware textures: createTexture() opens the image. The call throws std::runtime_error, registers nothing and
+//    uses no id. Statistics::numFailedOpens stays 0.
+//  - VMM: createTexture() returns the id and does not open the image. The loader opens it when a launch first
+//    samples the texture. The texture is then empty: the launches of a client that go on until nothing is requested
+//    come to their end, each lookup is zero and says "resident", the log has one line, and
+//    Statistics::numFailedOpens counts the texture. It is no failed request.
+// In both backends the loader goes on: the next image gets the next id and has its texels.
+TEST_P( LoaderContractTest, AnImageThatDoesNotOpenThrowsOrMakesTheTextureEmpty )
+{
+    const Backend backend = GetParam();
+    Client&       client  = makeClient( optionsOf( backend ) );
+    ASSERT_NE( client.loader, nullptr );
+    DemandTextureLoader& loader = *client.loader;
+    const auto           closed = std::make_shared<ContractImage>( 256, 256, 141 );
+    closed->failOpen();
+    const auto                        image         = std::make_shared<ContractImage>( 256, 256, 142 );
+    const std::vector<ContractLookup> lookupsOfZero = texelCenters( 0, *closed );
+    const Range                       allOfZero{ 0, lookupsOfZero.size() };
+
+    if( backend == Backend::HardwareTextures )
+    {
+        // The call opens the image, and it throws.
+        std::string text;
+        try
+        {
+            loader.createTexture( closed, pointDescriptor() );
+            text = "no exception";
+        }
+        catch( const std::runtime_error& error )
+        {
+            text = std::string( "std::runtime_error: " ) + error.what();
+        }
+        catch( const std::exception& error )
+        {
+            text = std::string( "another exception: " ) + error.what();
+        }
+        EXPECT_EQ( text.rfind( "std::runtime_error: ", 0 ), 0u ) << text;
+        EXPECT_NE( text.find( "the image did not open" ), std::string::npos ) << text;
+        EXPECT_NE( text.find( "the image of the contract test does not open" ), std::string::npos ) << text;
+        EXPECT_EQ( closed->opens(), 1u ) << "createTexture() opens the image";
+
+        // "A call that throws registers nothing and uses no id."
+        EXPECT_EQ( closed.use_count(), 1 ) << "the loader keeps the image source of a call that threw";
+        Statistics statistics = loader.getStatistics();
+        EXPECT_EQ( statistics.numTextures, 0u );
+        EXPECT_EQ( statistics.numFailedOpens, 0u ) << "createTexture() threw: the caller has the failure";
+        EXPECT_EQ( statistics.numFailedRequests, 0u );
+        // The id 0 is the id of no texture: a lookup with it is zero and resident, and it records no request.
+        Launch noTexture;
+        ASSERT_NO_FATAL_FAILURE( launch( client, lookupsOfZero, noTexture ) );
+        EXPECT_TRUE( areZeroAndResident( noTexture.samples, allOfZero ) );
+        EXPECT_EQ( noTexture.ticket.numTasksTotal(), 0 );
+
+        // The next image gets the id 0, and it has its texels.
+        ASSERT_NO_FATAL_FAILURE( registerAndLoad( client, image, 0 ) );
+        statistics = loader.getStatistics();
+        EXPECT_EQ( statistics.numTextures, 1u );
+        EXPECT_EQ( statistics.numFailedOpens, 0u );
+    }
+    else
+    {
+        // The call returns the id, and it does not open the image.
+        uint32_t id = InvalidTextureId;
+        ASSERT_NO_THROW( id = loader.createTexture( closed, pointDescriptor() ) );
+        EXPECT_EQ( id, 0u );
+        EXPECT_EQ( closed->opens(), 0u ) << "createTexture() does not open the image";
+        EXPECT_EQ( closed.use_count(), 2 ) << "the loader keeps the image source";
+        Statistics statistics = loader.getStatistics();
+        EXPECT_EQ( statistics.numTextures, 1u );
+        EXPECT_EQ( statistics.numFailedOpens, 0u );
+
+        // The launches of a client that go on until a launch requests nothing. The loop has a limit: with the rule
+        // of before, each launch requested the texture again, and the loop did not end.
+        LoaderLogCapture log;
+        std::vector<int> requests;
+        Launch           last;
+        for( int i = 0; i < MaxLaunches; ++i )
+        {
+            ASSERT_NO_FATAL_FAILURE( launch( client, lookupsOfZero, last ) );
+            requests.push_back( last.ticket.numTasksTotal() );
+            if( requests.back() == 0 )
+                break;
+        }
+        const std::string text = log.stop();
+        EXPECT_EQ( requests, ( std::vector<int>{ 1, 0 } ) ) << "the first launch requests the texture, and the second "
+                                                               "one requests nothing";
+        EXPECT_TRUE( areZeroAndResident( last.samples, allOfZero ) );
+        EXPECT_EQ( closed->opens(), 1u ) << "the loader opens the image one time";
+        EXPECT_EQ( countLines( text, "the image did not open" ), 1u ) << text;
+        EXPECT_EQ( countLines( text, "the image of the contract test does not open" ), 1u ) << text;
+        statistics = loader.getStatistics();
+        EXPECT_EQ( statistics.numTextures, 1u ) << "the texture stays registered";
+        EXPECT_EQ( statistics.numFailedOpens, 1u );
+        EXPECT_EQ( statistics.numFailedRequests, 0u );
+        EXPECT_EQ( statistics.numFailedReads, 0u );
+
+        // The next image gets the id 1, and it has its texels. The empty texture stays empty beside it, also after
+        // unloadTexture(): no launch requests it, and the loader does not open its image again.
+        ASSERT_NO_FATAL_FAILURE( registerAndLoad( client, image, 1 ) );
+        loader.unloadTexture( 0 );
+        std::vector<ContractLookup> lookups;
+        const Range                 ofTheEmptyTexture = append( lookups, lookupsOfZero );
+        const Range                 ofTheImage        = append( lookups, texelCenters( 1, *image ) );
+        Launch                      both;
+        ASSERT_NO_FATAL_FAILURE( launch( client, lookups, both ) );
+        EXPECT_TRUE( areZeroAndResident( both.samples, ofTheEmptyTexture ) );
+        EXPECT_TRUE( haveTheTexelsOf( *image, both.samples, lookups, ofTheImage ) );
+        EXPECT_EQ( both.ticket.numTasksTotal(), 0 );
+        statistics = loader.getStatistics();
+        EXPECT_EQ( statistics.numTextures, 2u );
+        EXPECT_EQ( statistics.numFailedOpens, 1u );
+        EXPECT_EQ( statistics.numFailedRequests, 0u );
+        EXPECT_EQ( closed->opens(), 1u );
+    }
+    ASSERT_NO_FATAL_FAILURE( endOf( client ) );
 }
 
 // unloadTexture(): "The texture stays registered and keeps its id. A launch that samples it requests it again." "The
