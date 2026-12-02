@@ -141,15 +141,15 @@ class ContractImage : public ImageSource
     std::atomic<uint32_t> tileReads_{ 0 };
 };
 
-// The hook of the library for the loaders that this thread makes while the object lives. Each HIP call of a hardware
-// loader leaves a record. The VMM implementation gives the hook only some places of a request pass and the start of
-// its threads: a count says nothing about the other HIP calls of a VMM loader. So a test compares a count for the
-// hardware backend only.
-struct HardwareHipRecords
+// The hook of the library for the loaders that this thread makes while the object lives.
+// Hardware textures: each HIP call of the loader leaves a record.
+// VMM: the HIP call at the start of each thread of the loader leaves a record, and some places of a request pass. No
+// other HIP call of a VMM loader leaves one, so a count that does not grow says little for that backend.
+struct LoaderHipRecords
 {
     std::shared_ptr<internal::HipFaultState> state = std::make_shared<internal::HipFaultState>();
-    HardwareHipRecords() { internal::setHipFaultState( state ); }
-    ~HardwareHipRecords() { internal::setHipFaultState( nullptr ); }
+    LoaderHipRecords() { internal::setHipFaultState( state ); }
+    ~LoaderHipRecords() { internal::setHipFaultState( nullptr ); }
     size_t count() const { return state->records().size(); }
 };
 
@@ -641,15 +641,16 @@ TEST_P( LoaderContractTest, TwoLoadersAliveAtTheSameTime )
 
 // "Throws std::invalid_argument for ... maxTextures or maxRequests of 0 ... before its first HIP call. A constructor
 // that throws leaves no HIP resource."
-// The detectors. For each backend, the free memory of the device does not change over 48 refused constructors: that
-// shows no memory of the size of a texture, and no smaller one. For the hardware backend, the hook has no record of a
-// HIP call. For the VMM backend, "before its first HIP call" is read from the code, and VmmOptionsCheck shows that
-// one function with no HIP call examines the options.
+// The detectors, over 48 refused constructors:
+//  - The free memory of the device does not change. This detector is coarse.
+//  - The hook of the library has no record. Hardware textures: the constructor made no HIP call. VMM: the constructor
+//    started no thread of the loader. For the VMM backend, "before its first HIP call" is read from the code, and
+//    VmmOptionsCheck shows that one function with no HIP call examines the options.
 TEST_P( LoaderContractTest, OptionsWithNoTextureOrNoRequestAreRefused )
 {
-    const Backend      backend = GetParam();
-    HardwareHipRecords records;
-    const size_t       freeBefore = freeDeviceMemory();
+    const Backend    backend = GetParam();
+    LoaderHipRecords records;
+    const size_t     freeBefore = freeDeviceMemory();
     for( int repeat = 0; repeat < 16; ++repeat )
     {
         Options noTexture     = optionsOf( backend );
@@ -671,8 +672,8 @@ TEST_P( LoaderContractTest, OptionsWithNoTextureOrNoRequestAreRefused )
         EXPECT_TRUE( isRefusal( text ) ) << text;
     }
     EXPECT_EQ( freeDeviceMemory(), freeBefore ) << "a refused constructor leaves no device memory";
-    if( backend == Backend::HardwareTextures )
-        EXPECT_EQ( records.count(), 0u ) << "a refused constructor of the hardware backend makes no HIP call";
+    EXPECT_EQ( records.count(), 0u ) << "a refused constructor makes no HIP call that the hook counts, and starts no "
+                                        "thread";
 
     // The control: 1 texture and 1 request are in the range, and the loader then obeys them. The second texture is
     // one more than Options::maxTextures.
@@ -685,9 +686,9 @@ TEST_P( LoaderContractTest, OptionsWithNoTextureOrNoRequestAreRefused )
     EXPECT_THROW( client.loader->createTexture( std::make_shared<ContractImage>( 256, 256, 42 ), pointDescriptor() ),
                   std::runtime_error );
     EXPECT_EQ( client.loader->getStatistics().numTextures, 1u );
-    if( backend == Backend::HardwareTextures )
-        EXPECT_GT( records.count(), 0u ) << "the hook records the HIP calls of a hardware loader";
     ASSERT_NO_FATAL_FAILURE( endOf( client ) );
+    // The control of the hook. The destructor waited for the threads of the loader, so each one left its record.
+    EXPECT_GT( records.count(), 0u ) << "the hook has no record of a loader that was made";
 }
 
 // Register, request, wait, sample. "The pixels are not loaded until a launch requests them": no lookup of the first
@@ -828,12 +829,13 @@ TEST_P( LoaderContractTest, AnUnloadedTextureIsRequestedAgainAndKeepsItsId )
 
 // "An id that no texture has is ignored, with no HIP call. The loader logs the first one."
 // Ignored: the texture of the loader stays resident with its texels, and the counters do not change. The log has one
-// line, for the first id. No HIP call: for the hardware backend, the hook has no new record. For the VMM backend the
-// rule "no HIP call" is read from the code: its unloadTexture() makes no HIP call for each id.
+// line, for the first id. No HIP call: for the hardware backend, the hook of the library has no new record. For the
+// VMM backend the rule "no HIP call" is read from the code: its unloadTexture() makes no HIP call for each id, and
+// the hook counts no call of that function.
 TEST_P( LoaderContractTest, UnloadTextureIgnoresAnIdThatNoTextureHas )
 {
     const Backend      backend = GetParam();
-    HardwareHipRecords records;
+    LoaderHipRecords   records;
     Client&            client = makeClient( optionsOf( backend ) );
     ASSERT_NE( client.loader, nullptr );
     DemandTextureLoader& loader = *client.loader;
