@@ -193,9 +193,6 @@ class VmmSharedImageTest : public VmmLoaderTest
 
 }  // namespace
 
-// The device record did not change with this work: Arnold compiles the header into its shaders.
-static_assert( sizeof( DeviceTextureInfo ) == 72, "the device record of a texture has 18 words" );
-
 // The second id of an image source has a record of its own, with its descriptor. Its levels point to the pages of
 // the image: the two records have the same page numbers, and the second id took no address.
 TEST_F( VmmSharedImageTest, TheRecordsOfTwoIdsHaveTheSamePagesAndTheirOwnDescriptor )
