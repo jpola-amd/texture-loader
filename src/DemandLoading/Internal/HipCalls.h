@@ -5,6 +5,7 @@
 #include <DemandLoading/Logging.h>
 #include <memory>
 #include <new>
+#include <utility>
 
 #ifdef HIP_DEMAND_TEST_HOOKS
 #include <mutex>
@@ -26,7 +27,10 @@ enum class HipOperation {
     // start of a pass on the thread of the caller, the planning in the stream callback, the
     // submission of the requests to the workers, one request, the last publication of a pass,
     // and the start of a worker. The last one is the retirement of an upload buffer.
-    VmmStartPass, VmmPlanPass, VmmSubmitPass, VmmRequest, VmmPublish, VmmWorkerStart, VmmRetireUpload
+    VmmStartPass, VmmPlanPass, VmmSubmitPass, VmmRequest, VmmPublish, VmmWorkerStart, VmmRetireUpload,
+    // The other HIP calls of the hardware loader: hipSetDevice() of a load, the test of the mip
+    // support of the device, hipGetMipmappedArrayLevel(), and the HIP calls of the teardown.
+    SetDevice, MipmapSupport, MipLevel, Teardown
 };
 
 #ifdef HIP_DEMAND_TEST_HOOKS
@@ -34,6 +38,9 @@ struct HipCallRecord {
     HipOperation operation;
     hipError_t error;
     bool injected;
+    // True for a place of the code that makes a HIP call: HipCalls::call(). False for a place that
+    // makes no HIP call and that a test can make fail: faultPoint() and registrationCheckpoint().
+    bool hipCall;
 };
 
 // A loader captures this state at construction, so its workers use the same
@@ -42,8 +49,11 @@ class HipFaultState {
 public:
     void fail(HipOperation operation, hipError_t error, size_t invocation = 1);
     hipError_t before(HipOperation operation);
-    void record(HipOperation operation, hipError_t error, bool injected);
+    void record(HipOperation operation, hipError_t error, bool injected, bool hipCall);
     std::vector<HipCallRecord> records() const;
+    // The number of the records of a place that makes a HIP call. A test that says "the function
+    // makes no HIP call" compares this number, and not the number of the records.
+    size_t hipCallCount() const;
 private:
     struct Rule { HipOperation operation; hipError_t error; size_t remaining; };
     mutable std::mutex mutex_;
@@ -61,7 +71,34 @@ struct InjectedFault {};
 
 class HipCalls {
 public:
+    // One HIP call of the loader. Each HIP call of the hardware loader goes through this function,
+    // so a test can count the calls and make one fail.
     template<class F> hipError_t call(HipOperation operation, F&& realCall) const {
+        return hooked(operation, std::forward<F>(realCall), true);
+    }
+
+    // A place of the code that makes no HIP call and that a test can make fail. With a fault of
+    // the test for the operation it throws InjectedFault. Without the test hooks it does nothing.
+    void faultPoint(HipOperation operation) const {
+#ifdef HIP_DEMAND_TEST_HOOKS
+        if (hooked(operation, [] { return hipSuccess; }, false) != hipSuccess)
+            throw InjectedFault{};
+#else
+        (void)operation;
+#endif
+    }
+
+    void registrationCheckpoint(HipOperation operation) const {
+#ifdef HIP_DEMAND_TEST_HOOKS
+        if (hooked(operation, [] { return hipSuccess; }, false) != hipSuccess)
+            throw std::bad_alloc();
+#else
+        (void)operation;
+#endif
+    }
+private:
+    // hipCall says whether the place makes a HIP call: see HipCallRecord.
+    template<class F> hipError_t hooked(HipOperation operation, F&& realCall, bool hipCall) const {
         hipError_t error = hipSuccess;
         bool injected = false;
 #ifdef HIP_DEMAND_TEST_HOOKS
@@ -74,7 +111,9 @@ public:
             error = realCall();
 #ifdef HIP_DEMAND_TEST_HOOKS
         if (state_)
-            state_->record(operation, error, injected);
+            state_->record(operation, error, injected, hipCall);
+#else
+        (void)hipCall;
 #endif
         // The caller reports the error: an exception, or one line in the log for each texture. This
         // line is for a trace only, so that a failure that repeats with each launch does not fill
@@ -85,26 +124,6 @@ public:
         return error;
     }
 
-    // A place of the code that makes no HIP call and that a test can make fail. With a fault of
-    // the test for the operation it throws InjectedFault. Without the test hooks it does nothing.
-    void faultPoint(HipOperation operation) const {
-#ifdef HIP_DEMAND_TEST_HOOKS
-        if (call(operation, [] { return hipSuccess; }) != hipSuccess)
-            throw InjectedFault{};
-#else
-        (void)operation;
-#endif
-    }
-
-    void registrationCheckpoint(HipOperation operation) const {
-#ifdef HIP_DEMAND_TEST_HOOKS
-        if (call(operation, [] { return hipSuccess; }) != hipSuccess)
-            throw std::bad_alloc();
-#else
-        (void)operation;
-#endif
-    }
-private:
 #ifdef HIP_DEMAND_TEST_HOOKS
     std::shared_ptr<HipFaultState> state_ = currentHipFaultState();
 #endif

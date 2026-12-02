@@ -29,14 +29,22 @@ hipError_t HipFaultState::before(HipOperation operation) {
     return result;
 }
 
-void HipFaultState::record(HipOperation operation, hipError_t error, bool injected) {
+void HipFaultState::record(HipOperation operation, hipError_t error, bool injected, bool hipCall) {
     std::lock_guard<std::mutex> lock(mutex_);
-    records_.push_back({operation, error, injected});
+    records_.push_back({operation, error, injected, hipCall});
 }
 
 std::vector<HipCallRecord> HipFaultState::records() const {
     std::lock_guard<std::mutex> lock(mutex_);
     return records_;
+}
+
+size_t HipFaultState::hipCallCount() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    size_t count = 0;
+    for (const HipCallRecord& record : records_)
+        count += record.hipCall ? 1 : 0;
+    return count;
 }
 } // namespace internal
 } // namespace hip_demand

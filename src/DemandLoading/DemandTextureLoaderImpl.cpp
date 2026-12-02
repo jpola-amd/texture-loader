@@ -239,7 +239,7 @@ void DemandTextureLoaderImpl::releaseResources() noexcept {
     };
     try {
         if (deviceKnown_)
-            warn(hipSetDevice(device_), "hipSetDevice");
+            warn(hipCalls_.call(HipOperation::Teardown, [&] { return hipSetDevice(device_); }), "hipSetDevice");
 
         // Destroy thread pool first - ensures all loading tasks complete
         threadPool_.reset();
@@ -252,7 +252,7 @@ void DemandTextureLoaderImpl::releaseResources() noexcept {
     }
 
     const auto freeHost = [&](void* pointer, const char* step) {
-        if (pointer) warn(hipHostFree(pointer), step);
+        if (pointer) warn(hipCalls_.call(HipOperation::Teardown, [&] { return hipHostFree(pointer); }), step);
     };
     freeHost(h_residentFlags_, "hipHostFree(residentFlags)");
     freeHost(h_textures_, "hipHostFree(textures)");
@@ -266,7 +266,7 @@ void DemandTextureLoaderImpl::releaseResources() noexcept {
     h_requestStats_ = nullptr;
 
     const auto freeDevice = [&](void* pointer, const char* step) {
-        if (pointer) warn(hipFree(pointer), step);
+        if (pointer) warn(hipCalls_.call(HipOperation::Teardown, [&] { return hipFree(pointer); }), step);
     };
     freeDevice(deviceContext_.residentFlags, "hipFree(residentFlags)");
     freeDevice(deviceContext_.textures, "hipFree(textures)");
@@ -815,7 +815,7 @@ bool DemandTextureLoaderImpl::loadTexture(uint32_t texId) {
         return false;
     }
     const std::string where = "the load of texture " + std::to_string(texId);
-    const hipError_t deviceError = hipSetDevice(device_);
+    const hipError_t deviceError = hipCalls_.call(HipOperation::SetDevice, [&] { return hipSetDevice(device_); });
     if (deviceError != hipSuccess)
         throw std::runtime_error(hipFailureText(where.c_str(), "hipSetDevice", deviceError));
 
@@ -962,7 +962,9 @@ bool DemandTextureLoaderImpl::loadTexture(uint32_t texId) {
                 hipMipmappedArray_t testArray = nullptr;
                 hipChannelFormatDesc testChannelDesc = hipCreateChannelDesc<uchar4>();
                 hipExtent testExtent = make_hipExtent(1, 1, 0);
-                hipError_t testErr = hipMallocMipmappedArray(&testArray, &testChannelDesc, testExtent, 1);
+                hipError_t testErr = hipCalls_.call(HipOperation::MipmapSupport, [&] {
+                    return hipMallocMipmappedArray(&testArray, &testChannelDesc, testExtent, 1);
+                });
                 
                 if (testErr != hipSuccess) {
                     mipmapsSupported_ = false;
@@ -971,7 +973,8 @@ bool DemandTextureLoaderImpl::loadTexture(uint32_t texId) {
                               << "    Falling back to non-mipmapped textures for all loads.\n"
                               << "    This may result in aliasing artifacts at distance.\n" << std::endl;
                 } else {
-                    HIP_CHECK(hipFreeMipmappedArray(testArray)); // Ignore cleanup errors during capability test
+                    // An error of this free throws, as each HIP error of a load.
+                    HIP_CHECK(hipCalls_.call(HipOperation::MipmapSupport, [&] { return hipFreeMipmappedArray(testArray); }));
                     mipmapsSupported_ = true;
                 }
                 mipmapsSupportChecked_ = true;
@@ -996,7 +999,9 @@ bool DemandTextureLoaderImpl::loadTexture(uint32_t texId) {
         hipArray_t level0Array = nullptr;
         if (err == hipSuccess) {
             step = "hipGetMipmappedArrayLevel";
-            err = hipGetMipmappedArrayLevel(&level0Array, info.mipmapArray, 0);
+            err = hipCalls_.call(HipOperation::MipLevel, [&] {
+                return hipGetMipmappedArrayLevel(&level0Array, info.mipmapArray, 0);
+            });
         }
         if (err == hipSuccess) {
             step = "hipMemcpy2DToArray";
@@ -1150,7 +1155,9 @@ bool DemandTextureLoaderImpl::uploadSourceMipLevels(hipMipmappedArray_t mipmapAr
             next.isFloat() != baseImage.isFloat())
             return false;
         hipArray_t levelArray;
-        error = hipGetMipmappedArrayLevel(&levelArray, mipmapArray, level);
+        error = hipCalls_.call(HipOperation::MipLevel, [&] {
+            return hipGetMipmappedArrayLevel(&levelArray, mipmapArray, level);
+        });
         if (error != hipSuccess)
             return false;
         error = hipCalls_.call(HipOperation::Upload, [&] {
