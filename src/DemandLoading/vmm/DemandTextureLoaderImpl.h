@@ -445,7 +445,6 @@ class DemandTextureLoaderImpl final : public internal::LoaderAccess::Impl, NonCo
 
     Resource           decodeResource( uint32_t resourceId ) const;
     DemandTextureImpl& getTexture( uint32_t textureId );
-    DeviceTextureInfo  textureInfo( const DemandTextureImpl& texture ) const;
     // A copy of the layout of an image.
     DeviceTextureInfo  imageLayout( const ImageRecord& image ) const;
     void          setUdimFields( DeviceTextureInfo& info, const DemandTextureImpl::UdimGrid& udim ) const;

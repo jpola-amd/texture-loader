@@ -311,13 +311,19 @@ class DemandTextureLoaderImpl::NewImages
     NewImages& operator=( const NewImages& ) = delete;
 
     // Puts a new record into the map and returns it. A step that throws leaves the map as it was.
+    // The caller found no entry of this key, with the lock of the map held from that search to this call.
     ImageRecord& add( const ImageSource* key, std::unique_ptr<ImageRecord> record )
     {
         // The place of the key first: the guard must know each entry that is in the map.
         keys_.push_back( key );
         try
         {
-            return *images_.emplace( key, std::move( record ) ).first->second;
+            const auto [entry, inserted] = images_.try_emplace( key, std::move( record ) );
+            assert( inserted );
+            // An entry that was there is not one of this call: the guard must not take it back.
+            if( !inserted )
+                keys_.pop_back();
+            return *entry->second;
         }
         catch( ... )
         {
@@ -1098,12 +1104,6 @@ DemandTextureImpl& DemandTextureLoaderImpl::getTexture( uint32_t textureId )
 {
     std::lock_guard lock( mutex_ );
     return *textures_.at( textureId );
-}
-
-DeviceTextureInfo DemandTextureLoaderImpl::textureInfo( const DemandTextureImpl& texture ) const
-{
-    std::lock_guard lock( metadataMutex_ );
-    return texture.info;
 }
 
 DeviceTextureInfo DemandTextureLoaderImpl::imageLayout( const ImageRecord& image ) const
