@@ -435,8 +435,9 @@ The test suite covers:
 | `TextureLevelsTests` | The mip levels of a texture of the hardware loader: one level, the full chain, a part of the chain, and an image in a `MipMapImageSource` |
 | `ThreadPoolTests` | Thread pool construction, task execution, concurrency, shutdown |
 | `TicketTests` | A ticket with no pass, and the ticket of the request pass of the hardware loader: its counts, `wait()`, `abort()`, and no thread for a pass |
-| `VmmPassFailureTests` | The ends of a request pass of the VMM loader: a failure at each boundary of a pass, and what it leaves |
-| `RegistrationErrorTests` | Invalid identities, all-overload capacity boundaries, transaction rollback, failure injection, and device non-aliasing |
+| `VmmPassFailureTests` | The ends of a request pass of the VMM loader: a failure at each boundary of a pass, what it leaves, and its count in `Statistics::numFailedRequests` |
+| `VmmStatisticsTests` | `getStatistics()` of the VMM loader: each field that the loader fills, and the fields of the hardware loader at 0 |
+| `RegistrationErrorTests` | Invalid identities, all-overload capacity boundaries, transaction rollback, failure injection, and device non-aliasing. Also `getStatistics()` of the hardware loader (`HardwareStatisticsTest`): each field that the loader fills, the fields of the VMM loader at 0, and no HIP call |
 | `SamplingTestUtilsTests` | GPU-independent authored mip/boundary fixtures and device/module selection |
 | `TextureSamplingTests` | Real HIP implicit/LOD/gradient sampling, native comparison, and fixture cleanup |
 
