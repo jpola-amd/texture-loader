@@ -170,14 +170,14 @@ TEST_F(HardwareTicketTest, TheTicketIsCompleteAndHasTheNumberOfRequests) {
     EXPECT_EQ(ticket.numTasksTotal(), 0);
     EXPECT_EQ(ticket.numTasksRemaining(), 0);
     ticket.wait();
-    EXPECT_EQ(loader_->getResidentTextureCount(), 0u);
+    EXPECT_EQ(loader_->getStatistics().numResidentTextures, 0u);
 
     // One request: the pass loads the texture on the thread of the caller.
     ASSERT_NO_FATAL_FAILURE(launchWithRequests(*loader_, block, {first}));
     ticket = loader_->processRequests(nullptr, block);
     EXPECT_EQ(ticket.numTasksTotal(), 1);
     EXPECT_EQ(ticket.numTasksRemaining(), 0);
-    EXPECT_EQ(loader_->getResidentTextureCount(), 1u) << "the texture is resident when the call returns";
+    EXPECT_EQ(loader_->getStatistics().numResidentTextures, 1u) << "the texture is resident when the call returns";
     ticket.wait();
 
     // Two requests: the pass loads the textures on the threads of the pool, and the call waits for them.
@@ -185,7 +185,7 @@ TEST_F(HardwareTicketTest, TheTicketIsCompleteAndHasTheNumberOfRequests) {
     ticket = loader_->processRequests(nullptr, block);
     EXPECT_EQ(ticket.numTasksTotal(), 2);
     EXPECT_EQ(ticket.numTasksRemaining(), 0);
-    EXPECT_EQ(loader_->getResidentTextureCount(), 3u);
+    EXPECT_EQ(loader_->getStatistics().numResidentTextures, 3u);
 
     // A copy shares the state.
     const Ticket copy = ticket;
@@ -203,13 +203,13 @@ TEST_F(HardwareTicketTest, TheTotalCountsTheRequestsAndNotTheLoads) {
     Ticket ticket = loader_->processRequests(nullptr, block);
     EXPECT_EQ(ticket.numTasksTotal(), 2);
     EXPECT_EQ(ticket.numTasksRemaining(), 0);
-    EXPECT_EQ(loader_->getResidentTextureCount(), 1u);
+    EXPECT_EQ(loader_->getStatistics().numResidentTextures, 1u);
 
     ASSERT_NO_FATAL_FAILURE(launchWithRequests(*loader_, block, {first}));
     ticket = loader_->processRequests(nullptr, block);
     EXPECT_EQ(ticket.numTasksTotal(), 1);
     EXPECT_EQ(ticket.numTasksRemaining(), 0);
-    EXPECT_EQ(loader_->getResidentTextureCount(), 1u);
+    EXPECT_EQ(loader_->getStatistics().numResidentTextures, 1u);
 }
 
 // The pass takes Options::maxRequests requests at the most. The total is the number that it took.
@@ -233,8 +233,8 @@ TEST_F(HardwareTicketTest, TheTotalIsNotMoreThanMaxRequests) {
     Ticket ticket = loader.processRequests(nullptr, block);
     EXPECT_EQ(ticket.numTasksTotal(), 2);
     EXPECT_EQ(ticket.numTasksRemaining(), 0);
-    EXPECT_EQ(loader.getRequestCount(), 3u);
-    EXPECT_EQ(loader.getResidentTextureCount(), 2u);
+    EXPECT_EQ(loader.getStatistics().numRequests, 3u);
+    EXPECT_EQ(loader.getStatistics().numResidentTextures, 2u);
 }
 
 // The loader starts no thread for a pass or for a ticket. It has the threads of its pool from its
@@ -264,7 +264,7 @@ TEST_F(HardwareTicketTest, APassStartsNoThread) {
     Ticket two = loader_->processRequests(nullptr, block);
     const int afterTwo = processThreadCount();
     EXPECT_EQ(two.numTasksRemaining(), 0);
-    EXPECT_EQ(loader_->getResidentTextureCount(), 3u);
+    EXPECT_EQ(loader_->getStatistics().numResidentTextures, 3u);
 
     // wait(), with an event and with none, and a copy of the ticket start no thread either.
     RecordDetector detector;

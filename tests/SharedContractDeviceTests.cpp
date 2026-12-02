@@ -214,7 +214,7 @@ TEST_F(SharedContractDevice, LegacyEntryPointAndTextureZeroAreUnchanged) {
     EXPECT_NEAR(color.z, 192.0f / 255.0f, tolerance);
     EXPECT_NEAR(color.w, 1, tolerance);
     loader.unloadTexture(id);
-    EXPECT_EQ(loader.getResidentTextureCount(), 0);
+    EXPECT_EQ(loader.getStatistics().numResidentTextures, 0);
 }
 
 } // namespace

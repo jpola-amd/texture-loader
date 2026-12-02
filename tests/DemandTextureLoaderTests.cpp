@@ -133,8 +133,8 @@ TEST_F(HipTestFixture, DefaultConstruction) {
     DemandTextureLoader& loader = *created;
     const DeviceContext context = preparedContext(loader);
     EXPECT_NE(context.samplers, nullptr);
-    EXPECT_EQ(loader.getResidentTextureCount(), 0u);
-    EXPECT_EQ(loader.getTotalTextureMemory(), 0u);
+    EXPECT_EQ(loader.getStatistics().numResidentTextures, 0u);
+    EXPECT_EQ(loader.getStatistics().residentTextureBytes, 0u);
     EXPECT_FALSE(loader.isAborted());
     // The defaults of Options: 8192 requests for one launch, and no memory budget.
     EXPECT_EQ(context.maxRequests, 8192u);
@@ -347,10 +347,10 @@ TEST_F(LoaderTestFixture, LaunchPrepare) {
 // ============================================================================
 
 TEST_F(LoaderTestFixture, InitialStatistics) {
-    EXPECT_EQ(loader_->getResidentTextureCount(), 0u);
-    EXPECT_EQ(loader_->getTotalTextureMemory(), 0u);
-    EXPECT_EQ(loader_->getRequestCount(), 0u);
-    EXPECT_FALSE(loader_->hadRequestOverflow());
+    EXPECT_EQ(loader_->getStatistics().numResidentTextures, 0u);
+    EXPECT_EQ(loader_->getStatistics().residentTextureBytes, 0u);
+    EXPECT_EQ(loader_->getStatistics().numRequests, 0u);
+    EXPECT_FALSE(loader_->getStatistics().requestOverflow);
 }
 
 // ============================================================================
@@ -430,7 +430,7 @@ TEST_F(HipTestFixture, EvictionPriorityStartsNormalAndUpdateDecidesTheEviction) 
         };
         ASSERT_NO_FATAL_FAILURE(request(a));
         ASSERT_NO_FATAL_FAILURE(request(b));
-        ASSERT_EQ(loader.getTotalTextureMemory(), 2048u);
+        ASSERT_EQ(loader.getStatistics().residentTextureBytes, 2048u);
         if (change == Change::KeepA)
             loader.updateEvictionPriority(a, EvictionPriority::KeepResident);
         if (change == Change::HighA)
@@ -438,8 +438,8 @@ TEST_F(HipTestFixture, EvictionPriorityStartsNormalAndUpdateDecidesTheEviction) 
         if (change == Change::LowB)
             loader.updateEvictionPriority(b, EvictionPriority::Low);
         ASSERT_NO_FATAL_FAILURE(request(c));
-        EXPECT_EQ(loader.getResidentTextureCount(), 2u);
-        EXPECT_EQ(loader.getTotalTextureMemory(), 2048u);
+        EXPECT_EQ(loader.getStatistics().numResidentTextures, 2u);
+        EXPECT_EQ(loader.getStatistics().residentTextureBytes, 2048u);
         EXPECT_TRUE(resident(c));
         // With no change, A and B have the same priority, Normal: the loader evicts A, which it
         // loaded first. Each change makes the loader evict B, which it loaded after A.
@@ -474,7 +474,7 @@ TEST_F(LoaderTestFixture, UnloadAll) {
     // Should not throw
     loader_->unloadAll();
     
-    EXPECT_EQ(loader_->getResidentTextureCount(), 0u);
+    EXPECT_EQ(loader_->getStatistics().numResidentTextures, 0u);
 }
 
 // ============================================================================
@@ -516,7 +516,7 @@ TEST_F(LoaderTestFixture, AbortPreventsNewRequests) {
     EXPECT_EQ(ticket.numTasksTotal(), 0);
     EXPECT_EQ(ticket.numTasksRemaining(), 0);
     ticket.wait();
-    EXPECT_EQ(loader_->getResidentTextureCount(), 0u);
+    EXPECT_EQ(loader_->getStatistics().numResidentTextures, 0u);
     
     ASSERT_EQ(hipStreamDestroy(stream), hipSuccess) << "Failed to destroy stream";
 }
@@ -582,8 +582,8 @@ protected:
             thrownText<std::invalid_argument>([&] { loader_->processRequests(nullptr, refused); });
         EXPECT_NE(text.find("the device context block"), std::string::npos) << text;
         // The loader did not read the request count: its statistics have the count of before.
-        EXPECT_EQ(loader_->getRequestCount(), 0u);
-        EXPECT_EQ(loader_->getResidentTextureCount(), 0u);
+        EXPECT_EQ(loader_->getStatistics().numRequests, 0u);
+        EXPECT_EQ(loader_->getStatistics().numResidentTextures, 0u);
         EXPECT_EQ(deviceRequestCount(own), 1u);
     }
 };
@@ -648,8 +648,8 @@ TEST_F(HardwareBlockTest, ProcessRequestsLoadsTheRequestsOfTheBlock) {
     ASSERT_NO_FATAL_FAILURE(writeRequests(block, {first, second}));
 
     EXPECT_EQ(loadedByPass(*loader_, nullptr, block), 2u);
-    EXPECT_EQ(loader_->getRequestCount(), 2u);
-    EXPECT_EQ(loader_->getResidentTextureCount(), 2u);
+    EXPECT_EQ(loader_->getStatistics().numRequests, 2u);
+    EXPECT_EQ(loader_->getStatistics().numResidentTextures, 2u);
 
     // The next launch finds both textures resident: the device has their texture objects.
     ASSERT_NO_FATAL_FAILURE(prepare(*loader_, block));
@@ -674,7 +674,7 @@ TEST_F(HardwareBlockTest, ProcessRequestsRefusesAnEmptyBlock) {
     ASSERT_NO_FATAL_FAILURE(prepare(*loader_, own));
     ASSERT_NO_FATAL_FAILURE(writeRequests(own, {0, 1}));
     EXPECT_EQ(loadedByPass(*loader_, nullptr, own), 2u);
-    EXPECT_EQ(loader_->getResidentTextureCount(), 2u);
+    EXPECT_EQ(loader_->getStatistics().numResidentTextures, 2u);
 }
 
 TEST_F(HardwareBlockTest, ProcessRequestsRefusesTheBlockOfTheOtherBackend) {
@@ -773,8 +773,8 @@ TEST_F(HardwareBlockTest, AfterAbortProcessRequestsDoesNotExamineTheBlock) {
     EXPECT_NO_THROW(ofEmptyBlock = loader_->processRequests(nullptr, DeviceContextBlock{}));
     EXPECT_EQ(ofEmptyBlock.numTasksTotal(), 0);
     EXPECT_EQ(ofEmptyBlock.numTasksRemaining(), 0);
-    EXPECT_EQ(loader_->getRequestCount(), 0u);
-    EXPECT_EQ(loader_->getResidentTextureCount(), 0u);
+    EXPECT_EQ(loader_->getStatistics().numRequests, 0u);
+    EXPECT_EQ(loader_->getStatistics().numResidentTextures, 0u);
 }
 
 // ============================================================================

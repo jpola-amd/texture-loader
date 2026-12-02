@@ -144,7 +144,7 @@ protected:
             EXPECT_EQ(actual, expected) << "Authored storage must not be replaced by generated pixels";
             expectedMemory += expected.size();
         }
-        EXPECT_EQ(loader_->getTotalTextureMemory(), expectedMemory);
+        EXPECT_EQ(loader_->getStatistics().residentTextureBytes, expectedMemory);
         if (mipmapped) {
             hipArray_t extra{};
             EXPECT_NE(hipGetMipmappedArrayLevel(&extra, resource.res.mipmap.mipmap, levels), hipSuccess)
@@ -666,8 +666,8 @@ TEST_P(MipFilteringTest, AuthoredChainSamplerStateAndReload) {
             EXPECT_EQ(source->readLevels, expectedReads);
             EXPECT_EQ(source->baseColorReads, 0u);
             loader_->unloadTexture(handle);
-            EXPECT_EQ(loader_->getTotalTextureMemory(), 0u);
-            EXPECT_EQ(loader_->getResidentTextureCount(), 0u);
+            EXPECT_EQ(loader_->getStatistics().residentTextureBytes, 0u);
+            EXPECT_EQ(loader_->getStatistics().numResidentTextures, 0u);
         }
     }
 }
@@ -744,7 +744,7 @@ TEST_P(MipFilteringTest, NonconstantSpatialAndMipModesAreIndependent) {
         ASSERT_EQ(harness_.sample(block_, inputs, results), hipSuccess);
         checkSamples(*source, desc, inputs, results);
         loader_->unloadTexture(handle);
-        EXPECT_EQ(loader_->getTotalTextureMemory(), 0u);
+        EXPECT_EQ(loader_->getStatistics().residentTextureBytes, 0u);
     }
     reportKnownIssue();
 }
@@ -799,7 +799,7 @@ TEST_P(MipFilteringTest, IsotropicGradientsMatchOriginalLodAcrossShapesAndAxes) 
             }
         }
         loader_->unloadTexture(handle);
-        EXPECT_EQ(loader_->getTotalTextureMemory(), 0u);
+        EXPECT_EQ(loader_->getStatistics().residentTextureBytes, 0u);
     }
     reportKnownIssue();
 }
@@ -835,7 +835,7 @@ TEST_P(MipFilteringTest, IntentionalSingleLevelIsNotMipCapabilityFallback) {
             ASSERT_EQ(harness_.sample(block_, inputs, results), hipSuccess);
             checkSamples(*source, desc, inputs, results, 1);
             loader_->unloadTexture(handle);
-            EXPECT_EQ(loader_->getTotalTextureMemory(), 0u);
+            EXPECT_EQ(loader_->getStatistics().residentTextureBytes, 0u);
         }
     }
 }
@@ -865,8 +865,8 @@ TEST_P(MipFilteringTest, FailedMultilevelLoadNeverPublishesAndRetryRetainsMode) 
         const std::string text = thrownText<std::runtime_error>(
             [&] { loader_->processRequests(nullptr, block_); });
         EXPECT_TRUE(namesHipError(text, error)) << text;
-        EXPECT_EQ(loader_->getTotalTextureMemory(), 0u);
-        EXPECT_EQ(loader_->getResidentTextureCount(), 0u);
+        EXPECT_EQ(loader_->getStatistics().residentTextureBytes, 0u);
+        EXPECT_EQ(loader_->getStatistics().numResidentTextures, 0u);
         const auto records = faults_->records();
         EXPECT_TRUE(std::any_of(records.begin(), records.end(), [&](const internal::HipCallRecord& record) {
             return record.operation == fault.first && record.error == error && record.injected;
@@ -885,7 +885,7 @@ TEST_P(MipFilteringTest, FailedMultilevelLoadNeverPublishesAndRetryRetainsMode) 
         ASSERT_EQ(harness_.sample(block_, {input}, results), hipSuccess);
         checkSamples(*source, desc, {input}, results);
         loader_->unloadTexture(handle);
-        EXPECT_EQ(loader_->getTotalTextureMemory(), 0u);
+        EXPECT_EQ(loader_->getStatistics().residentTextureBytes, 0u);
     }
 }
 

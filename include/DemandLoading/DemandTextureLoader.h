@@ -7,7 +7,8 @@
 /// Errors. The constructor, createTexture(), launchPrepare() and processRequests() throw
 /// std::invalid_argument for a wrong option or argument, and std::runtime_error for a HIP error or
 /// a limit. An error on a thread of the loader cannot reach the caller: it goes to the log of the
-/// loader, one time for each texture. The loader has no error code and no "last error".
+/// loader, one time for each texture, and into Statistics::numFailedRequests. The loader has no
+/// error code and no "last error".
 /// std::bad_alloc leaves each function as it is: the loader does not change it into another type.
 
 #include "DemandLoading/DeviceContext.h"
@@ -375,17 +376,18 @@ public:
     ///  - A read that the image source failed. The texture is not resident, and the loader logs
     ///    the failure one time for the texture.
     ///  - An error on a thread of the loader. The pass loads two or more textures on these
-    ///    threads. The error goes to the log of the loader one time for each texture. The texture
-    ///    is not resident, and the next launch requests it again.
+    ///    threads. The error goes to the log of the loader one time for each texture, and into
+    ///    Statistics::numFailedRequests. The texture is not resident, and the next launch
+    ///    requests it again.
     /// After abort() the call returns a complete ticket with no request, and the loader does not
     /// examine the block.
     Ticket processRequests(hipStream_t stream, const DeviceContextBlock& block);
 
-    // Statistics
-    size_t getResidentTextureCount() const;
-    size_t getTotalTextureMemory() const;
-    size_t getRequestCount() const;
-    bool hadRequestOverflow() const;
+    /// Returns the counters of the loader. The call makes no HIP call.
+    /// This loader fills the fields of both backends and the fields of the hardware backend. It
+    /// gives 0 and false for the fields of the VMM backend, and 0 for numFailedOpens and
+    /// numFailedReads.
+    Statistics getStatistics() const;
 
     // Eviction control
     void enableEviction(bool enable);

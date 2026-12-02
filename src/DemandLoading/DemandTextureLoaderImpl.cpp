@@ -1333,26 +1333,27 @@ void DemandTextureLoader::Impl::unloadAll() {
 // Statistics & Configuration
 // -----------------------------------------------------------------------------
 
-size_t DemandTextureLoader::Impl::getResidentTextureCount() const {
-    std::lock_guard<std::mutex> lock(mutex_);
-    size_t count = 0;
-    for (uint32_t i = 0; i < nextTextureId_; ++i) {
-        if (textures_[i].resident.load(std::memory_order_relaxed)) count++;
+// The counters of the loader. The function reads host state only: it makes no HIP call.
+// The fields of the VMM backend stay 0 and false. numFailedOpens stays 0: createTexture() opens the
+// image of an image source and throws. numFailedReads stays 0: the loader does not count a read
+// that the image source failed.
+Statistics DemandTextureLoader::Impl::getStatistics() const {
+    Statistics stats{};
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        stats.numTextures = nextTextureId_;
+        // Each id has an image of its own. A file name or an image source that is registered
+        // gets the id of its first call, and no new id.
+        stats.numImageSources = nextTextureId_;
+        for (uint32_t i = 0; i < nextTextureId_; ++i) {
+            if (textures_[i].resident.load(std::memory_order_relaxed)) stats.numResidentTextures++;
+        }
+        stats.residentTextureBytes = totalMemoryUsage_;
     }
-    return count;
-}
-
-size_t DemandTextureLoader::Impl::getTotalTextureMemory() const {
-    std::lock_guard<std::mutex> lock(mutex_);
-    return totalMemoryUsage_;
-}
-
-size_t DemandTextureLoader::Impl::getRequestCount() const {
-    return lastRequestCount_.load(std::memory_order_acquire);
-}
-
-bool DemandTextureLoader::Impl::hadRequestOverflow() const {
-    return lastRequestOverflow_.load(std::memory_order_acquire);
+    stats.numFailedRequests = failedRequests_.load(std::memory_order_acquire);
+    stats.numRequests = lastRequestCount_.load(std::memory_order_acquire);
+    stats.requestOverflow = lastRequestOverflow_.load(std::memory_order_acquire);
+    return stats;
 }
 
 void DemandTextureLoader::Impl::enableEviction(bool enable) {

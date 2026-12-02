@@ -39,10 +39,7 @@ public:
                                      int channels, const TextureDescriptor& desc);
     void launchPrepare(hipStream_t stream, DeviceContextBlock& block);
     Ticket processRequests(hipStream_t stream, const DeviceContextBlock& block);
-    size_t getResidentTextureCount() const;
-    size_t getTotalTextureMemory() const;
-    size_t getRequestCount() const;
-    bool hadRequestOverflow() const;
+    Statistics getStatistics() const;
     void enableEviction(bool enable);
     void setMaxTextureMemory(size_t bytes);
     size_t getMaxTextureMemory() const;
@@ -51,11 +48,6 @@ public:
     void unloadAll();
     void abort();
     bool isAborted() const;
-
-    /// The requests that a thread of the loader left with an error that is no failed read: the
-    /// loads that threw on a thread of the pool. One for each texture and pass. Such a texture is
-    /// not resident, and the next launch requests it again.
-    size_t failedRequestCount() const { return failedRequests_.load(std::memory_order_acquire); }
 
 private:
     void initialize();
@@ -129,10 +121,13 @@ private:
     std::unordered_map<std::string, uint32_t> filenameToTextureId_;
     std::unordered_map<unsigned long long, uint32_t> contentHashToTextureId_;
 
-    // Statistics
+    // Statistics. The first two are of the last request pass that read the counters of the device.
     std::atomic<size_t> lastRequestCount_{0};
     std::atomic<bool> lastRequestOverflow_{false};
-    std::atomic<size_t> failedRequests_{0};  // See failedRequestCount().
+    // The requests that a thread of the loader left with an error that is no failed read: the
+    // loads that threw on a thread of the pool. One for each texture and pass. Such a texture is
+    // not resident, and the next launch requests it again. Statistics::numFailedRequests.
+    std::atomic<size_t> failedRequests_{0};
 
     // The abort state of the loader. Each ticket of the loader shares it. abort() sets aborted_
     // first, for good, and isAborted() reads it: the loader has no other abort flag.

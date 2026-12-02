@@ -80,7 +80,8 @@ class DemandTextureLoader
     /// Throws std::runtime_error for a HIP error on the thread of the caller. The pass then has no request.
     /// An error on a thread of the loader does not make the call throw, and the ticket completes. A request that
     /// fails there, and is not a failed read, is not resident: the next launch requests it again. The loader logs
-    /// it one time for its resource. A read that the image source failed is resident and reads as zero.
+    /// it one time for its resource and counts it in Statistics::numFailedRequests. A read that the image source
+    /// failed is resident and reads as zero: see Statistics::numFailedReads.
     /// After abort(): a ticket that is complete and has no task. The loader does not examine the block.
     virtual Ticket processRequests( hipStream_t stream, const DeviceContextBlock& block ) = 0;
 
