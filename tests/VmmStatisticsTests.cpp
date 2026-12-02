@@ -200,7 +200,7 @@ TEST_F( VmmStatisticsTest, EmptyUdimCellsAreNotTextures )
 {
     createLoader( false );
     const auto image = std::make_shared<TestImage>( 1024, 1024, 1, false, 0 );
-    loader_->createUdimTexture( { image, nullptr, nullptr, image }, std::vector<TextureDescriptor>( 4 ), 2, 2 );
+    impl_->createUdimTexture( { image, nullptr, nullptr, image }, std::vector<TextureDescriptor>( 4 ), 2, 2 );
 
     const Statistics stats = loader_->getStatistics();
     EXPECT_EQ( stats.numTextures, 2u );

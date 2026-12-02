@@ -1465,11 +1465,4 @@ void DemandTextureLoaderImpl::publishResources( hipStream_t stream, const HostSp
     HIP_CHECK( hipModuleLaunchKernel( kernels_.updateProcessedResources, gridSize, 1, 1, blockSize, 1, 1, 0, stream, args, nullptr ) );
 }
 
-std::unique_ptr<DemandTextureLoader> createDemandTextureLoader( const Options& options )
-{
-    auto loader = std::make_unique<DemandTextureLoaderImpl>( options );
-    loader->init();
-    return std::make_unique<DemandTextureLoaderOwner>( std::move( loader ) );
-}
-
 }  // namespace hip_demand::vmm

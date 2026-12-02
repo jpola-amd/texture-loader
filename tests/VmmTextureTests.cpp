@@ -61,9 +61,9 @@ TEST_F( VmmTextureTest, VirtualPageCountOutsideTheLimitsIsRejected )
     // Without the check HIP refuses zero pages with another exception, and it reserves one page more than 1 TiB.
     Options options             = defaultOptions();
     options.vmm.maxVirtualPages = 0;
-    EXPECT_THROW( createDemandTextureLoader( options ), std::invalid_argument );
+    EXPECT_THROW( DemandTextureLoader loader( options ), std::invalid_argument );
     options.vmm.maxVirtualPages = PageSystem::MAX_VIRTUAL_PAGES + 1;
-    EXPECT_THROW( createDemandTextureLoader( options ), std::invalid_argument );
+    EXPECT_THROW( DemandTextureLoader loader( options ), std::invalid_argument );
 }
 
 // --- the tag of the backend ---
@@ -94,15 +94,17 @@ TEST( VmmOptionsTag, OnlyTheTagOfTheVmmBackendIsTaken )
     EXPECT_EQ( &DemandTextureLoaderImpl::requireVmmBackend( options ), &options );
 }
 
-// The creation examines the tag first, then the budget, then the number of virtual pages. The page system examines
-// that number before the first HIP call of the creation (VmmPageSystemReservation.PageCountIsValidatedWithoutHip),
-// so the tag and the budget are refused before a HIP call too. The texts show the order.
+// The implementation examines the tag first, then the budget, then the number of virtual pages. It examines each
+// option before the first HIP call of the creation (VmmOptionsCheck.OneFunctionExaminesEachOptionInOrder). The texts
+// show the order.
+// The one class selects the implementation by the tag, so it gives this implementation no other tag: the test makes
+// the implementation alone. LoaderClassTest has the tags of the class.
 TEST_F( VmmTextureTest, OptionsOfAnotherBackendAreRefusedFirst )
 {
     const auto errorOf = []( const Options& options ) -> std::string {
         try
         {
-            createDemandTextureLoader( options );
+            DemandTextureLoaderImpl loader( options );
         }
         catch( const std::invalid_argument& error )
         {
@@ -220,7 +222,7 @@ TEST_F( VmmTextureTest, TheNumberOfTexturesAndOfRequestsIsExaminedWithTheOtherOp
     const auto errorOf = []( const Options& options ) -> std::string {
         try
         {
-            createDemandTextureLoader( options );
+            DemandTextureLoader loader( options );
         }
         catch( const std::invalid_argument& error )
         {
@@ -297,9 +299,11 @@ TEST_F( VmmTextureTest, TexturesGetSequentialIds )
     EXPECT_EQ( loader_->getStatistics().numTextures, options_.maxTextures );
 }
 
-// The two functions return the id, and no object that the caller must ask for the id.
+// The two functions return the id, and no object that the caller must ask for the id. The public class has
+// createTexture(). Only the VMM implementation has createUdimTexture().
 static_assert( std::is_same_v<decltype( returnTypeOf( &DemandTextureLoader::createTexture ) ), uint32_t> );
-static_assert( std::is_same_v<decltype( returnTypeOf( &DemandTextureLoader::createUdimTexture ) ), uint32_t> );
+static_assert( std::is_same_v<decltype( returnTypeOf( &DemandTextureLoaderImpl::createTexture ) ), uint32_t> );
+static_assert( std::is_same_v<decltype( returnTypeOf( &DemandTextureLoaderImpl::createUdimTexture ) ), uint32_t> );
 
 TEST_F( VmmTextureTest, EachCallThatReturnsUsesTheNextIds )
 {
@@ -313,7 +317,7 @@ TEST_F( VmmTextureTest, EachCallThatReturnsUsesTheNextIds )
 
     // A grid returns the id of its first entry. Each entry takes one id, also an empty cell.
     const std::vector<std::shared_ptr<ImageSource>> cells{ image, nullptr, nullptr, image };
-    const uint32_t grid = loader_->createUdimTexture( cells, std::vector<TextureDescriptor>( 4 ), 2, 2 );
+    const uint32_t grid = impl_->createUdimTexture( cells, std::vector<TextureDescriptor>( 4 ), 2, 2 );
     EXPECT_EQ( grid, 2u );
     const uint32_t last = loader_->createTexture( image, TextureDescriptor{} );
     EXPECT_EQ( last, 6u );
@@ -341,7 +345,7 @@ TEST_F( VmmTextureTest, TextureCountIsLimited )
         loader_->createTexture( image1024(), TextureDescriptor{} );
     EXPECT_THROW( loader_->createTexture( image1024(), TextureDescriptor{} ), std::runtime_error );
     // Nor does a UDIM grid fit any more.
-    EXPECT_THROW( loader_->createUdimTexture( { image1024() }, { TextureDescriptor{} }, 1, 1 ), std::runtime_error );
+    EXPECT_THROW( impl_->createUdimTexture( { image1024() }, { TextureDescriptor{} }, 1, 1 ), std::runtime_error );
 }
 
 TEST_F( VmmTextureTest, UdimGridIsValidated )
@@ -350,28 +354,28 @@ TEST_F( VmmTextureTest, UdimGridIsValidated )
     const std::vector<std::shared_ptr<ImageSource>> images( 4, image1024() );
     const std::vector<TextureDescriptor>            descriptors( 4 );
 
-    EXPECT_THROW( loader_->createUdimTexture( images, descriptors, 0, 4 ), std::invalid_argument );
-    EXPECT_THROW( loader_->createUdimTexture( images, descriptors, 4, 0 ), std::invalid_argument );
-    EXPECT_THROW( loader_->createUdimTexture( images, descriptors, 0x10000, 1 ), std::invalid_argument );
-    EXPECT_THROW( loader_->createUdimTexture( images, descriptors, 1, 0x10000 ), std::invalid_argument );
-    EXPECT_THROW( loader_->createUdimTexture( images, descriptors, 2, 2, 0 ), std::invalid_argument );
-    EXPECT_THROW( loader_->createUdimTexture( images, descriptors, 2, 2, 256 ), std::invalid_argument );
+    EXPECT_THROW( impl_->createUdimTexture( images, descriptors, 0, 4 ), std::invalid_argument );
+    EXPECT_THROW( impl_->createUdimTexture( images, descriptors, 4, 0 ), std::invalid_argument );
+    EXPECT_THROW( impl_->createUdimTexture( images, descriptors, 0x10000, 1 ), std::invalid_argument );
+    EXPECT_THROW( impl_->createUdimTexture( images, descriptors, 1, 0x10000 ), std::invalid_argument );
+    EXPECT_THROW( impl_->createUdimTexture( images, descriptors, 2, 2, 0 ), std::invalid_argument );
+    EXPECT_THROW( impl_->createUdimTexture( images, descriptors, 2, 2, 256 ), std::invalid_argument );
     // One image and one descriptor per cell and channel.
-    EXPECT_THROW( loader_->createUdimTexture( images, descriptors, 2, 1 ), std::invalid_argument );
-    EXPECT_THROW( loader_->createUdimTexture( images, descriptors, 2, 2, 2 ), std::invalid_argument );
-    EXPECT_THROW( loader_->createUdimTexture( images, std::vector<TextureDescriptor>( 3 ), 2, 2 ), std::invalid_argument );
+    EXPECT_THROW( impl_->createUdimTexture( images, descriptors, 2, 1 ), std::invalid_argument );
+    EXPECT_THROW( impl_->createUdimTexture( images, descriptors, 2, 2, 2 ), std::invalid_argument );
+    EXPECT_THROW( impl_->createUdimTexture( images, std::vector<TextureDescriptor>( 3 ), 2, 2 ), std::invalid_argument );
     // 3x3 cells of 2 channels exceed the 16 textures.
-    EXPECT_THROW( loader_->createUdimTexture( std::vector<std::shared_ptr<ImageSource>>( 18, image1024() ),
-                                              std::vector<TextureDescriptor>( 18 ), 3, 3, 2 ),
+    EXPECT_THROW( impl_->createUdimTexture( std::vector<std::shared_ptr<ImageSource>>( 18, image1024() ),
+                                            std::vector<TextureDescriptor>( 18 ), 3, 3, 2 ),
                   std::runtime_error );
 
     // Subtextures must use normalized coordinates; an empty cell's descriptor is not looked at.
     std::vector<TextureDescriptor> unnormalized( 4 );
     unnormalized[3].normalizedCoords = false;
-    EXPECT_THROW( loader_->createUdimTexture( images, unnormalized, 2, 2 ), std::invalid_argument );
+    EXPECT_THROW( impl_->createUdimTexture( images, unnormalized, 2, 2 ), std::invalid_argument );
     std::vector<std::shared_ptr<ImageSource>> withEmptyCell = images;
     withEmptyCell[3]                                        = nullptr;
-    EXPECT_NO_THROW( loader_->createUdimTexture( withEmptyCell, unnormalized, 2, 2 ) );
+    EXPECT_NO_THROW( impl_->createUdimTexture( withEmptyCell, unnormalized, 2, 2 ) );
 
     // Nothing was created by the rejected calls.
     EXPECT_EQ( loader_->createTexture( image1024(), TextureDescriptor{} ), 4u );
@@ -384,7 +388,7 @@ TEST_F( VmmTextureTest, UdimCellsCarryTheGrid )
 
     // A 2x1 grid of 2 channels: cell 1's second channel is empty.
     const std::vector<std::shared_ptr<ImageSource>> images{ image1024(), image1024( 4 ), image1024(), nullptr };
-    const uint32_t entry = loader_->createUdimTexture( images, std::vector<TextureDescriptor>( 4 ), 2, 1, 2 );
+    const uint32_t entry = impl_->createUdimTexture( images, std::vector<TextureDescriptor>( 4 ), 2, 1, 2 );
     EXPECT_EQ( entry, 1u );
     EXPECT_EQ( loader_->getStatistics().numTextures, 4u );
 
@@ -415,7 +419,7 @@ TEST_F( VmmTextureTest, UdimCellsCarryTheGrid )
 TEST_F( VmmTextureTest, AllEmptyUdimGridIsValid )
 {
     createLoader( defaultOptions() );
-    const uint32_t entry = loader_->createUdimTexture( { nullptr, nullptr }, std::vector<TextureDescriptor>( 2 ), 2, 1 );
+    const uint32_t entry = impl_->createUdimTexture( { nullptr, nullptr }, std::vector<TextureDescriptor>( 2 ), 2, 1 );
     EXPECT_EQ( loader_->getStatistics().numTextures, 0u );
     requestResources( { textureInfoResourceId( entry ) } );
     const DeviceTextureInfo info = readTextureInfo( entry );
@@ -634,10 +638,10 @@ TEST_F( VmmTextureTest, WrongDescriptorIsRefusedFirstAndUsesNoId )
         {
             std::vector<TextureDescriptor> descriptors( 4 );
             descriptors[cell] = wrong.descriptor;
-            text              = refusal( [&] { loader_->createUdimTexture( cells, descriptors, 2, 2 ); } );
+            text              = refusal( [&] { impl_->createUdimTexture( cells, descriptors, 2, 2 ); } );
             EXPECT_NE( text.find( field ), std::string::npos ) << "cell " << cell << ": " << text;
             // With a wrong grid size too, the exception names the descriptor.
-            text = refusal( [&] { loader_->createUdimTexture( cells, descriptors, 0, 2 ); } );
+            text = refusal( [&] { impl_->createUdimTexture( cells, descriptors, 0, 2 ); } );
             EXPECT_NE( text.find( field ), std::string::npos ) << "cell " << cell << ": " << text;
         }
     }
@@ -649,7 +653,7 @@ TEST_F( VmmTextureTest, WrongDescriptorIsRefusedFirstAndUsesNoId )
     // No refused call used an id or a place of maxTextures: the loader has its six ids, 0 to 5.
     EXPECT_EQ( loader_->createTexture( image, TextureDescriptor{} ), 0u );
     const std::vector<std::shared_ptr<ImageSource>> cells{ image, nullptr, nullptr, image };
-    EXPECT_EQ( loader_->createUdimTexture( cells, std::vector<TextureDescriptor>( 4 ), 2, 2 ), 1u );
+    EXPECT_EQ( impl_->createUdimTexture( cells, std::vector<TextureDescriptor>( 4 ), 2, 2 ), 1u );
     EXPECT_EQ( loader_->createTexture( image, TextureDescriptor{} ), 5u );
     EXPECT_THROW( loader_->createTexture( image, TextureDescriptor{} ), std::runtime_error );
 }

@@ -5,8 +5,9 @@
 
 #include <gtest/gtest.h>
 #include <hip/hip_runtime.h>
-#include <DemandLoading/VmmDemandTextureLoader.h>
+#include <DemandLoading/DemandTextureLoader.h>
 #include <DemandLoading/LoaderTestAccess.h>
+#include <DemandLoading/VmmDeviceContext.h>
 #include <DemandLoading/vmm/DemandTextureLoaderImpl.h>
 #include <ImageSource/ImageSource.h>
 #include <algorithm>
@@ -212,8 +213,8 @@ class VmmLoaderTest : public ::testing::Test
     // The bytes of a number of pages, for Options::maxTextureBytes.
     static size_t pagesToBytes( uint32_t pages ) { return size_t( pages ) * PageSystem::PAGE_BYTES; }
 
-    // The defaults of Options, with the tag of this backend. The default tag is that of the hardware backend, and
-    // the VMM loader refuses it.
+    // The defaults of Options, with the tag of this backend. The default tag is that of the hardware backend: the
+    // one loader class then makes a hardware loader, and the VMM implementation alone refuses the tag.
     static Options vmmDefaults()
     {
         Options options{};
@@ -245,10 +246,11 @@ class VmmLoaderTest : public ::testing::Test
     void createLoader( const Options& options )
     {
         options_ = options;
-        loader_  = createDemandTextureLoader( options );
-        auto* owner = dynamic_cast<DemandTextureLoaderOwner*>( loader_.get() );
-        ASSERT_NE( owner, nullptr );
-        impl_ = &owner->impl();
+        // The one loader class makes the loader, as for a client. The way in of the tests gives the implementation
+        // behind it. So each test of this fixture runs the destructor of the public class.
+        loader_ = std::make_unique<DemandTextureLoader>( options );
+        impl_   = hip_demand::test::vmmImpl( *loader_ );
+        ASSERT_NE( impl_, nullptr ) << "the options do not have the tag of the VMM backend";
         // Fills the block. Its context has the resource table the request ids are computed from.
         loader_->launchPrepare( stream_, block_ );
         ASSERT_EQ( hipStreamSynchronize( stream_ ), hipSuccess );
@@ -407,10 +409,14 @@ class VmmLoaderTest : public ::testing::Test
         return host[0];
     }
 
-    hipStream_t                          stream_ = nullptr;
-    Options                              options_{};
+    hipStream_t stream_ = nullptr;
+    Options     options_{};
+    // The loader of the test: the public class, hip_demand::DemandTextureLoader.
     std::unique_ptr<DemandTextureLoader> loader_;
-    DemandTextureLoaderImpl*             impl_ = nullptr;
+    // The implementation behind loader_: the inner state of the VMM loader, and createUdimTexture(), which the
+    // public class does not have. After abort() it stays valid when loader_ is destroyed: the public class leaves an
+    // aborted VMM implementation alive.
+    DemandTextureLoaderImpl* impl_ = nullptr;
     // The block of the last launchPrepare() of the fixture: what the loader fills, and what a kernel and
     // processRequests() take.
     DeviceContextBlock block_{};

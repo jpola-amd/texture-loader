@@ -140,7 +140,7 @@ TEST_F( VmmEvictionTest, ABudgetBelowOnePageIsRefused )
         SCOPED_TRACE( testing::Message() << bytes << " bytes" );
         Options options         = evictionOptions( 16 );
         options.maxTextureBytes = bytes;
-        EXPECT_THROW( createDemandTextureLoader( options ), std::invalid_argument );
+        EXPECT_THROW( DemandTextureLoader loader( options ), std::invalid_argument );
     }
 }
 
