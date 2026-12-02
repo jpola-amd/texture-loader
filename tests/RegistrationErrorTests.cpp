@@ -6,6 +6,7 @@
 #include <ImageSource/TextureInfo.h>
 #include <array>
 #include <atomic>
+#include <climits>
 #include <cstring>
 #include <limits>
 #include <set>
@@ -265,6 +266,105 @@ TEST_F(RegistrationErrors, InvalidDataMetadataAndDescriptorsDoNotConsumeCapacity
     // No call above used the one id of this loader.
     EXPECT_EQ(loader.getDeviceContext().maxTextures, 0u);
     EXPECT_EQ(loader.createTextureFromMemory(pixel, 1, 1, 4), 0u);
+}
+
+// A wrong descriptor: an address mode or a filter mode that HIP does not name, and a maxAnisotropy
+// outside 1 to 16. Each function that takes a descriptor examines it first, and throws
+// std::invalid_argument with the name of the field. The call registers nothing, uses no id, does
+// not open the image, and makes no HIP call.
+TEST_F(RegistrationErrors, WrongDescriptorIsRefusedFirstAndUsesNoId) {
+    struct Wrong {
+        const char* field;
+        TextureDescriptor desc;
+    };
+    std::vector<Wrong> cases;
+    const auto add = [&cases](const char* field, void (*change)(TextureDescriptor&)) {
+        TextureDescriptor desc;
+        change(desc);
+        cases.push_back({field, desc});
+    };
+    // HIP names the address modes 0 to 3, and the filter modes 0 and 1.
+    add("addressMode[0]", [](TextureDescriptor& d) { d.addressMode[0] = static_cast<hipTextureAddressMode>(4); });
+    add("addressMode[0]", [](TextureDescriptor& d) { d.addressMode[0] = static_cast<hipTextureAddressMode>(-1); });
+    add("addressMode[1]", [](TextureDescriptor& d) { d.addressMode[1] = static_cast<hipTextureAddressMode>(4); });
+    add("filterMode", [](TextureDescriptor& d) { d.filterMode = static_cast<hipTextureFilterMode>(2); });
+    add("filterMode", [](TextureDescriptor& d) { d.filterMode = static_cast<hipTextureFilterMode>(-1); });
+    add("mipmapFilterMode", [](TextureDescriptor& d) { d.mipmapFilterMode = static_cast<hipTextureFilterMode>(2); });
+    add("maxAnisotropy", [](TextureDescriptor& d) { d.maxAnisotropy = 0; });
+    add("maxAnisotropy", [](TextureDescriptor& d) { d.maxAnisotropy = 17; });
+    // The sampler record has 5 bits for the value: 32 and 33 would be 0 and 1 there.
+    add("maxAnisotropy", [](TextureDescriptor& d) { d.maxAnisotropy = 32; });
+    add("maxAnisotropy", [](TextureDescriptor& d) { d.maxAnisotropy = 33; });
+    add("maxAnisotropy", [](TextureDescriptor& d) { d.maxAnisotropy = UINT_MAX; });
+
+    ScopedFaults faults;
+    DemandTextureLoader loader(smallOptions(2));
+    const size_t hipCalls = faults.state->records().size();
+    unsigned char pixel[4]{};
+    for (const Wrong& wrong : cases) {
+        SCOPED_TRACE(testing::Message() << wrong.field << ", maxAnisotropy " << wrong.desc.maxAnisotropy);
+        const std::string field = std::string("TextureDescriptor::") + wrong.field;
+        auto source = std::make_shared<RegistrationSource>();
+        std::string text = thrownText<std::invalid_argument>([&] { loader.createTexture(source, wrong.desc); });
+        EXPECT_NE(text.find(field), std::string::npos) << text;
+        // The loader did not open the image and kept no reference to it.
+        EXPECT_FALSE(source->opened);
+        EXPECT_EQ(source->reads, 0u);
+        EXPECT_EQ(source.use_count(), 1);
+        text = thrownText<std::invalid_argument>([&] { loader.createTexture("lazy", wrong.desc); });
+        EXPECT_NE(text.find(field), std::string::npos) << text;
+        text = thrownText<std::invalid_argument>([&] { loader.createTextureFromMemory(pixel, 1, 1, 4, wrong.desc); });
+        EXPECT_NE(text.find(field), std::string::npos) << text;
+
+        // The descriptor comes first: with a wrong first argument too, the exception names the descriptor.
+        text = thrownText<std::invalid_argument>(
+            [&] { loader.createTexture(std::shared_ptr<ImageSource>{}, wrong.desc); });
+        EXPECT_NE(text.find(field), std::string::npos) << text;
+        text = thrownText<std::invalid_argument>([&] { loader.createTexture("", wrong.desc); });
+        EXPECT_NE(text.find(field), std::string::npos) << text;
+        text = thrownText<std::invalid_argument>([&] { loader.createTextureFromMemory(nullptr, 0, 0, 0, wrong.desc); });
+        EXPECT_NE(text.find(field), std::string::npos) << text;
+    }
+    // No refused call made a HIP call or came to a step of the registration.
+    EXPECT_EQ(faults.state->records().size(), hipCalls);
+    // No refused call used an id or a place of maxTextures: the loader has its two ids, 0 and 1.
+    EXPECT_EQ(loader.getDeviceContext().maxTextures, 0u);
+    EXPECT_EQ(loader.createTexture(std::make_shared<RegistrationSource>(), singleLevel()), 0u);
+    EXPECT_EQ(loader.createTextureFromMemory(pixel, 1, 1, 4), 1u);
+    EXPECT_THROW(loader.createTextureFromMemory(pixel, 1, 1, 4), std::runtime_error);
+    EXPECT_EQ(loader.getDeviceContext().maxTextures, 2u);
+}
+
+// Each value that HIP names, and the two ends of maxAnisotropy, are accepted.
+TEST_F(RegistrationErrors, EachValidDescriptorValueIsAccepted) {
+    DemandTextureLoader loader(smallOptions(16));
+    uint32_t next = 0;
+    const auto accepted = [&](const TextureDescriptor& desc) {
+        EXPECT_EQ(loader.createTexture(std::make_shared<RegistrationSource>(), desc), next);
+        ++next;
+    };
+    for (auto mode : {hipAddressModeWrap, hipAddressModeClamp, hipAddressModeMirror, hipAddressModeBorder}) {
+        TextureDescriptor desc;
+        desc.addressMode[0] = mode;
+        accepted(desc);
+        desc = TextureDescriptor{};
+        desc.addressMode[1] = mode;
+        accepted(desc);
+    }
+    for (auto mode : {hipFilterModePoint, hipFilterModeLinear}) {
+        TextureDescriptor desc;
+        desc.filterMode = mode;
+        accepted(desc);
+        desc = TextureDescriptor{};
+        desc.mipmapFilterMode = mode;
+        accepted(desc);
+    }
+    for (unsigned int anisotropy : {1u, 2u, 15u, 16u}) {
+        TextureDescriptor desc;
+        desc.maxAnisotropy = anisotropy;
+        accepted(desc);
+    }
+    EXPECT_EQ(next, 16u);
 }
 
 TEST_F(RegistrationErrors, SourceExceptionsAndClosedSourcesRollBack) {

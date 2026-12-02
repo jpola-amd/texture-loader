@@ -136,8 +136,9 @@ class DemandTextureLoader
 
     /// Registers an image and returns the id of its texture. The first id is 0, and each texture takes the next id.
     /// Each call returns a new id, also for the same image source. The call does not open the image.
-    /// Throws std::invalid_argument for no image source, and std::runtime_error when Options::maxTextures ids are
-    /// in use. A call that throws one of them registers nothing and uses no id.
+    /// Throws std::invalid_argument for a wrong descriptor (see TextureDescriptor) and for no image source, and
+    /// std::runtime_error when Options::maxTextures ids are in use. A call that throws one of them registers nothing
+    /// and uses no id.
     virtual uint32_t createTexture( std::shared_ptr<ImageSource> imageSource, const TextureDescriptor& textureDesc ) = 0;
 
     /// Registers the textures of a UDIM grid and returns the id of the first one. The shaders sample the grid with
@@ -146,6 +147,7 @@ class DemandTextureLoader
     /// that number.
     /// Throws std::invalid_argument for a wrong argument, and std::runtime_error when the ids do not fit in
     /// Options::maxTextures. A call that throws one of them registers nothing and uses no id.
+    /// A wrong descriptor is a wrong argument (see TextureDescriptor), also the descriptor of an empty cell.
     virtual uint32_t createUdimTexture( const std::vector<std::shared_ptr<ImageSource>>& imageSources,
                                         const std::vector<TextureDescriptor>&            textureDescs,
                                         uint32_t                                         udim,

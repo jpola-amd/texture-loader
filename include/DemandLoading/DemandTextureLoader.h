@@ -44,10 +44,13 @@ struct LoaderOptions {
     unsigned int minResidentFrames = 3;  // Thrashing prevention: don't evict textures younger than this
 };
 
-/// How the shaders sample one texture.
-/// The struct has no field for the mip levels. A texture has the mip levels of its image: the
-/// loader builds no level. For an image with one level and a full chain, give the image in a
+/// How the shaders sample one texture. Each backend obeys each field.
+/// The struct has no field for the mip levels. A texture has the mip levels of its image: no
+/// loader builds a level. For an image with one level and a full chain, give the image in a
 /// MipMapImageSource (createMipMapImageSource() of ImageSource/MipMapImageSource.h).
+/// Each function that takes a descriptor examines it first. It throws std::invalid_argument for
+/// an address mode or a filter mode that HIP does not name, and for a maxAnisotropy outside 1 to
+/// 16. The call then registers nothing and uses no id.
 struct TextureDescriptor
 {
     hipTextureAddressMode addressMode[2]   = { hipAddressModeWrap, hipAddressModeWrap };
@@ -60,7 +63,7 @@ struct TextureDescriptor
     /// The most samples along the long axis of the footprint of a pixel, 1 to 16.
     /// 1 selects isotropic filtering. Hardware textures: the loader stores the value in the
     /// sampler record.
-    /// createTexture() of the hardware loader refuses another value. It does not clamp it.
+    /// createTexture() refuses another value. It does not clamp it.
     unsigned int maxAnisotropy = 1;
 };
 

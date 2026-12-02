@@ -3,6 +3,7 @@
 #include <hip/hip_runtime.h>
 #include "DemandTextureLoaderImpl.h"
 #include "Internal/HipCheck.h"
+#include "Internal/TextureDescriptorCheck.h"
 #include "Internal/TextureMetadata.h"
 #include "Internal/Utils.h"
 #include "Internal/ImageData.h"
@@ -48,25 +49,6 @@ void swapSampleBytes16(void* samples, size_t count) {
         std::swap(bytes[2 * i], bytes[2 * i + 1]);
 }
 
-bool validDescriptor(const TextureDescriptor& desc) {
-    const auto validAddress = [](hipTextureAddressMode mode) {
-        return mode == hipAddressModeWrap || mode == hipAddressModeClamp ||
-               mode == hipAddressModeMirror || mode == hipAddressModeBorder;
-    };
-    const auto validFilter = [](hipTextureFilterMode mode) {
-        return mode == hipFilterModePoint || mode == hipFilterModeLinear;
-    };
-    // The sampler record has 5 bits for maxAnisotropy. A value outside 1 to 16 is refused, not clamped.
-    return validAddress(desc.addressMode[0]) && validAddress(desc.addressMode[1]) &&
-           validFilter(desc.filterMode) && validFilter(desc.mipmapFilterMode) &&
-           desc.maxAnisotropy >= 1 && desc.maxAnisotropy <= 16;
-}
-
-void requireValidDescriptor(const TextureDescriptor& desc) {
-    if (!validDescriptor(desc))
-        throw std::invalid_argument("hip_demand: createTexture: the descriptor has an address mode or a filter "
-                                    "mode that is not valid, or a maxAnisotropy outside 1 to 16");
-}
 
 // The number of mip levels of a texture: that of its image source. The loader builds no level.
 // A source that names more levels than the full chain of the size gives the full chain. Pixels in
@@ -94,9 +76,9 @@ TextureSampler makeSampler(const TextureMetadata& info) {
     sampler.desc.wrapMode0 = static_cast<unsigned int>(info.desc.addressMode[0]);
     sampler.desc.wrapMode1 = static_cast<unsigned int>(info.desc.addressMode[1]);
     sampler.desc.mipmapFilterMode = info.desc.mipmapFilterMode == hipFilterModeLinear ? 1u : 0u;
-    // The value of the descriptor, 1 to 16. The texture object has no anisotropic filter, and no
-    // lookup of TextureSampling.h reads this field: a client reads it, and gives it to
-    // tex2DGradLinearMip().
+    // The value of the descriptor, 1 to 16: createTexture() refused another value. The texture
+    // object has no anisotropic filter, and no lookup of TextureSampling.h reads this field: a
+    // client reads it, and gives it to tex2DGradLinearMip().
     sampler.desc.maxAnisotropy = info.desc.maxAnisotropy;
     sampler.width = static_cast<unsigned int>(info.width);
     sampler.height = static_cast<unsigned int>(info.height);
@@ -356,10 +338,10 @@ void DemandTextureLoader::Impl::markResidentWordDirtyLocked(uint32_t wordIdx) {
 // -----------------------------------------------------------------------------
 
 uint32_t DemandTextureLoader::Impl::createTexture(const std::string& filename, const TextureDescriptor& desc) {
+    internal::requireValidDescriptor(desc, "createTexture");
     std::lock_guard<std::mutex> lock(mutex_);
     if (filename.empty() || filename.find('\0') != std::string::npos)
         throw std::invalid_argument("hip_demand: createTexture: the file name is empty or has a NUL character");
-    requireValidDescriptor(desc);
 
     auto it = filenameToTextureId_.find(filename);
     if (it != filenameToTextureId_.end())
@@ -406,10 +388,10 @@ uint32_t DemandTextureLoader::Impl::createTexture(const std::string& filename, c
 }
 
 uint32_t DemandTextureLoader::Impl::createTexture(std::shared_ptr<ImageSource> imageSource, const TextureDescriptor& desc) {
+    internal::requireValidDescriptor(desc, "createTexture");
     std::lock_guard<std::mutex> lock(mutex_);
     if (!imageSource)
         throw std::invalid_argument("hip_demand: createTexture: no image source");
-    requireValidDescriptor(desc);
 
     // First check: same ImageSource pointer already registered
     ImageSource* rawPtr = imageSource.get();
@@ -470,12 +452,12 @@ uint32_t DemandTextureLoader::Impl::createTexture(std::shared_ptr<ImageSource> i
 
 uint32_t DemandTextureLoader::Impl::createTextureFromMemory(const void* data, int width, int height,
                                                              int channels, const TextureDescriptor& desc) {
+    internal::requireValidDescriptor(desc, "createTextureFromMemory");
     std::lock_guard<std::mutex> lock(mutex_);
 
     if (!data || width <= 0 || height <= 0 || channels <= 0 || channels > 4)
         throw std::invalid_argument("hip_demand: createTextureFromMemory: no data, or a width, a height or a "
                                     "channel count that is not valid");
-    requireValidDescriptor(desc);
 
     size_t dataSize;
     try {
