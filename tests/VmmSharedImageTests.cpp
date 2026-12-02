@@ -159,6 +159,35 @@ class VmmSharedImageTest : public VmmLoaderTest
         return waiter.finished();
     }
 
+    // The pages of the levels that the record has pages for, and its mip tail.
+    static std::vector<uint32_t> pagesOf( const DeviceTextureInfo& info )
+    {
+        std::vector<uint32_t> pages;
+        for( uint32_t level = info.cascadeLevel; level < info.mipTailFirstLevel(); ++level )
+        {
+            const DeviceMipLevel mip = info.getMipLevel( level );
+            for( uint32_t page = 0; page < mip.pageCount(); ++page )
+                pages.push_back( mip.startPage + page );
+        }
+        if( info.mipTailPage != INVALID_PAGE )
+            pages.push_back( info.mipTailPage );
+        return pages;
+    }
+
+    std::vector<uint32_t> resourceIds( const std::vector<uint32_t>& pageIds ) const
+    {
+        std::vector<uint32_t> ids;
+        for( uint32_t pageId : pageIds )
+            ids.push_back( pageResourceId( pageId ) );
+        return ids;
+    }
+
+    uint32_t residentCount( const std::vector<uint32_t>& pageIds )
+    {
+        return static_cast<uint32_t>(
+            std::count_if( pageIds.begin(), pageIds.end(), [&]( uint32_t pageId ) { return isResident( pageId ); } ) );
+    }
+
     std::shared_ptr<HipFaultState> faults_ = std::make_shared<HipFaultState>();
 };
 
@@ -756,6 +785,159 @@ TEST_F( VmmSharedImageTest, TheIdsOfAnImageWhoseInfoIsNotValidAreEmptyForGood )
         const DeviceTextureInfo valid = loadTextureInfo( loader_->createTexture( tilesImage(), TextureDescriptor{} ) );
         EXPECT_FALSE( valid.isEmpty() );
         EXPECT_EQ( valid.getMipLevel( 0 ).startPage, 0u );
+    }
+}
+
+// --- UDIM grids ---
+
+// A cell of a UDIM grid is an id as each other id. Two cells with one image source have two records with the
+// pages of one image. The fields of the grid and the descriptor are of each cell. A tile that both cells read is
+// one page with one read.
+TEST_F( VmmSharedImageTest, TheCellsOfAGridWithOneSourceShareItsPages )
+{
+    createLoader( defaultOptions() );
+    loader_->createTexture( tilesImage(), TextureDescriptor{} );  // Texture 0, so the grid does not start at 0.
+    const auto image = tilesImage();
+    const auto other = tilesImage();
+
+    // A grid of 2 x 2: the image, another image, an empty cell, and the image again with another descriptor.
+    std::vector<TextureDescriptor> descriptors( 4 );
+    descriptors[3]       = otherDescriptor();
+    const uint32_t entry = impl_->createUdimTexture( { image, other, nullptr, image }, descriptors, 2, 2 );
+    ASSERT_EQ( entry, 1u );
+    const uint32_t firstCell = entry, otherCell = entry + 1, emptyCell = entry + 2, lastCell = entry + 3;
+    EXPECT_EQ( impl_->sharedIdCount( firstCell ), 2u );
+    EXPECT_EQ( impl_->sharedIdCount( lastCell ), 2u );
+    EXPECT_EQ( impl_->sharedIdCount( otherCell ), 1u );
+    EXPECT_EQ( impl_->sharedIdCount( emptyCell ), 0u );
+    EXPECT_EQ( image.use_count(), 2 ) << "the loader holds one reference to the image source of the two cells";
+    Statistics stats = loader_->getStatistics();
+    EXPECT_EQ( stats.numTextures, 4u );
+    EXPECT_EQ( stats.numImageSources, 3u );
+
+    requestResources( { textureInfoResourceId( firstCell ), textureInfoResourceId( otherCell ),
+                        textureInfoResourceId( emptyCell ), textureInfoResourceId( lastCell ) } );
+    const DeviceTextureInfo first = readTextureInfo( firstCell );
+    const DeviceTextureInfo last  = readTextureInfo( lastCell );
+    EXPECT_TRUE( haveTheSameImage( first, last ) );
+    EXPECT_FALSE( haveTheSameImage( first, readTextureInfo( otherCell ) ) );
+    EXPECT_TRUE( readTextureInfo( emptyCell ).isEmpty() );
+    for( uint32_t id = firstCell; id <= lastCell; ++id )
+    {
+        const DeviceTextureInfo info = readTextureInfo( id );
+        EXPECT_TRUE( info.isLoaded() ) << "cell " << id;
+        EXPECT_TRUE( info.isUdim() ) << "cell " << id;
+        EXPECT_EQ( info.udimStartTexture, entry ) << "cell " << id;
+        EXPECT_EQ( info.udim(), 2u ) << "cell " << id;
+        EXPECT_EQ( info.vdim(), 2u ) << "cell " << id;
+        EXPECT_EQ( info.udimChannels(), 1u ) << "cell " << id;
+    }
+    {
+        SCOPED_TRACE( "the first cell" );
+        expectDescriptor( first, TextureDescriptor{} );
+    }
+    {
+        SCOPED_TRACE( "the last cell" );
+        expectDescriptor( last, otherDescriptor() );
+    }
+    EXPECT_EQ( image->numOpens(), 1u );
+
+    // A tile through the record of each cell: one page, one request and one read.
+    const uint32_t page = tilePageId( first, 0, 2, 1 );
+    EXPECT_EQ( tilePageId( last, 0, 2, 1 ), page );
+    EXPECT_EQ( requestResources( { pageResourceId( page ), pageResourceId( tilePageId( last, 0, 2, 1 ) ) } ).numTasksTotal(), 1 );
+    EXPECT_EQ( requestResources( { pageResourceId( tilePageId( last, 0, 2, 1 ) ) } ).numTasksTotal(), 0 );
+    EXPECT_EQ( readPage( page, 4 ), TestImage::tileMarker( 0, 2, 1 ) );
+    EXPECT_EQ( image->getNumTilesRead(), 1u );
+    EXPECT_EQ( impl_->physicalPageCount(), 1u );
+
+    // The grid has two images with pages, 44 pages. The texture 0 gets its pages right after them.
+    EXPECT_EQ( loadTextureInfo( 0 ).getMipLevel( 0 ).startPage, 44u );
+}
+
+// An image source that is in a grid and outside it has one image. The texture outside has no field of a grid, and
+// the cell has them. An unload of the cell id frees the pages of the image, for the texture outside too. The
+// pages of the other cell stay. The order of the two registrations has no effect.
+TEST_F( VmmSharedImageTest, ASourceInAGridAndOutsideItSharesItsPages )
+{
+    for( const bool gridFirst : { false, true } )
+    {
+        SCOPED_TRACE( gridFirst ? "the grid is registered first" : "the texture outside the grid is registered first" );
+        createLoader( defaultOptions() );
+        const auto image = tilesImage();
+        const auto other = tilesImage();
+        // A grid of 2 x 1: another image, and the image.
+        const auto createGrid = [&] {
+            return impl_->createUdimTexture( { other, image }, std::vector<TextureDescriptor>( 2 ), 2, 1 );
+        };
+        uint32_t entry = 0, plain = 0;
+        if( gridFirst )
+        {
+            entry = createGrid();
+            plain = loader_->createTexture( image, otherDescriptor() );
+        }
+        else
+        {
+            plain = loader_->createTexture( image, otherDescriptor() );
+            entry = createGrid();
+        }
+        const uint32_t cell = entry + 1;
+        EXPECT_EQ( impl_->sharedIdCount( plain ), 2u );
+        EXPECT_EQ( impl_->sharedIdCount( cell ), 2u );
+        EXPECT_EQ( impl_->sharedIdCount( entry ), 1u );
+        EXPECT_EQ( loader_->getStatistics().numImageSources, 2u );
+
+        const DeviceTextureInfo plainInfo = loadTextureInfo( plain );
+        const DeviceTextureInfo cellInfo  = loadTextureInfo( cell );
+        const DeviceTextureInfo otherInfo = loadTextureInfo( entry );
+        EXPECT_TRUE( haveTheSameImage( plainInfo, cellInfo ) );
+        EXPECT_FALSE( haveTheSameImage( plainInfo, otherInfo ) );
+        // The fields of the grid are of the id.
+        EXPECT_FALSE( plainInfo.isUdim() );
+        EXPECT_EQ( plainInfo.udimStartTexture, INVALID_TEXTURE );
+        EXPECT_EQ( plainInfo.udimGrid, 0u );
+        EXPECT_EQ( plainInfo.udimChannels(), 0u );
+        EXPECT_TRUE( cellInfo.isUdim() );
+        EXPECT_EQ( cellInfo.udimStartTexture, entry );
+        EXPECT_EQ( cellInfo.udim(), 2u );
+        EXPECT_EQ( cellInfo.vdim(), 1u );
+        {
+            SCOPED_TRACE( "the texture outside the grid" );
+            expectDescriptor( plainInfo, otherDescriptor() );
+        }
+        {
+            SCOPED_TRACE( "the cell" );
+            expectDescriptor( cellInfo, TextureDescriptor{} );
+        }
+
+        // The pages of both images, loaded through the texture outside and through the other cell.
+        loadWholeTexture( plainInfo );
+        loadWholeTexture( otherInfo );
+        const std::vector<uint32_t> pages      = pagesOf( plainInfo );
+        const std::vector<uint32_t> otherPages = pagesOf( otherInfo );
+        ASSERT_EQ( pages, pagesOf( cellInfo ) );
+        ASSERT_EQ( residentCount( pages ), 22u );
+        ASSERT_EQ( residentCount( otherPages ), 22u );
+        ASSERT_EQ( image->getNumTilesRead(), 21u );
+
+        // The unload of the cell id.
+        loader_->unloadTexture( cell );
+        loader_->launchPrepare( stream_, block_ );
+        ASSERT_EQ( hipStreamSynchronize( stream_ ), hipSuccess );
+        EXPECT_EQ( residentCount( pages ), 0u ) << "the pages of the image go for the texture outside the grid too";
+        EXPECT_EQ( residentCount( otherPages ), 22u ) << "the pages of the other cell stay";
+        EXPECT_EQ( impl_->physicalPageCount(), 22u );
+        EXPECT_EQ( loader_->getStatistics().numUnloadedPages, 22u );
+        EXPECT_TRUE( readTextureInfo( plain ).isLoaded() );
+        EXPECT_TRUE( readTextureInfo( cell ).isLoaded() );
+        EXPECT_TRUE( readTextureInfo( cell ).isUdim() );
+
+        // The texture outside the grid requests the pages again.
+        EXPECT_EQ( requestResources( resourceIds( pages ) ).numTasksTotal(), 22 );
+        EXPECT_EQ( residentCount( pagesOf( cellInfo ) ), 22u );
+        EXPECT_EQ( image->getNumTilesRead(), 42u );
+        EXPECT_EQ( other->getNumTilesRead(), 21u );
+        EXPECT_EQ( image->numOpens(), 1u );
     }
 }
 
