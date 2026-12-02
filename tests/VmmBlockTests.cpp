@@ -5,7 +5,7 @@
 #include "VmmLoaderTestUtils.h"
 #include <DemandLoading/DemandTextureLoader.h>
 #include <DemandLoading/DeviceContextBlock.h>
-#include <DemandLoading/vmm/TicketImpl.h>
+#include <DemandLoading/TicketImpl.h>
 #include <cstddef>
 #include <stdexcept>
 #include <string>
@@ -389,7 +389,9 @@ TEST_F( VmmBlockTest, EachLoaderRefusesTheBlockOfTheOther )
     EXPECT_EQ( readWord( vmm::deviceContext( vmmBlock ).counters ), counterMarker );
 
     // Each loader does the pass of its own block.
-    EXPECT_EQ( hardware.processRequests( stream_, hardwareBlock ), 1u );
+    Ticket hardwareTicket = hardware.processRequests( stream_, hardwareBlock );
+    EXPECT_EQ( hardwareTicket.numTasksTotal(), 1 );
+    EXPECT_EQ( hardwareTicket.numTasksRemaining(), 0 );
     EXPECT_EQ( hardware.getResidentTextureCount(), 1u );
     ASSERT_NO_FATAL_FAILURE( expectOwnBlockLoadsTheTile( vmmBlock ) );
 }

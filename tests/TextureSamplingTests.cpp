@@ -97,7 +97,7 @@ protected:
         uint32_t requests = 0;
         ASSERT_EQ(hipMemcpy(&requests, context.requestCount, sizeof(requests), hipMemcpyDeviceToHost), hipSuccess);
         ASSERT_EQ(requests, 1u);
-        ASSERT_EQ(loader_->processRequests(nullptr, block_), 1u);
+        ASSERT_EQ(loadedByPass(*loader_, nullptr, block_), 1u);
         loader_->launchPrepare(nullptr, block_);
         ASSERT_EQ(hipDeviceSynchronize(), hipSuccess);
         ASSERT_TRUE(matches(block_, Backend::HardwareTextures));
@@ -1203,7 +1203,7 @@ TEST_F(TextureSamplingTest, IdThatNoTextureHasReadsAsZeroAndResident) {
             EXPECT_EQ(components(results[i].value), (std::array<float, 4>{0, 0, 0, 0}));
         }
         ASSERT_NO_FATAL_FAILURE(expectNoRequest(context));
-        EXPECT_EQ(loader_->processRequests(nullptr, block), 0u);
+        EXPECT_EQ(loader_->processRequests(nullptr, block).numTasksTotal(), 0) << "the launch asked for nothing";
     };
 
     ASSERT_NO_FATAL_FAILURE(expectZeroAndResident("no texture", 0));
@@ -1268,7 +1268,7 @@ TEST_F(TextureSamplingTest, ContextOfBeforeARegistrationDoesNotHaveTheNewId) {
     ASSERT_NO_FATAL_FAILURE(readRequestState(contextNow, state));
     EXPECT_EQ(state.count, 1u);
     EXPECT_EQ(state.requests[0], handle);
-    EXPECT_EQ(loader_->processRequests(nullptr, now), 1u);
+    EXPECT_EQ(loadedByPass(*loader_, nullptr, now), 1u);
 }
 
 // A client with no loader has an empty block, and Arnold with no loader has one. Its context is empty. Each id
@@ -1354,7 +1354,7 @@ TEST_F(TextureSamplingTest, RegisteredTextureGivesTheDefaultColorUntilItIsReside
     EXPECT_EQ(state.requests[0], handle);
     EXPECT_EQ(state.requests[1], RequestCanary[1]);
 
-    ASSERT_EQ(loader_->processRequests(nullptr, block), 1u);
+    ASSERT_EQ(loadedByPass(*loader_, nullptr, block), 1u);
     loader_->launchPrepare(nullptr, block);
     ASSERT_EQ(hipDeviceSynchronize(), hipSuccess);
     ASSERT_TRUE(matches(block, Backend::HardwareTextures));
@@ -1509,7 +1509,7 @@ TEST_F(TextureSamplingTest, LookupsThroughTheBlockMatchTheTypedContext) {
               (std::set<uint32_t>{patternHandle, levelsHandle}));
 
     // The loader reads the requests through the block, and loads both textures.
-    ASSERT_EQ(loader_->processRequests(nullptr, block), 2u);
+    ASSERT_EQ(loadedByPass(*loader_, nullptr, block), 2u);
 
     // The second launch: the block kernel, and the typed kernel with the context that the host takes out of
     // the block of the same launchPrepare().

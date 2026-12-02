@@ -2,13 +2,20 @@
 // Tests for the lifecycle calls of the VMM loader: unloadTexture() and unloadAll(), which give the memory of the
 // tiles of a texture back at the next launchPrepare(), and abort(), which stops the loader without a HIP call.
 
+#include "TicketTestUtils.h"
 #include "VmmLoaderTestUtils.h"
+#include <DemandLoading/Internal/HipCalls.h>
 #include <chrono>
 #include <condition_variable>
 #include <future>
 #include <thread>
 
 namespace hip_demand::vmm::test {
+
+using hip_demand::test::DetachedCall;
+using hip_demand::test::HoldPoint;
+using hip_demand::test::RecordDetector;
+using hip_demand::test::StreamBlocker;
 
 namespace {
 
@@ -137,46 +144,6 @@ class VmmLifecycleTest : public VmmLoaderTest
 
     // Gives the workers that left a read the time to do what they would do next.
     static void letWorkersRun() { std::this_thread::sleep_for( std::chrono::milliseconds( 200 ) ); }
-};
-
-// A host function on a stream that waits until the test lets it go: what follows it on the stream does not run.
-class StreamBlocker
-{
-  public:
-    void block( hipStream_t stream )
-    {
-        auto* state = new std::shared_ptr<State>( state_ );
-        ASSERT_EQ( hipLaunchHostFunc( stream, &StreamBlocker::wait, state ), hipSuccess );
-    }
-
-    void release()
-    {
-        {
-            std::lock_guard<std::mutex> lock( state_->mutex );
-            state_->released = true;
-        }
-        state_->changed.notify_all();
-    }
-
-    ~StreamBlocker() { release(); }
-
-  private:
-    // Shared with the host function, which can still wait when a test ends early.
-    struct State
-    {
-        std::mutex              mutex;
-        std::condition_variable changed;
-        bool                    released = false;
-    };
-
-    static void wait( void* argument )
-    {
-        const std::unique_ptr<std::shared_ptr<State>> state( static_cast<std::shared_ptr<State>*>( argument ) );
-        std::unique_lock<std::mutex>                  lock( ( *state )->mutex );
-        ( *state )->changed.wait( lock, [&] { return ( *state )->released; } );
-    }
-
-    std::shared_ptr<State> state_ = std::make_shared<State>();
 };
 
 }  // namespace
@@ -863,11 +830,196 @@ TEST_F( VmmLifecycleTest, DestroyingALoaderThatWasNotAbortedFreesItsTextures )
     EXPECT_EQ( held.use_count(), 1 );
 }
 
+// The ticket and abort(). Each ticket shares the abort state of its loader: after abort(), wait( &event ) records
+// nothing and makes no HIP call, also for a ticket that was complete before abort(), and for each copy.
+// RecordDetector says whether a record came to an event.
+
+// A ticket can live longer than its loader. Its counts stay valid, wait() returns, and wait( &event ) records on
+// the stream of the pass, which is still valid.
+TEST_F( VmmLifecycleTest, ATicketAndItsCopyLiveLongerThanTheirLoader )
+{
+    createLoader( defaultOptions() );
+    const DeviceTextureInfo info = loadTextureInfo( loader_->createTexture( tilesImage(), TextureDescriptor{} ) );
+    Ticket ticket = startPass( { pageResourceId( tilePageId( info, 0, 0, 0 ) ), pageResourceId( tilePageId( info, 0, 1, 0 ) ) } );
+    Ticket copy = ticket;
+    // The end of a loader: each ticket is complete, and the stream ran the work of the loader.
+    ticket.wait();
+    ASSERT_EQ( hipStreamSynchronize( stream_ ), hipSuccess );
+    loader_.reset();
+
+    EXPECT_EQ( ticket.numTasksTotal(), 2 );
+    EXPECT_EQ( ticket.numTasksRemaining(), 0 );
+    EXPECT_EQ( copy.numTasksTotal(), 2 );
+    EXPECT_EQ( copy.numTasksRemaining(), 0 );
+    ticket.wait();
+    copy.wait();
+
+    StreamBlocker blocker;
+    ASSERT_NO_FATAL_FAILURE( blocker.block( stream_ ) );
+    RecordDetector ofTicket, ofCopy;
+    ticket.wait( ofTicket.event() );
+    copy.wait( ofCopy.event() );
+    EXPECT_TRUE( ofTicket.recorded() );
+    EXPECT_TRUE( ofCopy.recorded() );
+    EXPECT_FALSE( ofTicket.ran() ) << "the record is behind the host function, so it is on the stream of the pass";
+    EXPECT_FALSE( ofCopy.ran() );
+    blocker.release();
+    ASSERT_EQ( hipStreamSynchronize( stream_ ), hipSuccess );
+    EXPECT_TRUE( ofTicket.ran() );
+    EXPECT_TRUE( ofCopy.ran() );
+}
+
+TEST_F( VmmLifecycleTest, AfterAbortACompleteTicketAndItsCopyRecordNothing )
+{
+    createLoader( defaultOptions() );
+    const DeviceTextureInfo info   = loadTextureInfo( loader_->createTexture( tilesImage(), TextureDescriptor{} ) );
+    Ticket                  ticket = startPass( { pageResourceId( tilePageId( info, 0, 0, 0 ) ) } );
+    ticket.wait();
+    ASSERT_EQ( ticket.numTasksTotal(), 1 );
+    ASSERT_EQ( ticket.numTasksRemaining(), 0 );
+    // The loader keeps a ticket in its list until a call takes the complete ones out. abort() completes the tickets
+    // of that list. This ticket is not in the list any more: abort() cannot reach it there.
+    ASSERT_EQ( impl_->passesInWork(), 0u );
+    ASSERT_EQ( impl_->lastPassTicket(), nullptr );
+
+    // The control: before abort(), a wait with an event on the complete ticket records the event.
+    {
+        RecordDetector control;
+        ticket.wait( control.event() );
+        EXPECT_TRUE( control.recorded() );
+        ASSERT_EQ( hipStreamSynchronize( stream_ ), hipSuccess );
+    }
+
+    Ticket copy = ticket;
+    loader_->abort();
+
+    RecordDetector ofTicket, ofCopy, ofLaterCopy, ofTicketAfterAbort;
+    ticket.wait( ofTicket.event() );
+    copy.wait( ofCopy.event() );
+    Ticket laterCopy = ticket;
+    laterCopy.wait( ofLaterCopy.event() );
+    EXPECT_FALSE( ofTicket.recorded() ) << "the ticket was complete before abort()";
+    EXPECT_FALSE( ofCopy.recorded() ) << "a copy of before abort()";
+    EXPECT_FALSE( ofLaterCopy.recorded() ) << "a copy of after abort()";
+
+    // The ticket that processRequests() returns after abort() records nothing either.
+    Ticket afterAbort = loader_->processRequests( stream_, block_ );
+    afterAbort.wait( ofTicketAfterAbort.event() );
+    EXPECT_FALSE( ofTicketAfterAbort.recorded() );
+    EXPECT_EQ( ticket.numTasksTotal(), 1 ) << "abort() does not change the counts of a complete ticket";
+    EXPECT_EQ( ticket.numTasksRemaining(), 0 );
+}
+
+// Thread A calls abort(). Then thread B waits with an event, on a complete ticket and on its copy.
+TEST_F( VmmLifecycleTest, AfterAbortAWaitOnAnotherThreadRecordsNothing )
+{
+    createLoader( defaultOptions() );
+    const DeviceTextureInfo info   = loadTextureInfo( loader_->createTexture( tilesImage(), TextureDescriptor{} ) );
+    Ticket                  ticket = startPass( { pageResourceId( tilePageId( info, 0, 0, 0 ) ) } );
+    ticket.wait();
+    ASSERT_EQ( hipStreamSynchronize( stream_ ), hipSuccess );
+    // The ticket is not in the list of the loader any more: abort() cannot reach it there.
+    ASSERT_EQ( impl_->passesInWork(), 0u );
+    ASSERT_EQ( impl_->lastPassTicket(), nullptr );
+    Ticket copy = ticket;
+
+    DetachedCall aborter( [loader = loader_.get()] { loader->abort(); } );
+    ASSERT_TRUE( aborter.finished() );
+    ASSERT_TRUE( loader_->isAborted() );
+
+    const auto   ofTicket = std::make_shared<RecordDetector>();
+    const auto   ofCopy   = std::make_shared<RecordDetector>();
+    DetachedCall waiter( [ticket, copy, ofTicket, ofCopy]() mutable {
+        ticket.wait( ofTicket->event() );
+        copy.wait( ofCopy->event() );
+    } );
+    ASSERT_TRUE( waiter.finished() );
+    EXPECT_FALSE( ofTicket->recorded() );
+    EXPECT_FALSE( ofCopy->recorded() );
+}
+
+// Thread A waits with an event for a pass in work. Thread B calls abort(). The wait returns, and nothing is recorded.
+TEST_F( VmmLifecycleTest, AbortEndsAWaitWithAnEventAndNothingIsRecorded )
+{
+    createLoader( defaultOptions() );
+    const auto              image = std::make_shared<BlockingImage>( 1024, 1024, 1, TestImage::Pattern::Tiles );
+    const OpenAtExit        openAtExit{ image };
+    const DeviceTextureInfo info = loadTextureInfo( loader_->createTexture( image, TextureDescriptor{} ) );
+
+    // A worker of the pass waits in a read, so the ticket is not complete.
+    Ticket ticket = startPass( { pageResourceId( tilePageId( info, 0, 0, 0 ) ) } );
+    ASSERT_TRUE( image->waitForReaders( 1 ) );
+    ASSERT_EQ( ticket.numTasksRemaining(), 1 );
+
+    // The hook says when thread A has the mutex of the ticket and waits next. abort() needs that mutex to complete
+    // the ticket, so it gets it only when thread A is in its wait: the test has no race to win.
+    const auto seen    = std::make_shared<HoldPoint>();
+    const auto hooks   = std::make_shared<TicketTestHooks>();
+    hooks->beforeBlock = [seen] { seen->pass(); };
+    TicketImpl::getImpl( ticket )->setTestHooks( hooks );
+
+    const auto   detector = std::make_shared<RecordDetector>();
+    DetachedCall waiter( [ticket, detector]() mutable { ticket.wait( detector->event() ); } );
+    ASSERT_TRUE( seen->reached() );
+    EXPECT_FALSE( waiter.isDone() );
+
+    DetachedCall aborter( [loader = loader_.get()] { loader->abort(); } );
+    ASSERT_TRUE( aborter.finished() );
+    ASSERT_TRUE( waiter.finished() ) << "abort() completes the ticket, and the wait returns";
+    EXPECT_FALSE( detector->recorded() );
+    EXPECT_EQ( ticket.numTasksRemaining(), 0 );
+}
+
+// The one exception (the answer A to Q3 of the design): a wait( event ) that another thread has in work when abort()
+// comes can record its event. abort() does not wait for that thread. A hook holds thread A between its read of the
+// abort state and its record. abort() returns while thread A is held: wait() holds no lock there that abort() takes.
+TEST_F( VmmLifecycleTest, AbortReturnsWhileAWaiterIsHeldBeforeItsRecord )
+{
+    createLoader( defaultOptions() );
+    const DeviceTextureInfo info   = loadTextureInfo( loader_->createTexture( tilesImage(), TextureDescriptor{} ) );
+    Ticket                  ticket = startPass( { pageResourceId( tilePageId( info, 0, 0, 0 ) ) } );
+    ticket.wait();
+    ASSERT_EQ( hipStreamSynchronize( stream_ ), hipSuccess );
+
+    const auto hold     = std::make_shared<HoldPoint>();
+    const auto hooks    = std::make_shared<TicketTestHooks>();
+    hooks->beforeRecord = [hold] { hold->hold(); };
+    TicketImpl::getImpl( ticket )->setTestHooks( hooks );
+
+    const auto   detector = std::make_shared<RecordDetector>();
+    DetachedCall waiter( [ticket, detector]() mutable { ticket.wait( detector->event() ); } );
+    ASSERT_TRUE( hold->reached() ) << "thread A read the abort state, which was not set, and is before its record";
+
+    DetachedCall aborter( [loader = loader_.get()] { loader->abort(); } );
+    ASSERT_TRUE( aborter.finished() ) << "abort() waits for no thread";
+    EXPECT_TRUE( loader_->isAborted() );
+    EXPECT_FALSE( waiter.isDone() );
+
+    hold->release();
+    ASSERT_TRUE( waiter.finished() );
+    // The record of thread A is permitted. The test does not examine it.
+    ASSERT_EQ( hipStreamSynchronize( stream_ ), hipSuccess );
+
+    // A wait that starts after abort() returned records nothing.
+    TicketImpl::getImpl( ticket )->setTestHooks( nullptr );
+    RecordDetector later;
+    ticket.wait( later.event() );
+    EXPECT_FALSE( later.recorded() );
+}
+
 // The ticket and the request queue need no device.
+
+namespace {
+// The abort state of a loader that is not aborted, for a ticket that the test makes with no loader.
+std::shared_ptr<AbortState> notAborted()
+{
+    return std::make_shared<AbortState>();
+}
+}  // namespace
 
 TEST( VmmTicketTest, CancelCompletesATicketThatHasNoTaskCountYet )
 {
-    Ticket                            ticket = TicketImpl::create( nullptr );
+    Ticket                            ticket = TicketImpl::create( nullptr, notAborted() );
     const std::shared_ptr<TicketImpl> impl   = TicketImpl::getImpl( ticket );
     ASSERT_EQ( ticket.numTasksRemaining(), -1 ) << "the stream callback has not run";
 
@@ -886,7 +1038,7 @@ TEST( VmmTicketTest, CancelCompletesATicketThatHasNoTaskCountYet )
 
 TEST( VmmTicketTest, CancelCompletesATicketWithTasksInWork )
 {
-    Ticket                            ticket = TicketImpl::create( nullptr );
+    Ticket                            ticket = TicketImpl::create( nullptr, notAborted() );
     const std::shared_ptr<TicketImpl> impl   = TicketImpl::getImpl( ticket );
     impl->initialize( 3 );
     EXPECT_FALSE( impl->finishTaskAndClaimFinalization() );
@@ -908,16 +1060,127 @@ TEST( VmmTicketTest, CancelCompletesATicketWithTasksInWork )
 TEST( VmmTicketTest, ACancelledTicketRecordsNoEvent )
 {
     // wait() records the event on the stream of the ticket, which is a HIP call. Neither handle is valid here.
-    Ticket     ticket = TicketImpl::createCancelled( nullptr );
+    Ticket     ticket = TicketImpl::createCancelled( nullptr, notAborted() );
     hipEvent_t event  = nullptr;
     EXPECT_EQ( ticket.numTasksTotal(), 0 );
     EXPECT_NO_THROW( ticket.wait( &event ) );
 }
 
+TEST( VmmTicketTest, ACompleteTicketOfAnAbortedLoaderRecordsNoEvent )
+{
+    // The ticket was complete before the abort state was set, and it was not cancelled. Neither handle is valid
+    // here: a record is a HIP call that fails.
+    const std::shared_ptr<AbortState> state  = notAborted();
+    Ticket                            ticket = TicketImpl::createComplete( nullptr, state, 3 );
+    Ticket                            copy   = ticket;
+    ASSERT_FALSE( TicketImpl::getImpl( ticket )->isCancelled() );
+    state->aborted.store( true );
+
+    hipEvent_t event = nullptr;
+    EXPECT_NO_THROW( ticket.wait( &event ) );
+    EXPECT_NO_THROW( copy.wait( &event ) );
+    EXPECT_EQ( ticket.numTasksTotal(), 3 );
+    EXPECT_EQ( ticket.numTasksRemaining(), 0 );
+}
+
+TEST( VmmTicketTest, FinishEndsAPassWithItsTotal )
+{
+    Ticket                            ticket = TicketImpl::create( nullptr, notAborted() );
+    const std::shared_ptr<TicketImpl> impl   = TicketImpl::getImpl( ticket );
+    ASSERT_EQ( ticket.numTasksTotal(), -1 );
+
+    impl->finish( 7 );
+    EXPECT_EQ( ticket.numTasksTotal(), 7 );
+    EXPECT_EQ( ticket.numTasksRemaining(), 0 );
+    ticket.wait();
+
+    // A ticket that abort() completed keeps what abort() left.
+    Ticket cancelled = TicketImpl::createCancelled( nullptr, notAborted() );
+    TicketImpl::getImpl( cancelled )->finish( 7 );
+    EXPECT_EQ( cancelled.numTasksTotal(), 0 );
+    EXPECT_EQ( cancelled.numTasksRemaining(), 0 );
+}
+
+TEST( VmmRequestQueueTest, TheQueueGivesTheRequestsOfEachPassInOrder )
+{
+    RequestQueue                queue( 4 );
+    Ticket                      first = TicketImpl::create( nullptr, notAborted() );
+    const std::vector<uint32_t> firstIds{ 10, 11, 12 };
+    queue.push( firstIds.data(), static_cast<uint32_t>( firstIds.size() ), first );
+    EXPECT_EQ( first.numTasksTotal(), 3 );
+    EXPECT_EQ( queue.size(), 3u );
+
+    // The queue has room for one request more. The ticket counts only the requests that the queue took.
+    Ticket                      second = TicketImpl::create( nullptr, notAborted() );
+    const std::vector<uint32_t> secondIds{ 20, 21 };
+    queue.push( secondIds.data(), static_cast<uint32_t>( secondIds.size() ), second );
+    EXPECT_EQ( second.numTasksTotal(), 1 );
+    EXPECT_EQ( second.numTasksRemaining(), 1 );
+    EXPECT_EQ( queue.size(), 4u );
+
+    // A pass with no request, and a pass for a full queue: the ticket is complete, and the queue takes nothing.
+    Ticket none = TicketImpl::create( nullptr, notAborted() );
+    queue.push( nullptr, 0, none );
+    EXPECT_EQ( none.numTasksTotal(), 0 );
+    Ticket full = TicketImpl::create( nullptr, notAborted() );
+    queue.push( secondIds.data(), static_cast<uint32_t>( secondIds.size() ), full );
+    EXPECT_EQ( full.numTasksTotal(), 0 );
+    EXPECT_EQ( full.numTasksRemaining(), 0 );
+    EXPECT_EQ( queue.size(), 4u );
+
+    const std::vector<uint32_t> expectedIds{ 10, 11, 12, 20 };
+    for( size_t i = 0; i < expectedIds.size(); ++i )
+    {
+        ResourceRequest request;
+        ASSERT_TRUE( queue.pop( request ) );
+        EXPECT_EQ( request.resourceId, expectedIds[i] );
+        EXPECT_EQ( TicketImpl::getImpl( request.ticket ), TicketImpl::getImpl( i < 3 ? first : second ) ) << "request " << i;
+        EXPECT_EQ( queue.size(), expectedIds.size() - i - 1 );
+    }
+    queue.close();
+    ResourceRequest request;
+    EXPECT_FALSE( queue.pop( request ) );
+}
+
+// The submission of a pass is all or nothing: a push that throws leaves the queue and the ticket as they were.
+TEST( VmmRequestQueueTest, APushThatFailsLeavesTheQueueAndTheTicketAsTheyWere )
+{
+    // The place where the test makes the allocation of the entries fail.
+    const auto faults = std::make_shared<internal::HipFaultState>();
+    internal::setHipFaultState( faults );
+    const internal::HipCalls calls;
+    internal::setHipFaultState( nullptr );
+
+    RequestQueue                queue( 16 );
+    const std::vector<uint32_t> ids{ 10, 11, 12 };
+    Ticket                      before = TicketImpl::create( nullptr, notAborted() );
+    queue.push( ids.data(), static_cast<uint32_t>( ids.size() ), before, &calls );
+    ASSERT_EQ( queue.size(), 3u );
+
+    faults->fail( internal::HipOperation::VmmSubmitPass, hipErrorOutOfMemory );
+    Ticket ticket = TicketImpl::create( nullptr, notAborted() );
+    EXPECT_ANY_THROW( queue.push( ids.data(), static_cast<uint32_t>( ids.size() ), ticket, &calls ) );
+    EXPECT_EQ( ticket.numTasksTotal(), -1 ) << "the ticket has no count";
+    EXPECT_EQ( ticket.numTasksRemaining(), -1 );
+    EXPECT_EQ( queue.size(), 3u ) << "the queue has no request of the pass";
+    EXPECT_EQ( before.numTasksRemaining(), 3 );
+
+    // The owner of the failure ends the ticket with the number of requests of the pass.
+    TicketImpl::getImpl( ticket )->finish( 3 );
+    EXPECT_EQ( ticket.numTasksTotal(), 3 );
+    EXPECT_EQ( ticket.numTasksRemaining(), 0 );
+
+    // The next push works.
+    Ticket later = TicketImpl::create( nullptr, notAborted() );
+    queue.push( ids.data(), static_cast<uint32_t>( ids.size() ), later, &calls );
+    EXPECT_EQ( later.numTasksTotal(), 3 );
+    EXPECT_EQ( queue.size(), 6u );
+}
+
 TEST( VmmRequestQueueTest, AbortDropsTheRequestsInTheQueue )
 {
     RequestQueue                queue( 16 );
-    Ticket                      ticket = TicketImpl::create( nullptr );
+    Ticket                      ticket = TicketImpl::create( nullptr, notAborted() );
     const std::vector<uint32_t> ids{ 10, 11, 12, 13, 14 };
     queue.push( ids.data(), static_cast<uint32_t>( ids.size() ), ticket );
     ASSERT_EQ( ticket.numTasksTotal(), 5 );
@@ -931,7 +1194,7 @@ TEST( VmmRequestQueueTest, AbortDropsTheRequestsInTheQueue )
     EXPECT_EQ( ticket.numTasksRemaining(), 5 ) << "the queue does not complete the ticket";
 
     // A pass that comes after it has no task.
-    Ticket later = TicketImpl::create( nullptr );
+    Ticket later = TicketImpl::create( nullptr, notAborted() );
     queue.push( ids.data(), static_cast<uint32_t>( ids.size() ), later );
     EXPECT_EQ( later.numTasksTotal(), 0 );
     EXPECT_FALSE( queue.pop( request ) );

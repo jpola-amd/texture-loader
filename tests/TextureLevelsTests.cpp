@@ -129,7 +129,7 @@ protected:
         const uint32_t count = 1;
         ASSERT_EQ(hipMemcpy(context.requests, &handle, sizeof(handle), hipMemcpyHostToDevice), hipSuccess);
         ASSERT_EQ(hipMemcpy(context.requestCount, &count, sizeof(count), hipMemcpyHostToDevice), hipSuccess);
-        ASSERT_EQ(loader_->processRequests(nullptr, block_), 1u);
+        ASSERT_EQ(loadedByPass(*loader_, nullptr, block_), 1u);
         loader_->launchPrepare(nullptr, block_);
         ASSERT_EQ(hipDeviceSynchronize(), hipSuccess);
         ASSERT_EQ(hipMemcpy(&texture, context.textures + handle, sizeof(texture), hipMemcpyDeviceToHost), hipSuccess);
@@ -356,7 +356,7 @@ TEST_F(TextureLevelsTest, PixelsInMemoryGiveOneLevel) {
     const uint32_t count = 1;
     ASSERT_EQ(hipMemcpy(context.requests, &handle, sizeof(handle), hipMemcpyHostToDevice), hipSuccess);
     ASSERT_EQ(hipMemcpy(context.requestCount, &count, sizeof(count), hipMemcpyHostToDevice), hipSuccess);
-    ASSERT_EQ(loader_->processRequests(nullptr, block), 1u);
+    ASSERT_EQ(loadedByPass(*loader_, nullptr, block), 1u);
     loader_->launchPrepare(nullptr, block);
     ASSERT_EQ(hipDeviceSynchronize(), hipSuccess);
     hipTextureObject_t texture{};

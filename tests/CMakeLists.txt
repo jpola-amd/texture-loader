@@ -32,8 +32,8 @@ add_executable(texture_loader_tests
     TextureUploadTests.cpp
     TextureLevelsTests.cpp
     ThreadPoolTests.cpp
-    MemoryPoolTests.cpp
     TicketTests.cpp
+    TicketTestUtils.cpp
     SharedContractDeviceTests.cpp
     DeviceContextBlockDeviceTests.cpp
     RegistrationErrorTests.cpp
@@ -51,6 +51,7 @@ add_executable(texture_loader_tests
     VmmPreloadTests.cpp
     VmmPageRunTests.cpp
     VmmLifecycleTests.cpp
+    VmmPassFailureTests.cpp
     VmmBlockTests.cpp
     VmmSamplerTests.cpp
 )

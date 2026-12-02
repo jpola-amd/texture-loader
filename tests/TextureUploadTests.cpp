@@ -23,7 +23,7 @@ void loadRequestedTexture(DemandTextureLoader& loader, uint32_t handle,
     const uint32_t count = 1;
     ASSERT_EQ(hipMemcpy(context.requests, &handle, sizeof(handle), hipMemcpyHostToDevice), hipSuccess);
     ASSERT_EQ(hipMemcpy(context.requestCount, &count, sizeof(count), hipMemcpyHostToDevice), hipSuccess);
-    ASSERT_EQ(loader.processRequests(nullptr, block), 1u);
+    ASSERT_EQ(loadedByPass(loader, nullptr, block), 1u);
     loader.launchPrepare(nullptr, block);
     ASSERT_EQ(hipMemcpy(&texture, context.textures + handle, sizeof(texture), hipMemcpyDeviceToHost), hipSuccess);
     ASSERT_NE(texture, hipTextureObject_t{});
@@ -497,7 +497,7 @@ TEST_P(MipRoundingUploadTest, FailedSourceLevelNeverPublishesAndCanRetry) {
         // the loader has the failure of the texture.
         LoaderLogCapture log;
         size_t loaded = 1;
-        EXPECT_NO_THROW(loaded = loader_->processRequests(nullptr, block));
+        EXPECT_NO_THROW(loaded = loadedByPass(*loader_, nullptr, block));
         const std::string logged = log.stop();
         EXPECT_EQ(loaded, 0u);
         EXPECT_EQ(countLines(logged, "texture " + std::to_string(handle) + " did not load"), 1u) << logged;
