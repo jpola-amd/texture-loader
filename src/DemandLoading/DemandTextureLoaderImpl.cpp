@@ -225,7 +225,7 @@ void DemandTextureLoader::Impl::initialize() {
 
     // Create HIP event pool for async operations (pre-allocate 4 events)
     hipEventPool_ = std::make_unique<internal::HipEventPool>(4);
-    // deviceContext_.maxTextures stays 0 here. getDeviceContext() writes the limit of the ids into its copy.
+    // deviceContext_.maxTextures stays 0 here. launchContext() writes the limit of the ids into its copy.
     deviceContext_.maxRequests = options_.maxRequests;
 }
 
@@ -545,7 +545,7 @@ uint32_t DemandTextureLoader::Impl::commitRegistration(TextureMetadata&& info,
 // Launch Prepare
 // -----------------------------------------------------------------------------
 
-void DemandTextureLoader::Impl::launchPrepare(hipStream_t stream) {
+void DemandTextureLoader::Impl::queueLaunchUploads(hipStream_t stream) {
     std::lock_guard<std::mutex> lock(mutex_);
 
     // Upload only dirty ranges for resident flags and texture objects.
@@ -621,11 +621,11 @@ void DemandTextureLoader::Impl::launchPrepare(hipStream_t stream) {
     logMessage(LogLevel::Debug, "launchPrepare: frame=%u", currentFrame_);
 }
 
-DeviceContext DemandTextureLoader::Impl::getDeviceContext() const {
+DeviceContext DemandTextureLoader::Impl::launchContext() const {
     DeviceContext context = deviceContext_;
     // The limit of the ids on the device is the number of registered textures, not the capacity
     // of the loader: an id at or above it is an id that no texture has (TextureSampling.h). The
-    // arrays keep the size of the capacity. An id that was registered after the last
+    // arrays keep the size of the capacity. An id that was registered after the uploads of this
     // launchPrepare() has a resident flag of zero on the device, so a lookup requests it.
     std::lock_guard<std::mutex> lock(mutex_);
     context.maxTextures = nextTextureId_;
@@ -633,9 +633,10 @@ DeviceContext DemandTextureLoader::Impl::getDeviceContext() const {
 }
 
 void DemandTextureLoader::Impl::launchPrepare(hipStream_t stream, DeviceContextBlock& block) {
-    launchPrepare(stream);
-    // getDeviceContext() writes the number of registered textures of this moment into its copy.
-    internal::fillBlock(block, getDeviceContext());
+    queueLaunchUploads(stream);
+    // The one place that writes the number of registered textures for the device: the context in
+    // the block has the number of this moment. A block of before does not follow a registration.
+    internal::fillBlock(block, launchContext());
 }
 
 // -----------------------------------------------------------------------------
@@ -651,14 +652,7 @@ size_t DemandTextureLoader::Impl::processRequests(hipStream_t stream, const Devi
     const std::string refusal = internal::blockRefusal(block, Backend::HardwareTextures);
     if (!refusal.empty())
         throw std::invalid_argument("hip_demand: processRequests: " + refusal);
-    return processRequests(stream, hip_demand::deviceContext(block));
-}
-
-size_t DemandTextureLoader::Impl::processRequests(hipStream_t stream, const DeviceContext& deviceContext) {
-    // Early exit if aborted
-    if (aborted_.load(std::memory_order_acquire)) {
-        return 0;
-    }
+    const DeviceContext& deviceContext = hip_demand::deviceContext(block);
 
     const uint32_t copyCount = std::min<uint32_t>(options_.maxRequests, deviceContext.maxRequests);
 

@@ -319,27 +319,15 @@ void DemandTextureLoaderImpl::setUdimFields( DeviceTextureInfo& info, const Dema
         info.setUdimGrid( udim.startTexture, udim.udim, udim.vdim, udim.channels );
 }
 
-void DemandTextureLoaderImpl::launchPrepare( hipStream_t stream, DeviceContext& deviceContext )
-{
-    prepareLaunch( stream, deviceContext );
-}
-
 void DemandTextureLoaderImpl::launchPrepare( hipStream_t stream, DeviceContextBlock& block )
 {
-    // An aborted loader leaves the block as it is, as it leaves a typed context.
-    DeviceContext deviceContext{};
-    if( prepareLaunch( stream, deviceContext ) )
-        internal::fillBlock( block, deviceContext );
-}
-
-bool DemandTextureLoaderImpl::prepareLaunch( hipStream_t stream, DeviceContext& deviceContext )
-{
+    // An aborted loader leaves the block as it is.
     if( aborted_.load() )
-        return false;
+        return;
 
     std::lock_guard lock( mutex_ );
     if( aborted_.load() )
-        return false;
+        return;
 
     // Before the preload, which can use the room.
     unloadPendingTextures( stream );
@@ -353,34 +341,16 @@ bool DemandTextureLoaderImpl::prepareLaunch( hipStream_t stream, DeviceContext& 
     }
 
     if( aborted_.load() )
-        return false;
+        return;
 
-    deviceContext              = deviceContext_;
-    deviceContext.textureInfos = deviceContext.textureInfos.subspan( 0, textures_.size() );
+    DeviceContext deviceContext = deviceContext_;
+    deviceContext.textureInfos  = deviceContext.textureInfos.subspan( 0, textures_.size() );
     clearEvictedPages( stream );
     memset( deviceContext.referenceBits, 0, stream );
-    return true;
-}
-
-Ticket DemandTextureLoaderImpl::processRequests( hipStream_t stream, const DeviceContext& deviceContext )
-{
-    return startPass( stream, [&]() -> const DeviceContext& { return deviceContext; } );
+    internal::fillBlock( block, deviceContext );
 }
 
 Ticket DemandTextureLoaderImpl::processRequests( hipStream_t stream, const DeviceContextBlock& block )
-{
-    return startPass( stream, [&]() -> const DeviceContext& {
-        // Refuse a block that is not of this loader before a pointer of it is read: its context bytes can be those
-        // of the other backend, or of no backend.
-        const std::string refusal = internal::blockRefusal( block, Backend::Vmm );
-        if( !refusal.empty() )
-            throw std::invalid_argument( "vmm loader: processRequests: " + refusal );
-        return vmm::deviceContext( block );
-    } );
-}
-
-template <class ContextOfCaller>
-Ticket DemandTextureLoaderImpl::startPass( hipStream_t stream, ContextOfCaller&& contextOfCaller )
 {
     if( aborted_.load() )
         return TicketImpl::createCancelled( stream );
@@ -400,7 +370,13 @@ Ticket DemandTextureLoaderImpl::startPass( hipStream_t stream, ContextOfCaller&&
 
     try
     {
-        const DeviceContext& deviceContext = contextOfCaller();
+        // Refuse a block that is not of this loader before a pointer of it is read: its context bytes can be those
+        // of the other backend, or of no backend. The ticket of the pass is in the list of the loader here, so the
+        // pass that this exception ends has a complete ticket.
+        const std::string refusal = internal::blockRefusal( block, Backend::Vmm );
+        if( !refusal.empty() )
+            throw std::invalid_argument( "vmm loader: processRequests: " + refusal );
+        const DeviceContext& deviceContext = vmm::deviceContext( block );
 
         memset( deviceContext.counters, 0, stream );
 

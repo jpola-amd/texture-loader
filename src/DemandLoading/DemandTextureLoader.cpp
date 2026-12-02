@@ -31,24 +31,12 @@ uint32_t DemandTextureLoader::createTextureFromMemory(const void* data,
     return impl_->createTextureFromMemory(data, width, height, channels, desc);
 }
 
-void DemandTextureLoader::launchPrepare(hipStream_t stream) {
-    impl_->launchPrepare(stream);
-}
-
-DeviceContext DemandTextureLoader::getDeviceContext() const {
-    return impl_->getDeviceContext();
-}
-
 void DemandTextureLoader::launchPrepare(hipStream_t stream, DeviceContextBlock& block) {
     impl_->launchPrepare(stream, block);
 }
 
 size_t DemandTextureLoader::processRequests(hipStream_t stream, const DeviceContextBlock& block) {
     return impl_->processRequests(stream, block);
-}
-
-size_t DemandTextureLoader::processRequests(hipStream_t stream, const DeviceContext& deviceContext) {
-    return impl_->processRequests(stream, deviceContext);
 }
 
 Ticket DemandTextureLoader::processRequestsAsync(hipStream_t stream, const DeviceContext& deviceContext) {
