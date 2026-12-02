@@ -29,9 +29,6 @@ bool sameBytes( const DeviceContextBlock& a, const DeviceContextBlock& b )
     return std::memcmp( &a, &b, sizeof( DeviceContextBlock ) ) == 0;
 }
 
-// The bytes of a context that hold a value. The 7 bytes after them are padding.
-constexpr size_t contextValueBytes = offsetof( DeviceContext, requestIfResident ) + sizeof( bool );
-
 class VmmBlockTest : public VmmLoaderTest
 {
   protected:
@@ -165,35 +162,43 @@ TEST_F( VmmBlockTest, LaunchPrepareFillsTheBlock )
     EXPECT_TRUE( matches( block, Backend::Vmm ) );
     EXPECT_FALSE( matches( block, Backend::HardwareTextures ) );
 
-    // The bytes are the typed context of the same state of the loader. The bytes after the context are zeros.
-    DeviceContext typed{};
-    loader_->launchPrepare( stream_, typed );
-    ASSERT_EQ( hipStreamSynchronize( stream_ ), hipSuccess );
-    ASSERT_NE( typed.pageMemory.ptr, nullptr );
-    EXPECT_EQ( std::memcmp( block.context, &typed, contextValueBytes ), 0 );
+    // The bytes are the typed context of this loader: its page memory, its arrays, and the sizes of the options.
+    // No byte of the block of before is left: the bytes after the context are zeros.
+    const DeviceContext& context = vmm::deviceContext( block );
+    const Options        options = defaultOptions();
+    EXPECT_NE( context.pageMemory.ptr, nullptr );
+    EXPECT_EQ( context.pageSize, PageSystem::PAGE_BYTES );
+    EXPECT_NE( context.residenceBits.ptr, nullptr );
+    EXPECT_NE( context.referenceBits.ptr, nullptr );
+    EXPECT_NE( context.requestedResources.ptr, nullptr );
+    EXPECT_EQ( context.requestedResources.len, options.maxRequests );
+    EXPECT_NE( context.counters.ptr, nullptr );
+    EXPECT_GT( context.resourceTable.count(), 0u );
+    EXPECT_FALSE( context.requestIfResident );
     for( size_t i = sizeof( DeviceContext ); i < sizeof( block.context ); ++i )
         ASSERT_EQ( block.context[i], 0 ) << "byte " << i << " after the context";
 
-    // The context in the block has the cut of the typed context: one record for each texture that is registered.
-    const DeviceContext& context = vmm::deviceContext( block );
+    // The context has one record for each texture that is registered.
+    EXPECT_NE( context.textureInfos.ptr, nullptr );
     EXPECT_EQ( context.textureInfos.len, 3u );
-    EXPECT_EQ( context.textureInfos.ptr, typed.textureInfos.ptr );
-    EXPECT_EQ( context.pageSize, typed.pageSize );
-    EXPECT_EQ( context.resourceTable.count(), typed.resourceTable.count() );
 
-    // The block of the next launch follows a new texture.
+    // The block of the next launch follows a new texture. Its other fields are those of the block of before.
+    const DeviceContext first = context;
     loader_->createTexture( tilesImage(), TextureDescriptor{} );
     block = usedBlock();
     ASSERT_NO_FATAL_FAILURE( prepare( block ) );
     EXPECT_TRUE( matches( block, Backend::Vmm ) );
-    EXPECT_EQ( vmm::deviceContext( block ).textureInfos.len, 4u );
-    loader_->launchPrepare( stream_, typed );
-    ASSERT_EQ( hipStreamSynchronize( stream_ ), hipSuccess );
-    EXPECT_EQ( std::memcmp( block.context, &typed, contextValueBytes ), 0 );
+    EXPECT_EQ( context.textureInfos.len, 4u );
+    EXPECT_EQ( context.textureInfos.ptr, first.textureInfos.ptr );
+    EXPECT_EQ( context.pageMemory.ptr, first.pageMemory.ptr );
+    EXPECT_EQ( context.pageSize, first.pageSize );
+    EXPECT_EQ( context.resourceTable.count(), first.resourceTable.count() );
+    for( size_t i = sizeof( DeviceContext ); i < sizeof( block.context ); ++i )
+        ASSERT_EQ( block.context[i], 0 ) << "byte " << i << " after the context";
 }
 
-// launchPrepare( stream, block ) does the work of launchPrepare( stream, deviceContext ): it clears the reference
-// bits for the next launch, and it does the unloads that wait.
+// launchPrepare( stream, block ) prepares the launch: it clears the reference bits for the next launch, and it does
+// the unloads that wait.
 TEST_F( VmmBlockTest, LaunchPrepareWithABlockPreparesTheLaunch )
 {
     createLoader( defaultOptions() );

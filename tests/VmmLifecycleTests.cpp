@@ -75,7 +75,7 @@ class VmmLifecycleTest : public VmmLoaderTest
     // What a renderer does before a launch.
     void prepareLaunch()
     {
-        loader_->launchPrepare( stream_, context_ );
+        loader_->launchPrepare( stream_, block_ );
         ASSERT_EQ( hipStreamSynchronize( stream_ ), hipSuccess );
     }
 
@@ -349,7 +349,7 @@ TEST_F( VmmLifecycleTest, AnUnloadWaitsWhileAPassIsInWork )
     ASSERT_TRUE( blocked->waitForReaders( 1 ) );
 
     loader_->unloadAll();
-    loader_->launchPrepare( stream_, context_ );
+    loader_->launchPrepare( stream_, block_ );
     EXPECT_EQ( impl_->pendingUnloadCount(), 2u ) << "nothing is unmapped under a pass";
     ASSERT_EQ( hipStreamSynchronize( stream_ ), hipSuccess );
     EXPECT_EQ( residentCount( pages ), 22u );
@@ -653,10 +653,11 @@ TEST_F( VmmLifecycleTest, AnAbortedLoaderLeavesTheDeviceAlone )
     loader_->abort();
     EXPECT_TRUE( loader_->isAborted() );
 
-    DeviceContext context{};
-    loader_->launchPrepare( stream_, context );
-    EXPECT_EQ( context.pageMemory.ptr, nullptr ) << "the context is left as it was";
-    Ticket ticket = loader_->processRequests( stream_, context_ );
+    DeviceContextBlock block{};
+    loader_->launchPrepare( stream_, block );
+    EXPECT_FALSE( matches( block, Backend::Vmm ) ) << "the block is left as it was";
+    EXPECT_EQ( vmm::deviceContext( block ).pageMemory.ptr, nullptr );
+    Ticket ticket = loader_->processRequests( stream_, block_ );
     EXPECT_EQ( ticket.numTasksTotal(), 0 );
     EXPECT_EQ( ticket.numTasksRemaining(), 0 );
     ticket.wait();
@@ -683,7 +684,7 @@ TEST_F( VmmLifecycleTest, AbortCancelsTheUnloadsThatWait )
 
     loader_->unloadTexture( 0 );
     loader_->abort();
-    loader_->launchPrepare( stream_, context_ );
+    loader_->launchPrepare( stream_, block_ );
     ASSERT_EQ( hipStreamSynchronize( stream_ ), hipSuccess );
     EXPECT_EQ( impl_->physicalPageCount(), 22u ) << "the tiles are still mapped";
     EXPECT_EQ( residentCount( pages ), 22u );
@@ -767,7 +768,7 @@ TEST_F( VmmLifecycleTest, AbortCompletesATicketWhoseStreamDoesNotReachItsCallbac
     const DeviceTextureInfo info  = loadTextureInfo( loader_->createTexture( image, TextureDescriptor{} ) );
     const uint32_t          page  = tilePageId( info, 0, 0, 0 );
 
-    loader_->launchPrepare( stream_, context_ );
+    loader_->launchPrepare( stream_, block_ );
     ASSERT_EQ( hipStreamSynchronize( stream_ ), hipSuccess );
     const uint32_t resourceId = pageResourceId( page );
     const uint32_t word       = 1u << ( resourceId % 32 );
@@ -775,7 +776,7 @@ TEST_F( VmmLifecycleTest, AbortCompletesATicketWhoseStreamDoesNotReachItsCallbac
 
     StreamBlocker blocker;
     blocker.block( stream_ );
-    Ticket ticket = loader_->processRequests( stream_, context_ );
+    Ticket ticket = loader_->processRequests( stream_, block_ );
     EXPECT_EQ( ticket.numTasksRemaining(), -1 ) << "the callback has not run";
     EXPECT_EQ( impl_->passesInWork(), 1u );
 
@@ -834,7 +835,7 @@ TEST_F( VmmLifecycleTest, DestroyingAnAbortedLoaderDoesNotWaitForTheStream )
     // The stream is held before the callback of the pass.
     StreamBlocker blocker;
     blocker.block( stream_ );
-    Ticket ticket = loader_->processRequests( stream_, context_ );
+    Ticket ticket = loader_->processRequests( stream_, block_ );
     loader_->abort();
     ticket.wait();
 
