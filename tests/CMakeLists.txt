@@ -30,6 +30,7 @@ add_executable(texture_loader_tests
     TextureInfoTests.cpp
     DemandTextureLoaderTests.cpp
     LoaderClassTests.cpp
+    LoaderContractTests.cpp
     LoaderHeaderAlone.cpp
     TextureUploadTests.cpp
     TextureLevelsTests.cpp
@@ -145,6 +146,31 @@ add_dependencies(texture_loader_tests device_context_block_kernel)
 target_compile_definitions(texture_loader_tests PRIVATE
     DEVICE_CONTEXT_BLOCK_KERNEL_PATH="${device_context_block_kernel_CODE_OBJECT}")
 
+# The kernel of the contract tests of the one loader class: one lookup through the sampler of the backend that
+# filled the block of the launch.
+hip_add_executable(
+    TARGET loader_contract_kernel
+    SOURCES LoaderContractTestKernel.hip
+    ARCHITECTURES ${HIP_ARCHITECTURES}
+    OPTIONS -O3 --std=c++17 -DHIP_ENABLE_WARP_SYNC_BUILTINS
+    INCLUDES ${PROJECT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}
+    DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/LoaderContractTestData.h
+            ${PROJECT_SOURCE_DIR}/include/DemandLoading/DeviceContextBlock.h
+            ${PROJECT_SOURCE_DIR}/include/DemandLoading/DeviceContext.h
+            ${PROJECT_SOURCE_DIR}/include/DemandLoading/TextureSampler.h
+            ${PROJECT_SOURCE_DIR}/include/DemandLoading/TextureSampling.h
+            ${PROJECT_SOURCE_DIR}/include/DemandLoading/CubicFilter.h
+            ${PROJECT_SOURCE_DIR}/include/DemandLoading/LinearMipFootprint.h
+            ${PROJECT_SOURCE_DIR}/include/DemandLoading/SrgbDecoding.h
+            ${PROJECT_SOURCE_DIR}/include/DemandLoading/VmmDeviceContext.h
+            ${PROJECT_SOURCE_DIR}/include/DemandLoading/VmmDeviceUtils.h
+            ${PROJECT_SOURCE_DIR}/include/DemandLoading/VmmTextureSampling.h
+            ${PROJECT_SOURCE_DIR}/include/ShaderUtil/TextureUtil.h
+)
+add_dependencies(texture_loader_tests loader_contract_kernel)
+target_compile_definitions(texture_loader_tests PRIVATE
+    LOADER_CONTRACT_KERNEL_PATH="${loader_contract_kernel_CODE_OBJECT}")
+
 hip_add_executable(
     TARGET texture_sampling_kernel
     SOURCES TextureSamplingTestKernel.hip
@@ -203,7 +229,7 @@ target_compile_definitions(vmm_mapping_cost PRIVATE __HIP_PLATFORM_AMD__)
 
 install(TARGETS texture_loader_tests image_data_tests RUNTIME DESTINATION bin COMPONENT tests)
 install(FILES "${texture_sampling_kernel_CODE_OBJECT}" "${shared_contract_kernel_CODE_OBJECT}"
-        "${device_context_block_kernel_CODE_OBJECT}"
+        "${device_context_block_kernel_CODE_OBJECT}" "${loader_contract_kernel_CODE_OBJECT}"
     DESTINATION bin COMPONENT tests)
 
 message(STATUS "Building unit tests")
