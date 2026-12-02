@@ -351,10 +351,10 @@ TEST_F( VmmBlockTest, EachLoaderRefusesTheBlockOfTheOther )
     DeviceContextBlock vmmBlock;
     ASSERT_NO_FATAL_FAILURE( createLoaderWithAPendingRequest( vmmBlock ) );
 
-    LoaderOptions hardwareOptions;
-    hardwareOptions.maxTextures          = 16;
-    hardwareOptions.maxRequestsPerLaunch = 16;
-    hardwareOptions.maxThreads           = 1;
+    hip_demand::Options hardwareOptions;
+    hardwareOptions.maxTextures = 16;
+    hardwareOptions.maxRequests = 16;
+    hardwareOptions.maxThreads  = 1;
     hip_demand::DemandTextureLoader hardware( hardwareOptions );
     const unsigned char pixel[4]{ 1, 2, 3, 4 };
     const uint32_t                  textureId = hardware.createTextureFromMemory( pixel, 1, 1, 4 );

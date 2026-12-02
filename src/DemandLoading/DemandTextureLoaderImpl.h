@@ -28,7 +28,7 @@ namespace hip_demand {
 /// Implementation class for DemandTextureLoader (PIMPL pattern)
 class DemandTextureLoader::Impl {
 public:
-    explicit Impl(const LoaderOptions& options);
+    explicit Impl(const Options& options);
     ~Impl();
 
     // Non-copyable
@@ -94,7 +94,7 @@ private:
                                int numLevels, ImageSource& source, bool sourceSRGB, hipError_t& error);
 
     // Configuration
-    LoaderOptions options_;
+    Options options_;
     internal::HipCalls hipCalls_;
     int device_;
     bool deviceKnown_ = false;

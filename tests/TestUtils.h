@@ -62,10 +62,10 @@ protected:
         if (HasFatalFailure())
             return;
         
-        LoaderOptions options;
+        Options options;
         options.maxTextures = 64;
-        options.maxRequestsPerLaunch = 256;
-        options.maxTextureMemory = 256 * 1024 * 1024;  // 256 MB for tests
+        options.maxRequests = 256;
+        options.maxTextureBytes = 256 * 1024 * 1024;  // 256 MB for tests
         options.maxThreads = 2;
         
         ASSERT_NO_THROW(loader_ = std::make_unique<DemandTextureLoader>(options));

@@ -15,6 +15,7 @@
 #include <string>
 #include <memory>
 #include <vector>
+#include <cstddef>
 #include <cstdint>
 
 namespace hip_demand {
@@ -34,14 +35,114 @@ enum class EvictionPriority {
     KeepResident = 3  // Never evict (UI, hero textures)
 };
 
-// Configuration options
-struct LoaderOptions {
-    size_t maxTextureMemory = 2ULL * 1024 * 1024 * 1024;  // 2 GB default
-    size_t maxTextures = 4096;  // 1..UINT32_MAX; UINT32_MAX is never a texture ID
-    size_t maxRequestsPerLaunch = 1024;  // 1..UINT32_MAX
+/// Options of the hardware backend. The VMM backend ignores them.
+struct HardwareOptions
+{
+    /// The loader does not evict a texture that became resident less than this number of
+    /// launches before. This prevents that a texture is loaded and evicted in turn.
+    uint32_t minResidentFrames = 3;
+};
+
+/// Options of the VMM backend. The hardware backend ignores them: it does not examine them, and
+/// a value that the VMM backend refuses is no error for it.
+struct VmmOptions
+{
+    /// Number of 64 KiB pages of virtual addresses that the loader reserves when it is created, for the image tiles
+    /// and the mip tails of all textures. The default reserves 256 GiB. Reserved addresses take no device memory,
+    /// but every page has two bits on the device, and four more with enableEviction, and the request pass after
+    /// every launch reads the bits of all pages.
+    /// A texture takes the addresses of every mip level when its metadata is loaded (with enableCascades: level by
+    /// level, as the levels are sampled), and it keeps them until the loader is destroyed, also when it is unloaded.
+    /// A texture that the addresses left have no room for is not loaded.
+    /// The value is 1 to 16 * 1024 * 1024 pages, 1 TiB. The creation of the loader refuses another value with
+    /// std::invalid_argument before it calls HIP: a size that the HIP runtime cannot reserve crashes the process
+    /// inside hipMemAddressReserve() and returns no error, and that size depends on the runtime. Measured on
+    /// Windows with gfx1201, one process per size: amdhip64_7.dll 10.0.3688 (HIP 7.18, of the ROCm SDK) reserves up
+    /// to 4095 GiB and crashes from 4 TiB on. amdhip64_7.dll 10.0.3683 (in the system folder, of the display
+    /// driver) reserves up to 255 GiB and crashes from 256 GiB on, so the default needs the runtime of the SDK.
+    uint32_t maxVirtualPages = 4 * 1024 * 1024;
+
+    /// What happens when the tiles that the last launch read do not fit in Options::maxTextureBytes by themselves,
+    /// so that nothing can be evicted for a request. False: the loader maps beyond the budget, so that the launch
+    /// can complete; Statistics::peakResidentTileBytes shows by how much. True: such requests are refused and
+    /// counted in Statistics::numDeniedRequests, and Statistics::budgetExhausted is set; a renderer that relaunches
+    /// until every tile is resident has to stop on it.
+    bool strictPhysicalLimit = false;
+
+    /// Maximum number of tiles one pass can evict. A value of zero disables eviction.
+    uint32_t maxEvictedPages = 8192;
+
+    /// Gives textures virtual pages for their mip levels on demand, starting from the mip tail, instead of for all
+    /// levels at once. Saves virtual pages on textures seen only from afar; costs one extra pass the first time a
+    /// finer level is sampled.
+    bool enableCascades = false;
+
+    /// Backs all white and all black tiles with one shared physical page per texel value.
+    bool coalesceWhiteBlackTiles = false;
+
+    /// Loads a texture's metadata and mip tail at the first launchPrepare() after its creation, on the caller's
+    /// thread and stream, which opens its image. The first launch that samples the texture then finds a sample in
+    /// the mip tail resident and asks for the tiles of a finer one at once; otherwise it spends one pass on the
+    /// metadata before it can ask for either. The mip tail takes one page of Options::maxTextureBytes and is
+    /// evicted like a tile; one that the budget has no room for is loaded when a launch requests it.
+    /// False: an image is opened only when a launch samples its texture.
+    bool preloadTextures = false;
+};
+
+/// The options of a loader, for both backends. The first six fields are common. Each of the
+/// groups `hardware` and `vmm` has the fields that only one backend has: the other backend
+/// ignores that group.
+struct Options
+{
+    /// The backend of the loader. A loader refuses options with the tag of another backend and
+    /// with Backend::None: its creation throws std::invalid_argument before it calls HIP.
+    /// DemandTextureLoader of this header takes Backend::HardwareTextures.
+    /// vmm::createDemandTextureLoader() of VmmDemandTextureLoader.h takes Backend::Vmm.
+    Backend backend = Backend::HardwareTextures;
+
+    /// The most textures that the loader can register. 1 or more.
+    /// Hardware textures: up to UINT32_MAX. VMM: up to 1,048,576, and each cell of a UDIM grid
+    /// counts.
+    /// The loader allocates device memory and pinned memory for this number of texture records
+    /// when it is created.
+    uint32_t maxTextures = 4096;
+
+    /// The most requests that one request pass takes from one launch. 1 or more.
+    /// Hardware textures: a request is one texture. VMM: a request is one resource, which is a
+    /// tile, a mip tail, the metadata of a texture or a cascade.
+    /// The requests of a launch that have no room are lost. A later launch records them again.
+    uint32_t maxRequests = 8192;
+
+    /// The memory budget of the textures, in bytes. 0: no limit.
+    /// The number has another meaning in each backend.
+    /// Hardware textures: bytes of whole textures, counted as the bytes of their texels. The
+    /// loader evicts whole textures to stay in the budget, when enableEviction is set. With
+    /// enableEviction false the budget does nothing.
+    /// VMM: bytes of tiles. The loader rounds the value down to pages of 64 KiB. A value from 1 to
+    /// 65,535 is an error: the creation throws std::invalid_argument. Each other value above 0 is
+    /// a limit, also a very large one. When the tiles that a pass asks for do not fit, the loader
+    /// evicts tiles that the last launch did not read, least recently used first, and the next
+    /// pass serves the requests that they make room for. Nothing is evicted while the budget has
+    /// room. The tiles of one launch can go beyond the budget: see
+    /// VmmOptions::strictPhysicalLimit. With a budget each tile has a memory mapping of its own.
+    /// With no limit the loader maps the tiles of a pass in runs, which is faster.
+    size_t maxTextureBytes = 0;
+
+    /// The loader evicts to stay in maxTextureBytes: whole textures (hardware textures), or tiles
+    /// that the last launch did not read (VMM).
+    /// VMM: the flag also turns on the tracking of the least recently used tiles on the device.
+    /// The metadata of a texture is not evicted. With the flag false the loader evicts nothing: it
+    /// maps the tiles that do not fit beyond the budget, or refuses them with
+    /// VmmOptions::strictPhysicalLimit.
     bool enableEviction = true;
-    unsigned int maxThreads = 0;  // 0 = auto
-    unsigned int minResidentFrames = 3;  // Thrashing prevention: don't evict textures younger than this
+
+    /// The number of threads that load textures. 0: the backend selects the number.
+    /// Hardware textures: half of the hardware threads, and one at the least. VMM: the number of
+    /// the hardware threads.
+    uint32_t maxThreads = 0;
+
+    HardwareOptions hardware;
+    VmmOptions      vmm;
 };
 
 /// How the shaders sample one texture. Each backend obeys each field.
@@ -81,10 +182,14 @@ inline constexpr uint32_t InvalidTextureId = UINT32_MAX;
 class DemandTextureLoader {
 public:
     /// Creates the loader on the HIP device that is current.
-    /// Throws std::invalid_argument for maxTextures or maxRequestsPerLaunch outside 1 to UINT32_MAX.
+    /// Throws std::invalid_argument for an Options::backend that is not Backend::HardwareTextures,
+    /// and for a maxTextures or a maxRequests of 0. It throws them before its first HIP call.
+    /// The loader does not examine Options::vmm.
+    /// Options::maxTextureBytes is the budget at the start: 0 is no limit. See
+    /// setMaxTextureMemory().
     /// Throws std::runtime_error for a HIP error. A constructor that throws leaves no HIP resource
     /// and no thread.
-    explicit DemandTextureLoader(const LoaderOptions& options = LoaderOptions());
+    explicit DemandTextureLoader(const Options& options = Options());
     ~DemandTextureLoader();
 
     // Disable copy
@@ -94,7 +199,7 @@ public:
     // The three functions below register a texture and return its id. The first id is 0, and each
     // new id is the last one plus 1. The pixels are not loaded until a launch requests them.
     // Each of them throws std::invalid_argument for a wrong argument or a wrong descriptor, and
-    // std::runtime_error when LoaderOptions::maxTextures textures exist. A call that throws
+    // std::runtime_error when Options::maxTextures textures exist. A call that throws
     // registers nothing and uses no id.
     // Each texture starts with EvictionPriority::Normal: see updateEvictionPriority().
 
@@ -141,7 +246,7 @@ public:
 
     // Get device context to pass to kernel.
     // DeviceContext::maxTextures is the number of textures that are registered at this call, not
-    // LoaderOptions::maxTextures. On the device, an id at or above that number is an id that no
+    // Options::maxTextures. On the device, an id at or above that number is an id that no
     // texture has. Get the context again after a registration.
     DeviceContext getDeviceContext() const;
 
@@ -188,7 +293,9 @@ public:
 
     // Eviction control
     void enableEviction(bool enable);
+    /// Changes the budget of Options::maxTextureBytes after the creation. 0 is no limit.
     void setMaxTextureMemory(size_t bytes);
+    /// The budget now, in bytes. 0 is no limit.
     size_t getMaxTextureMemory() const;
     
     /// Update the eviction priority for a texture dynamically.

@@ -960,8 +960,8 @@ TEST_F( VmmSamplerTest, LookupOutsideABorderTextureNeedsNoTile )
 
 TEST_F( VmmSamplerTest, LookupOutsideABorderTextureNeedsNoCascade )
 {
-    Options options        = defaultOptions();
-    options.enableCascades = true;
+    Options options            = defaultOptions();
+    options.vmm.enableCascades = true;
     createLoader( options );
     const auto image = std::make_shared<TestImage>( 1024, 1024, 11, TestImage::Pattern::Noise, 0, 4 );
     TextureDescriptor descriptor{};
@@ -1256,8 +1256,8 @@ TEST_F( VmmSamplerTest, Tex2DCubicRequestsEveryTileInOnePass )
 
 TEST_F( VmmSamplerTest, Tex2DCubicExtendsACascadeTexture )
 {
-    Options options        = defaultOptions();
-    options.enableCascades = true;
+    Options options            = defaultOptions();
+    options.vmm.enableCascades = true;
     createLoader( options );
     const auto image = std::make_shared<TestImage>( 1024, 1024, 11, TestImage::Pattern::Noise, 0, 4 );
     const ReferenceSampler reference( *image, hipAddressModeClamp, hipAddressModeClamp );
@@ -1324,8 +1324,8 @@ TEST_F( VmmSamplerTest, MissingResourcesAreRequestedUntilResident )
 
 TEST_F( VmmSamplerTest, PreloadedTextureIsSampledAtTheFirstLaunch )
 {
-    Options options         = defaultOptions();
-    options.preloadTextures = true;
+    Options options             = defaultOptions();
+    options.vmm.preloadTextures = true;
     createLoader( options );
     const auto image = std::make_shared<TestImage>( 1024, 1024, 11, TestImage::Pattern::Noise, 0, 4 );
     NativeTexture native( *image, hipAddressModeClamp );
@@ -1351,8 +1351,8 @@ TEST_F( VmmSamplerTest, PreloadedTextureIsSampledAtTheFirstLaunch )
 
 TEST_F( VmmSamplerTest, CascadeTextureIsExtendedBySampling )
 {
-    Options options        = defaultOptions();
-    options.enableCascades = true;
+    Options options            = defaultOptions();
+    options.vmm.enableCascades = true;
     createLoader( options );
     const auto image = std::make_shared<TestImage>( 1024, 1024, 11, TestImage::Pattern::Noise, 0, 4 );
     NativeTexture native( *image, hipAddressModeClamp );

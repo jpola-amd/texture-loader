@@ -15,18 +15,18 @@ class VmmPreloadTest : public VmmLoaderTest
   protected:
     static Options preloadOptions()
     {
-        Options options         = defaultOptions();
-        options.preloadTextures = true;
+        Options options             = defaultOptions();
+        options.vmm.preloadTextures = true;
         return options;
     }
 
     // A budget of resident pages, kept by eviction.
     static Options preloadOptions( uint32_t budgetPages )
     {
-        Options options          = preloadOptions();
-        options.maxPhysicalPages = budgetPages;
-        options.enableEviction   = true;
-        options.maxEvictedPages  = 64;
+        Options options             = preloadOptions();
+        options.maxTextureBytes     = pagesToBytes( budgetPages );
+        options.enableEviction      = true;
+        options.vmm.maxEvictedPages = 64;
         return options;
     }
 

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-// Tests for the VMM loader's memory budget (Options::maxPhysicalPages): the eviction of tile pages that keeps to it,
+// Tests for the VMM loader's memory budget (Options::maxTextureBytes): the eviction of tile pages that keeps to it,
 // what happens when the tiles a launch reads do not fit, and tiles that cannot be read.
 
 #include "VmmLoaderTestUtils.h"
@@ -24,11 +24,11 @@ class VmmEvictionTest : public VmmLoaderTest
   protected:
     static Options evictionOptions( uint32_t budgetPages, bool coalesceWhiteBlackTiles = false )
     {
-        Options options                 = defaultOptions();
-        options.maxPhysicalPages        = budgetPages;
-        options.enableEviction          = true;
-        options.maxEvictedPages         = 64;
-        options.coalesceWhiteBlackTiles = coalesceWhiteBlackTiles;
+        Options options                     = defaultOptions();
+        options.maxTextureBytes             = pagesToBytes( budgetPages );
+        options.enableEviction              = true;
+        options.vmm.maxEvictedPages         = 64;
+        options.vmm.coalesceWhiteBlackTiles = coalesceWhiteBlackTiles;
         return options;
     }
 
@@ -70,6 +70,166 @@ class VmmEvictionTest : public VmmLoaderTest
 };
 
 }  // namespace
+
+// --- the budget in bytes ---
+
+// No fixture: the conversion needs no device.
+TEST( VmmBudget, BytesBecomePagesRoundedDown )
+{
+    static_assert( sizeof( size_t ) >= 8, "the test gives budgets of 2^48 bytes and more" );
+    static_assert( std::is_same_v<decltype( DemandTextureLoaderImpl::Budget::pages ), uint64_t> );
+    const auto budgetOf = []( size_t bytes ) {
+        Options options{};
+        options.backend         = Backend::Vmm;
+        options.maxTextureBytes = bytes;
+        return DemandTextureLoaderImpl::budgetOf( options );
+    };
+
+    // Zero is no limit, and it is the default.
+    EXPECT_EQ( Options{}.maxTextureBytes, 0u );
+    EXPECT_FALSE( budgetOf( 0 ).limited );
+    EXPECT_EQ( budgetOf( 0 ).pages, 0u );
+
+    // One page and more: the bytes divided by 65,536, rounded down.
+    struct Case
+    {
+        size_t   bytes;
+        uint64_t pages;
+    };
+    for( const Case& expected : { Case{ 65536, 1 }, Case{ 65537, 1 }, Case{ 131071, 1 }, Case{ 131072, 2 },
+                                  Case{ 16 * pageBytes + 65535, 16 }, Case{ size_t{ 1024 } << 20, 16384 } } )
+    {
+        SCOPED_TRACE( testing::Message() << expected.bytes << " bytes" );
+        EXPECT_TRUE( budgetOf( expected.bytes ).limited );
+        EXPECT_EQ( budgetOf( expected.bytes ).pages, expected.pages );
+    }
+
+    // Above zero and below one page: an error. Rounded down it is no page, and it must not become "no limit".
+    for( size_t bytes : { size_t{ 1 }, size_t{ 4096 }, size_t{ 65535 } } )
+    {
+        SCOPED_TRACE( testing::Message() << bytes << " bytes" );
+        try
+        {
+            budgetOf( bytes );
+            ADD_FAILURE() << "the budget was accepted";
+        }
+        catch( const std::invalid_argument& error )
+        {
+            const std::string text = error.what();
+            EXPECT_NE( text.find( "Options::maxTextureBytes" ), std::string::npos ) << text;
+            EXPECT_NE( text.find( std::to_string( bytes ) ), std::string::npos ) << text;
+        }
+    }
+
+    // Each other value above zero is a limit, also one that no device can reach. 4,294,967,295 pages was the
+    // "no limit" value of the page count of 32 bits that the loader had before.
+    const size_t oldNoLimit = size_t{ 0xFFFFFFFFu } * pageBytes;
+    EXPECT_TRUE( budgetOf( oldNoLimit ).limited );
+    EXPECT_EQ( budgetOf( oldNoLimit ).pages, uint64_t{ 4294967295u } );
+    EXPECT_TRUE( budgetOf( size_t{ 1 } << 48 ).limited );
+    EXPECT_EQ( budgetOf( size_t{ 1 } << 48 ).pages, uint64_t{ 1 } << 32 );
+    EXPECT_TRUE( budgetOf( SIZE_MAX ).limited );
+    EXPECT_EQ( budgetOf( SIZE_MAX ).pages, ( uint64_t{ 1 } << 48 ) - 1 );
+}
+
+// The creation refuses a budget above zero and below one page, with the exception of a wrong option.
+TEST_F( VmmEvictionTest, ABudgetBelowOnePageIsRefused )
+{
+    for( size_t bytes : { size_t{ 1 }, size_t{ 65535 } } )
+    {
+        SCOPED_TRACE( testing::Message() << bytes << " bytes" );
+        Options options         = evictionOptions( 16 );
+        options.maxTextureBytes = bytes;
+        EXPECT_THROW( createDemandTextureLoader( options ), std::invalid_argument );
+    }
+}
+
+// The loader keeps the budget in pages: the bytes divided by the page size, rounded down. Three textures of one page
+// each are requested one after the other. Each one becomes resident, and the loader evicts for it when the pages of
+// the budget are in use.
+TEST_F( VmmEvictionTest, TheBudgetInBytesIsKeptInPagesRoundedDown )
+{
+    struct Case
+    {
+        size_t   bytes;
+        uint32_t pages;
+    };
+    for( const Case& expected : { Case{ pageBytes, 1 }, Case{ 2 * pageBytes - 1, 1 }, Case{ 2 * pageBytes, 2 },
+                                  Case{ 3 * pageBytes - 1, 2 }, Case{ 3 * pageBytes, 3 } } )
+    {
+        SCOPED_TRACE( testing::Message() << expected.bytes << " bytes" );
+        Options options         = evictionOptions( 0 );
+        options.maxTextureBytes = expected.bytes;
+        createLoader( options );
+        EXPECT_TRUE( impl_->budget().limited );
+        EXPECT_EQ( impl_->budget().pages, expected.pages );
+
+        std::vector<uint32_t> pages;
+        for( uint8_t value : { uint8_t{ 0x11 }, uint8_t{ 0x22 }, uint8_t{ 0x33 } } )
+        {
+            pages.push_back( createOnePageTexture( value ) );
+            requestUntilResident( { pageResourceId( pages.back() ) } );
+            EXPECT_TRUE( isResident( pages.back() ) ) << "texture " << pages.size();
+            EXPECT_EQ( pageValue( pages.back() ), value ) << "texture " << pages.size();
+        }
+        EXPECT_EQ( residentCount( pages ), expected.pages );
+        const Statistics stats = loader_->getStatistics();
+        EXPECT_EQ( stats.residentTileBytes, expected.pages * pageBytes );
+        EXPECT_EQ( stats.peakResidentTileBytes, expected.pages * pageBytes );
+        EXPECT_EQ( stats.numEvictions, 3u - expected.pages );
+        EXPECT_FALSE( stats.budgetExhausted );
+    }
+}
+
+// With the budget 0 the loader has no limit: nothing is evicted and no request is refused, also with a strict limit.
+TEST_F( VmmEvictionTest, ABudgetOfZeroBytesIsNoLimit )
+{
+    Options options                 = evictionOptions( 0 );
+    options.vmm.strictPhysicalLimit = true;
+    ASSERT_EQ( options.maxTextureBytes, 0u );
+    createLoader( options );
+    EXPECT_FALSE( impl_->budget().limited );
+
+    const std::vector<uint32_t> pages     = loadSixteenTiles();
+    const uint32_t              otherPage = createOnePageTexture( 0xBB );
+    requestResources( { pageResourceId( otherPage ) } );
+    EXPECT_TRUE( isResident( otherPage ) );
+    for( uint32_t pass = 0; pass < 8; ++pass )
+        runPass();
+    EXPECT_EQ( residentCount( pages ), 16u );
+    const Statistics stats = loader_->getStatistics();
+    EXPECT_EQ( stats.numEvictions, 0u );
+    EXPECT_EQ( stats.numDeniedRequests, 0u );
+    EXPECT_FALSE( stats.budgetExhausted );
+    EXPECT_EQ( stats.residentTileBytes, 17 * pageBytes );
+}
+
+// The VMM loader ignores Options::hardware. With minResidentFrames at its largest value the hardware loader evicts
+// no texture. The VMM loader evicts as with each other value.
+TEST_F( VmmEvictionTest, TheVmmLoaderIgnoresTheHardwareOptions )
+{
+    for( uint32_t minResidentFrames : { HardwareOptions{}.minResidentFrames, 0u, UINT32_MAX } )
+    {
+        SCOPED_TRACE( testing::Message() << "hardware.minResidentFrames " << minResidentFrames );
+        Options options                    = evictionOptions( 1 );
+        options.hardware.minResidentFrames = minResidentFrames;
+        createLoader( options );
+        const uint32_t first = createOnePageTexture( 0x11 );
+        requestResources( { pageResourceId( first ) } );
+        ASSERT_TRUE( isResident( first ) );
+
+        // The budget is one page. The first pass for the second texture picks the first one as the victim, and the
+        // second pass maps the page.
+        const uint32_t second = createOnePageTexture( 0x22 );
+        requestResources( { pageResourceId( second ) } );
+        EXPECT_FALSE( isResident( second ) );
+        requestResources( { pageResourceId( second ) } );
+        EXPECT_TRUE( isResident( second ) );
+        EXPECT_FALSE( isResident( first ) );
+        EXPECT_EQ( loader_->getStatistics().numEvictions, 1u );
+        EXPECT_EQ( loader_->getStatistics().residentTileBytes, pageBytes );
+    }
+}
 
 TEST_F( VmmEvictionTest, NothingIsEvictedWhileTheBudgetHasRoom )
 {
@@ -196,8 +356,8 @@ TEST_F( VmmEvictionTest, TilesTheLaunchReadAreNotEvictedAndTheBudgetIsExceeded )
 
 TEST_F( VmmEvictionTest, AStrictLimitRefusesWhatDoesNotFit )
 {
-    Options options             = evictionOptions( 16 );
-    options.strictPhysicalLimit = true;
+    Options options                 = evictionOptions( 16 );
+    options.vmm.strictPhysicalLimit = true;
     createLoader( options );
     const std::vector<uint32_t> pages     = loadSixteenTiles();
     const uint32_t              otherPage = createOnePageTexture( 0xBB );
@@ -273,8 +433,8 @@ TEST_F( VmmEvictionTest, SharedWhiteBlackPageSurvivesTheEvictionOfItsTiles )
 
 TEST_F( VmmEvictionTest, WithoutEvictionTheBudgetIsExceeded )
 {
-    Options options         = evictionOptions( 16 );
-    options.maxEvictedPages = 0;
+    Options options             = evictionOptions( 16 );
+    options.vmm.maxEvictedPages = 0;
     createLoader( options );
     EXPECT_EQ( context_.lru.ptr, nullptr );
     EXPECT_EQ( context_.evictionCandidates.len, 0u );

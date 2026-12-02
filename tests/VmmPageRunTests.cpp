@@ -16,9 +16,9 @@ class VmmPageRunTest : public VmmLoaderTest
     // No budget, and enough workers to ask for the pages of one run at the same time.
     static Options unlimitedOptions()
     {
-        Options options          = defaultOptions();
-        options.maxPhysicalPages = ~0u;
-        options.maxThreads       = 8;
+        Options options         = defaultOptions();
+        options.maxTextureBytes = 0;
+        options.maxThreads      = 8;
         return options;
     }
 
@@ -129,11 +129,53 @@ TEST_F( VmmPageRunTest, WithABudgetEveryTileHasItsOwnMapping )
     expectLevelLoaded( info, 0 );
 }
 
+// Each budget above zero is a limit, also one that no device can reach. The loader does not try to map that memory:
+// the test loads 16 tiles. A loader with a limit gives each tile a mapping of its own. A loader with no limit maps
+// the 16 neighbours of one pass in one run.
+// The limit is strict here: the loader refuses each tile that does not fit. With these budgets each tile fits. A page
+// count that lost its upper 32 bits is 0 pages for 2^48 bytes, and the loader then refuses each tile.
+TEST_F( VmmPageRunTest, AVeryLargeBudgetIsStillALimit )
+{
+    static_assert( sizeof( size_t ) >= 8, "the test gives budgets of 2^48 bytes and more" );
+    // 4,294,967,295 pages: the page count of 32 bits that was "no limit" before the budget was in bytes.
+    const size_t oldNoLimit = size_t{ 0xFFFFFFFFu } * pageBytes;
+    for( size_t bytes : { oldNoLimit, size_t{ 1 } << 48, size_t{ SIZE_MAX } } )
+    {
+        SCOPED_TRACE( testing::Message() << bytes << " bytes" );
+        Options options                 = unlimitedOptions();
+        options.maxTextureBytes         = bytes;
+        options.vmm.strictPhysicalLimit = true;
+        createLoader( options );
+        EXPECT_TRUE( impl_->budget().limited );
+        EXPECT_EQ( impl_->budget().pages, bytes / pageBytes );
+
+        const DeviceTextureInfo info = createNoiseTexture();
+        loadLevel0( info );
+        EXPECT_EQ( impl_->pageAllocationCount(), 16u );
+        EXPECT_EQ( impl_->physicalPageCount(), 16u );
+        expectLevelLoaded( info, 0 );
+        const Statistics stats = loader_->getStatistics();
+        EXPECT_EQ( stats.residentTileBytes, 16 * pageBytes );
+        EXPECT_EQ( stats.numDeniedRequests, 0u );
+        EXPECT_EQ( stats.numEvictions, 0u );
+        EXPECT_FALSE( stats.budgetExhausted );
+    }
+
+    // The control: the same pass with the budget 0, which is the one "no limit" value.
+    createLoader( unlimitedOptions() );
+    EXPECT_FALSE( impl_->budget().limited );
+    const DeviceTextureInfo info = createNoiseTexture();
+    loadLevel0( info );
+    EXPECT_EQ( impl_->pageAllocationCount(), 1u );
+    EXPECT_EQ( impl_->physicalPageCount(), 16u );
+    expectLevelLoaded( info, 0 );
+}
+
 TEST_F( VmmPageRunTest, WhiteTilesShareOnePageWithoutABudget )
 {
     // A tile that joins a shared page is an alias, which a page of a run cannot be: no runs with shared pages.
-    Options options                 = unlimitedOptions();
-    options.coalesceWhiteBlackTiles = true;
+    Options options                     = unlimitedOptions();
+    options.vmm.coalesceWhiteBlackTiles = true;
     createLoader( options );
     const uint32_t texture =
         loader_->createTexture( std::make_shared<TestImage>( 1024, 1024, 1, true, 255 ), TextureDescriptor{} );

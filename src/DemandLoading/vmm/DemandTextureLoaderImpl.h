@@ -133,6 +133,25 @@ class DemandTextureImpl : NonCopyble
 class DemandTextureLoaderImpl : public DemandTextureLoader, NonCopyble
 {
   public:
+    /// The memory budget of the tiles, from Options::maxTextureBytes. "No limit" is the flag, and not a page count:
+    /// each page count is a limit, also one that no device can reach. The count has 64 bits, because a budget in
+    /// bytes can be more pages than 32 bits hold.
+    struct Budget
+    {
+        bool     limited = false;  // Options::maxTextureBytes != 0
+        uint64_t pages   = 0;      // Options::maxTextureBytes / 65536. 1 or more when limited.
+    };
+
+    /// Refuses options that came to the wrong loader: a backend tag that is not Backend::Vmm. Throws
+    /// std::invalid_argument. Makes no HIP call and does not examine Options::hardware. Returns the options.
+    static const Options& requireVmmBackend( const Options& options );
+    /// The budget of the options: the bytes divided by the page size, rounded down. Throws std::invalid_argument for
+    /// 1 to 65,535 bytes: rounded down that is no page, and it must not become "no limit". Makes no HIP call.
+    static Budget budgetOf( const Options& options );
+    /// The ranges of the resource ids of the options. Throws std::invalid_argument for a maxTextures outside 1 to
+    /// 1,048,576, and for options whose resources do not fit 32 bits. Makes no HIP call.
+    static ResourceTable resourceTableOf( const Options& options );
+
     explicit DemandTextureLoaderImpl( const Options& options );
     ~DemandTextureLoaderImpl() override;
 
@@ -159,6 +178,7 @@ class DemandTextureLoaderImpl : public DemandTextureLoader, NonCopyble
     void updateProcessedResources( hipStream_t stream );
     int  device() const { return pageSystem_.device(); }
 
+    Budget   budget() const { return budget_; }
     uint32_t physicalPageCount() const { return pageSystem_.physicalPageCount(); }
     uint32_t pageAllocationCount() const { return pageSystem_.allocationCount(); }
     uint32_t whiteBlackTileCount() const;
@@ -218,6 +238,8 @@ class DemandTextureLoaderImpl : public DemandTextureLoader, NonCopyble
 
     mutable std::mutex mutex_;
     Options            options_{};
+    // Before pageSystem_: the tag and the budget are examined before the first HIP call, which the page system makes.
+    Budget             budget_{};
     PageSystem         pageSystem_;
 
     // Set by abort(), for good. Every function that makes HIP calls reads it before it takes a lock: after a GPU
@@ -225,7 +247,7 @@ class DemandTextureLoaderImpl : public DemandTextureLoader, NonCopyble
     std::atomic<bool> aborted_{ false };
 
     std::vector<std::unique_ptr<DemandTextureImpl>> textures_{};
-    // Textures before this one have been through preloadTextures() (Options::preloadTextures).
+    // Textures before this one have been through preloadTextures() (VmmOptions::preloadTextures).
     uint32_t preloadedTextureCount_ = 0;
 
     // The textures of unloadTexture() and unloadAll() since the last launchPrepare(). Guarded by mutex_.
@@ -272,7 +294,7 @@ class DemandTextureLoaderImpl : public DemandTextureLoader, NonCopyble
 
     ResourceBits bits_;
 
-    // Eviction serves the memory budget (Options::maxPhysicalPages) and is pipelined over passes. A pass that cannot
+    // Eviction serves the memory budget (Options::maxTextureBytes) and is pipelined over passes. A pass that cannot
     // map all the tiles requested picks victims among the tiles its launch did not read. Their residence bits are
     // cleared on the device before the next launch (clearEvictedPages), and they are unmapped on the host after that
     // launch's requests are read back, when no kernel that saw them resident can still run.
@@ -300,7 +322,7 @@ class DemandTextureLoaderImpl : public DemandTextureLoader, NonCopyble
         uint32_t           count = 0;
     } processed_{};
 
-    // The physical pages shared by the white and black tiles (Options::coalesceWhiteBlackTiles), by texel. They are
+    // The physical pages shared by the white and black tiles (VmmOptions::coalesceWhiteBlackTiles), by texel. They are
     // retained in the page system, so they outlive the eviction of any page mapped to them.
     struct
     {

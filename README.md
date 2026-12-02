@@ -148,8 +148,8 @@ See [BUILD.md](BUILD.md) for comprehensive build instructions including:
 #include "DemandLoading/TextureSampling.h"
 
 // Create loader
-hip_demand::LoaderOptions options;
-options.maxTextureMemory = 2ULL * 1024 * 1024 * 1024;  // 2 GB
+hip_demand::Options options;
+options.maxTextureBytes = 2ULL * 1024 * 1024 * 1024;  // 2 GB. The default is 0: no limit.
 hip_demand::DemandTextureLoader loader(options);
 
 // Create textures (not loaded yet). createTexture() returns the id of the texture.
@@ -228,9 +228,9 @@ Main interface for texture management:
 
 ```cpp
 // Create loader
-hip_demand::LoaderOptions options;
-options.maxTextureMemory = 512 * 1024 * 1024;  // 512 MB
-options.maxRequestsPerLaunch = 1920 * 1080;    // Per-pixel requests
+hip_demand::Options options;
+options.maxTextureBytes = 512 * 1024 * 1024;  // 512 MB
+options.maxRequests = 1920 * 1080;            // Per-pixel requests
 hip_demand::DemandTextureLoader loader(options);
 
 // Create textures. Each call returns the id of its texture.
@@ -284,11 +284,17 @@ loader.processRequests(stream, block);               // The loader loads what wa
 ### Configuration
 
 ```cpp
-struct LoaderOptions {
-    size_t maxTextureMemory = 2ULL * 1024 * 1024 * 1024;  // 2 GB
-    size_t maxTextures = 4096;
-    size_t maxRequestsPerLaunch = 1024;  // Set to width×height for best results
+// One options struct for the hardware loader and for the VMM loader.
+struct Options {
+    Backend backend = Backend::HardwareTextures;  // Each loader refuses the tag of the other backend.
+    uint32_t maxTextures = 4096;
+    uint32_t maxRequests = 8192;   // Hardware loader: set to width×height for best results
+    size_t maxTextureBytes = 0;    // The memory budget in bytes. 0: no limit.
     bool enableEviction = true;
+    uint32_t maxThreads = 0;       // 0: the backend selects the number.
+    HardwareOptions hardware;      // minResidentFrames. The VMM loader ignores the group.
+    VmmOptions vmm;                // maxVirtualPages, strictPhysicalLimit, maxEvictedPages, enableCascades,
+                                   // coalesceWhiteBlackTiles, preloadTextures. The hardware loader ignores the group.
 };
 
 // One descriptor for the hardware loader and for the VMM loader.
@@ -357,7 +363,7 @@ These deliberate differences apply:
   `DeviceContext::maxTextures` return 0 and do not record a request. There is
   no `getBaseColor`.
 - `DeviceContext::maxTextures` is the number of registered textures, not
-  `LoaderOptions::maxTextures`. An id at or above it is an id that no texture
+  `Options::maxTextures`. An id at or above it is an id that no texture
   has. A lookup with such an id returns zero in each channel and says
   "resident", and records no request. The VMM sampler has the same rule. The
   OptiX Toolkit does not compare the id with a limit.
@@ -391,8 +397,11 @@ try {
 
 The constructor:
 
-- `maxTextures` and `maxRequestsPerLaunch` must each be in `[1, UINT32_MAX]`. Another value throws
-  `std::invalid_argument` before the first HIP call.
+- `Options::backend` must be the tag of the loader: `Backend::HardwareTextures` for `DemandTextureLoader`, and
+  `Backend::Vmm` for `vmm::createDemandTextureLoader()`. Another tag throws `std::invalid_argument` before the first
+  HIP call. A loader does not examine the option group of the other backend.
+- `maxTextures` and `maxRequests` must each be 1 or more. 0 throws `std::invalid_argument` before the first HIP
+  call of the hardware loader.
 - A HIP error throws `std::runtime_error`. A constructor that throws leaves no HIP resource and no thread.
 
 A registration:
@@ -435,14 +444,14 @@ Registration success and ticket completion do not guarantee residency or success
 
 ### Request Buffer Sizing
 
-The `maxRequestsPerLaunch` parameter is critical for performance:
+The `maxRequests` parameter is critical for performance:
 
 ```cpp
 // Worst case: every pixel requests a texture
-options.maxRequestsPerLaunch = renderWidth * renderHeight;
+options.maxRequests = renderWidth * renderHeight;
 
 // Example for 1920×1080:
-options.maxRequestsPerLaunch = 1920 * 1080;  // ~8 MB GPU memory
+options.maxRequests = 1920 * 1080;  // ~8 MB GPU memory
 ```
 
 **Too small** → Buffer overflow → Multiple passes to discover all textures  
@@ -451,7 +460,11 @@ options.maxRequestsPerLaunch = 1920 * 1080;  // ~8 MB GPU memory
 
 ### Memory Management
 
-- Set `maxTextureMemory` to 50-70% of GPU memory
+- `maxTextureBytes` is the memory budget in bytes. The default is 0, which is no limit. The number has another
+  meaning in each backend:
+  - Hardware loader: bytes of whole textures. The loader evicts whole textures. Set it to 50-70% of GPU memory.
+  - VMM loader: bytes of tiles. The loader rounds the value down to pages of 64 KiB. A value from 1 to 65,535 throws
+    `std::invalid_argument`. The tiles of one launch can go beyond the budget: see `VmmOptions::strictPhysicalLimit`.
 - Enable `enableEviction` for large texture sets
 - Disable eviction if working set fits in memory (faster)
 - Monitor with `getTotalTextureMemory()` and `getResidentTextureCount()`
