@@ -80,6 +80,18 @@ protected:
     std::unique_ptr<DemandTextureLoader> loader_;
 };
 
+/// The typed context of the next launch of a hardware loader: launchPrepare(stream, block), and
+/// then the context out of the block. For a test that examines a field of the context.
+/// The call is a launchPrepare(): it makes the HIP calls of one, and it throws as one. It waits for
+/// the stream, so no upload of the loader is queued when it returns.
+inline DeviceContext preparedContext(DemandTextureLoader& loader, hipStream_t stream = nullptr) {
+    DeviceContextBlock block;
+    loader.launchPrepare(stream, block);
+    EXPECT_EQ(hipStreamSynchronize(stream), hipSuccess);
+    EXPECT_TRUE(matches(block, Backend::HardwareTextures)) << "launchPrepare() did not fill the block";
+    return deviceContext(block);
+}
+
 /// The text of the exception of the type E that the call throws. The test fails when the call
 /// throws nothing, or an exception of another type.
 template <class E, class Call>

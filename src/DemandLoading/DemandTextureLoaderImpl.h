@@ -40,11 +40,8 @@ public:
     uint32_t createTexture(std::shared_ptr<ImageSource> imageSource, const TextureDescriptor& desc);
     uint32_t createTextureFromMemory(const void* data, int width, int height,
                                      int channels, const TextureDescriptor& desc);
-    void launchPrepare(hipStream_t stream);
-    DeviceContext getDeviceContext() const;
     void launchPrepare(hipStream_t stream, DeviceContextBlock& block);
     size_t processRequests(hipStream_t stream, const DeviceContextBlock& block);
-    size_t processRequests(hipStream_t stream, const DeviceContext& deviceContext);
     Ticket processRequestsAsync(hipStream_t stream, const DeviceContext& deviceContext);
     size_t getResidentTextureCount() const;
     size_t getTotalTextureMemory() const;
@@ -85,6 +82,12 @@ private:
     void evictIfNeeded(size_t requiredMemory);
     void reportLoadFailureOnce(uint32_t texId, const char* message) noexcept;
     void reportLoadFailureLocked(uint32_t texId, const char* message);
+
+    // The two steps of launchPrepare(). queueLaunchUploads() queues the uploads of the device
+    // state. launchContext() gives the context for the block: deviceContext_, with the number of
+    // registered textures of the moment of the call.
+    void queueLaunchUploads(hipStream_t stream);
+    DeviceContext launchContext() const;
 
     // Request processing
     size_t processRequestsHost(uint32_t requestCount, const uint32_t* requests, bool callerThread);

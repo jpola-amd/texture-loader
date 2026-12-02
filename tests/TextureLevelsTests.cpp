@@ -123,13 +123,14 @@ protected:
     void load(const std::shared_ptr<ImageSource>& image, uint32_t& handle, hipTextureObject_t& texture) {
         handle = loader_->createTexture(image, pointDescriptor());
         ASSERT_NE(handle, InvalidTextureId);
-        loader_->launchPrepare();
-        const auto context = loader_->getDeviceContext();
+        loader_->launchPrepare(nullptr, block_);
+        ASSERT_TRUE(matches(block_, Backend::HardwareTextures));
+        const DeviceContext& context = deviceContext(block_);
         const uint32_t count = 1;
         ASSERT_EQ(hipMemcpy(context.requests, &handle, sizeof(handle), hipMemcpyHostToDevice), hipSuccess);
         ASSERT_EQ(hipMemcpy(context.requestCount, &count, sizeof(count), hipMemcpyHostToDevice), hipSuccess);
-        ASSERT_EQ(loader_->processRequests(nullptr, context), 1u);
-        loader_->launchPrepare();
+        ASSERT_EQ(loader_->processRequests(nullptr, block_), 1u);
+        loader_->launchPrepare(nullptr, block_);
         ASSERT_EQ(hipDeviceSynchronize(), hipSuccess);
         ASSERT_EQ(hipMemcpy(&texture, context.textures + handle, sizeof(texture), hipMemcpyDeviceToHost), hipSuccess);
         ASSERT_NE(texture, hipTextureObject_t{});
@@ -174,7 +175,7 @@ protected:
         // The sampler record: the lookups tex2DCubic() and tex2DGradLinearMip() take the number of
         // levels from it.
         TextureSampler record{};
-        ASSERT_EQ(hipMemcpy(&record, loader_->getDeviceContext().samplers + handle, sizeof(record),
+        ASSERT_EQ(hipMemcpy(&record, deviceContext(block_).samplers + handle, sizeof(record),
                             hipMemcpyDeviceToHost), hipSuccess);
         EXPECT_EQ(record.desc.isInitialized, 1u);
         EXPECT_EQ(record.desc.numMipLevels, levels);
@@ -212,12 +213,11 @@ protected:
                 }
             }
         }
-        const auto context = loader_->getDeviceContext();
         for (size_t first = 0; first < inputs.size(); first += TextureSamplingHarness::MaxSamples) {
             const size_t count = std::min<size_t>(TextureSamplingHarness::MaxSamples, inputs.size() - first);
             const std::vector<SamplingInput> batch(inputs.begin() + first, inputs.begin() + first + count);
             std::vector<SamplingResult> results;
-            ASSERT_EQ(harness_.sample(context, batch, results), hipSuccess);
+            ASSERT_EQ(harness_.sample(block_, batch, results), hipSuccess);
             ASSERT_EQ(results.size(), count);
             for (size_t i = 0; i < count; ++i) {
                 const SamplingInput& input = batch[i];
@@ -231,6 +231,8 @@ protected:
     }
 
     TextureSamplingHarness harness_;
+    // The block of the last launchPrepare() of load(): the block of the launch that follows.
+    DeviceContextBlock block_;
 };
 
 // An image with one level: a texture with one level. Each LOD reads level 0.
@@ -347,13 +349,15 @@ TEST_F(TextureLevelsTest, ImageThatNamesMoreLevelsThanTheFullChainGivesTheFullCh
 TEST_F(TextureLevelsTest, PixelsInMemoryGiveOneLevel) {
     const std::vector<uint8_t> pixels = generateGradientImage(8, 4, 4);
     const uint32_t handle = loader_->createTextureFromMemory(pixels.data(), 8, 4, 4, pointDescriptor());
-    loader_->launchPrepare();
-    const auto context = loader_->getDeviceContext();
+    DeviceContextBlock block;
+    loader_->launchPrepare(nullptr, block);
+    ASSERT_TRUE(matches(block, Backend::HardwareTextures));
+    const DeviceContext& context = deviceContext(block);
     const uint32_t count = 1;
     ASSERT_EQ(hipMemcpy(context.requests, &handle, sizeof(handle), hipMemcpyHostToDevice), hipSuccess);
     ASSERT_EQ(hipMemcpy(context.requestCount, &count, sizeof(count), hipMemcpyHostToDevice), hipSuccess);
-    ASSERT_EQ(loader_->processRequests(nullptr, context), 1u);
-    loader_->launchPrepare();
+    ASSERT_EQ(loader_->processRequests(nullptr, block), 1u);
+    loader_->launchPrepare(nullptr, block);
     ASSERT_EQ(hipDeviceSynchronize(), hipSuccess);
     hipTextureObject_t texture{};
     ASSERT_EQ(hipMemcpy(&texture, context.textures + handle, sizeof(texture), hipMemcpyDeviceToHost), hipSuccess);

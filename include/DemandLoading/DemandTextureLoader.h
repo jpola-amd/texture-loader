@@ -231,43 +231,23 @@ public:
                                      int width, int height, int channels,
                                      const TextureDescriptor& desc = TextureDescriptor());
 
-    /// Prepares the next launch: queues the uploads of the device context on the stream.
-    /// Throws std::runtime_error for a HIP error. The next call then queues the uploads again.
-    void launchPrepare(hipStream_t stream = 0);
-
-    /// OptiX Toolkit-style launchPrepare: uploads pending state on the stream and returns the
-    /// device context to pass to kernels. Returns true: a loader always has a device context.
-    /// Throws as launchPrepare(stream) does. The context is then as it was before the call.
-    bool launchPrepare(hipStream_t stream, DeviceContext& context) {
-        launchPrepare(stream);
-        context = getDeviceContext();
-        return context.samplers != nullptr;
-    }
-
-    // Get device context to pass to kernel.
-    // DeviceContext::maxTextures is the number of textures that are registered at this call, not
-    // Options::maxTextures. On the device, an id at or above that number is an id that no
-    // texture has. Get the context again after a registration.
-    DeviceContext getDeviceContext() const;
-
     /// Prepares the next launch and fills the block. Give the block to the shaders, and after
     /// the launch to processRequests(). The block holds device pointers: it is valid for the
     /// launch that follows, and for no other.
-    /// The call does the work of launchPrepare(stream), and then stores the context of
-    /// getDeviceContext() in the block.
-    /// Throws std::runtime_error for a HIP error. The block is then as it was before the call.
+    /// The call queues the uploads of the device state on the stream.
+    /// The context in the block is a hip_demand::DeviceContext: see deviceContext() of
+    /// DeviceContext.h. Its maxTextures is the number of textures that are registered at this
+    /// call, not Options::maxTextures. On the device, an id at or above that number is an id that
+    /// no texture has. So a block of before a registration does not have the new id: prepare the
+    /// launch after the last registration.
+    /// Throws std::runtime_error for a HIP error. The block is then as it was before the call,
+    /// and the next call queues the uploads again.
     void launchPrepare(hipStream_t stream, DeviceContextBlock& block);
 
-    /// Processes the texture requests of the launch that used this block.
-    /// Returns the number of textures loaded, as processRequests(stream, deviceContext) does, and
-    /// throws as that function does.
+    /// Processes the texture requests of the launch that used this block. The pass does its work
+    /// in the call. Returns the number of textures that the pass loaded.
     /// Throws std::invalid_argument for a block that is empty, that has another layout version or
     /// that the other backend filled. The loader then reads no pointer of the block.
-    /// After abort() the call returns 0, and the loader does not examine the block.
-    size_t processRequests(hipStream_t stream, const DeviceContextBlock& block);
-
-    /// Processes the texture requests of the launch that used this device context. The pass does
-    /// its work in the call. Returns the number of textures that the pass loaded.
     /// Throws std::runtime_error for a HIP error on the thread of the caller. The pass evicts on
     /// that thread, and it loads one texture on that thread: a HIP error of the eviction or of
     /// that load throws too. The texture of that load is then not resident, and the next launch
@@ -278,9 +258,13 @@ public:
     ///  - An error on a thread of the loader. The pass loads two or more textures on these
     ///    threads. The error goes to the log of the loader one time for each texture. The texture
     ///    is not resident, and the next launch requests it again.
-    size_t processRequests(hipStream_t stream, const DeviceContext& deviceContext);
+    /// After abort() the call returns 0, and the loader does not examine the block.
+    size_t processRequests(hipStream_t stream, const DeviceContextBlock& block);
 
     /// Processes the texture requests on a background thread, and returns a Ticket for the wait.
+    /// deviceContext is the context of the block of the launch: deviceContext(block) of
+    /// DeviceContext.h. This function has no block to refuse: compare the block with matches()
+    /// before the call.
     /// Throws std::runtime_error for a HIP error on the thread of the caller. An error on the
     /// background thread goes to the log of the loader.
     Ticket processRequestsAsync(hipStream_t stream, const DeviceContext& deviceContext);

@@ -100,12 +100,13 @@ class DemandTextureLoader
                                         uint32_t                                         udim,
                                         uint32_t                                         vdim,
                                         uint32_t numChannels = 1 ) = 0;
-    virtual void   launchPrepare( hipStream_t stream, DeviceContext& deviceContext )         = 0;
-    virtual Ticket processRequests( hipStream_t stream, const DeviceContext& deviceContext ) = 0;
 
     /// Prepares the next launch and fills the block. Give the block to the shaders, and after the launch to
     /// processRequests(). The block holds device pointers: it is valid for the launch that follows, and for no other.
-    /// The call does the work of launchPrepare( stream, deviceContext ), and stores that context in the block.
+    /// The call does the unloads that wait, loads the metadata and the mip tail of each new texture when
+    /// VmmOptions::preloadTextures is set, and clears the reference bits for the launch. The context in the block is a
+    /// hip_demand::vmm::DeviceContext: see deviceContext() of VmmDeviceContext.h. It has one record for each texture
+    /// that is registered at this call.
     /// Throws std::runtime_error for a HIP error. After abort() it leaves the block as it is.
     virtual void launchPrepare( hipStream_t stream, DeviceContextBlock& block ) = 0;
 
@@ -137,7 +138,7 @@ class DemandTextureLoader
     /// wait for a worker, completes every ticket that is not complete, so that Ticket::wait() returns, and cancels
     /// the unloads that wait. A second call does nothing.
     ///
-    /// Afterwards the loader starts no HIP call. launchPrepare() leaves its device context or its block as it is,
+    /// Afterwards the loader starts no HIP call. launchPrepare() leaves its block as it is,
     /// processRequests() returns a ticket that is complete and has no task, unloadTexture() and unloadAll() do
     /// nothing, and Ticket::wait() records no event. Nothing becomes resident any more and nothing is freed.
     ///

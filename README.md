@@ -157,17 +157,19 @@ uint32_t tex1 = loader.createTexture("texture1.png");
 uint32_t tex2 = loader.createTexture("texture2.png");
 
 // Multi-pass rendering loop
+hipStream_t stream = nullptr;  // The default stream.
 while (true) {
-    // Prepare for launch
-    loader.launchPrepare();
-    auto ctx = loader.getDeviceContext();
+    // Prepare for launch. The loader fills the block.
+    hip_demand::DeviceContextBlock block;
+    loader.launchPrepare(stream, block);
+    if (!hip_demand::matches(block, hip_demand::Backend::HardwareTextures)) break;
     
-    // Launch your kernel with device context
-    myRenderKernel<<<grid, block>>>(ctx, tex1, tex2, ...);
+    // Launch your kernel with the block. The kernel calls hip_demand::deviceContext(block).
+    myRenderKernel<<<grid, threads>>>(block, tex1, tex2, ...);
     hipDeviceSynchronize();
     
     // Process missing texture requests
-    size_t loaded = loader.processRequests();
+    size_t loaded = loader.processRequests(stream, block);
     
     // Done when no new textures loaded
     if (loaded == 0) break;
@@ -177,7 +179,9 @@ while (true) {
 ### Device-Side Sampling
 
 ```cpp
-__global__ void myKernel(hip_demand::DeviceContext ctx, uint32_t texId) {
+__global__ void myKernel(hip_demand::DeviceContextBlock block, uint32_t texId) {
+    // The typed context of the block: a cast, with no check.
+    const hip_demand::DeviceContext& ctx = hip_demand::deviceContext(block);
     float u = ..., v = ...;
     float4 color;
     
@@ -238,10 +242,10 @@ uint32_t tex = loader.createTexture("texture.png");
 uint32_t mem = loader.createTextureFromMemory(data, width, height, 4);
 
 // Rendering loop
-loader.launchPrepare(stream);
-auto ctx = loader.getDeviceContext();
-myKernel<<<grid, block>>>(ctx, tex);
-size_t loaded = loader.processRequests(stream);
+hip_demand::DeviceContextBlock block;
+loader.launchPrepare(stream, block);
+myKernel<<<grid, threads>>>(block, tex);  // The kernel calls hip_demand::deviceContext(block).
+size_t loaded = loader.processRequests(stream, block);
 ```
 
 #### Key Methods
@@ -250,10 +254,6 @@ size_t loaded = loader.processRequests(stream);
 |--------|-------------|
 | `createTexture(filename, desc)` | Create texture from file |
 | `createTextureFromMemory(data, w, h, c, desc)` | Create from memory |
-| `launchPrepare(stream)` | Update device context before kernel |
-| `launchPrepare(stream, context)` | OptiX Toolkit-style form; returns the device context |
-| `getDeviceContext()` | Get context to pass to kernel |
-| `processRequests(stream)` | Load requested textures after kernel |
 | `launchPrepare(stream, block)` | Prepare the launch and fill a `DeviceContextBlock` |
 | `processRequests(stream, block)` | Load the requests of the launch that used the block |
 | `unloadTexture(id)` / `unloadTextureTiles(id)` | Unload a texture immediately |
@@ -279,7 +279,10 @@ loader.processRequests(stream, block);               // The loader loads what wa
 - The block holds device pointers. It is valid for the launch that follows the `launchPrepare()` that filled it.
 - A loader refuses a block in `processRequests()` that is empty, that has another layout version, or that the other
   backend filled. It reads no pointer of such a block. Each loader throws `std::invalid_argument`.
-- The calls with a typed context are still there.
+- These two calls are the launch calls of each loader. Their forms with a typed context are gone: a kernel takes
+  the typed context out of the block.
+- The context of a hardware block has the number of textures that are registered at its `launchPrepare()`. A block
+  of before a registration does not have the new id: prepare the launch after the last registration.
 
 ### Configuration
 
@@ -320,7 +323,9 @@ struct TextureDescriptor {
 ```cpp
 #include "DemandLoading/TextureSampling.h"
 
-__global__ void myKernel(hip_demand::DeviceContext ctx, uint32_t texId) {
+__global__ void myKernel(hip_demand::DeviceContextBlock block, uint32_t texId) {
+    // The typed context of the block: a cast, with no check.
+    const hip_demand::DeviceContext& ctx = hip_demand::deviceContext(block);
     float u = ..., v = ...;
     float4 color;
     

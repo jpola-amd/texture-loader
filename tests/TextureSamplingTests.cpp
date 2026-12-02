@@ -84,11 +84,12 @@ protected:
                         uint32_t& handle, hipTextureObject_t& texture) {
         handle = loader_->createTexture(source, desc);
         ASSERT_NE(handle, InvalidTextureId);
-        loader_->launchPrepare();
+        loader_->launchPrepare(nullptr, block_);
         ASSERT_EQ(hipDeviceSynchronize(), hipSuccess);
-        const auto context = loader_->getDeviceContext();
+        ASSERT_TRUE(matches(block_, Backend::HardwareTextures));
+        const DeviceContext& context = hip_demand::deviceContext(block_);
         std::vector<SamplingResult> miss;
-        ASSERT_EQ(harness_.sample(context, {inputFor(handle, SamplingPath::Implicit, .5f, .5f)}, miss),
+        ASSERT_EQ(harness_.sample(block_, {inputFor(handle, SamplingPath::Implicit, .5f, .5f)}, miss),
                   hipSuccess);
         ASSERT_EQ(miss.size(), 1u);
         EXPECT_EQ(miss[0].resident, 0u);
@@ -96,9 +97,10 @@ protected:
         uint32_t requests = 0;
         ASSERT_EQ(hipMemcpy(&requests, context.requestCount, sizeof(requests), hipMemcpyDeviceToHost), hipSuccess);
         ASSERT_EQ(requests, 1u);
-        ASSERT_EQ(loader_->processRequests(nullptr, context), 1u);
-        loader_->launchPrepare();
+        ASSERT_EQ(loader_->processRequests(nullptr, block_), 1u);
+        loader_->launchPrepare(nullptr, block_);
         ASSERT_EQ(hipDeviceSynchronize(), hipSuccess);
+        ASSERT_TRUE(matches(block_, Backend::HardwareTextures));
         ASSERT_EQ(hipMemcpy(&texture, context.textures + handle, sizeof(texture), hipMemcpyDeviceToHost),
                   hipSuccess);
         ASSERT_NE(texture, hipTextureObject_t{});
@@ -150,6 +152,9 @@ protected:
         }
     }
     TextureSamplingHarness harness_;
+    // The block of the last launchPrepare() of requestAndLoad(): the block of the launch that follows.
+    // A texture that a test registers after it is not in this block.
+    DeviceContextBlock block_;
 };
 
 class LegacyTextureSamplingTest : public TextureSamplingTest, public testing::WithParamInterface<bool> {};
@@ -185,7 +190,7 @@ TEST_P(LegacyTextureSamplingTest, AuthoredMipExplicitLodAndGradient) {
         inputs.push_back(input);
     }
     std::vector<SamplingResult> results;
-    ASSERT_EQ(harness_.sample(loader_->getDeviceContext(), inputs, results), hipSuccess);
+    ASSERT_EQ(harness_.sample(block_, inputs, results), hipSuccess);
     ASSERT_EQ(results.size(), inputs.size());
     hipDeviceProp_t properties{};
     ASSERT_EQ(hipGetDeviceProperties(&properties, device_), hipSuccess);
@@ -254,7 +259,7 @@ TEST_P(LegacyTextureSamplingTest, SingleLevelPointWrapPreservesSpatialPixels) {
         }
     }
     std::vector<SamplingResult> results;
-    ASSERT_EQ(harness_.sample(loader_->getDeviceContext(), inputs, results), hipSuccess);
+    ASSERT_EQ(harness_.sample(block_, inputs, results), hipSuccess);
     ASSERT_EQ(results.size(), expected.size());
     for (size_t index = 0; index < results.size(); ++index) {
         SCOPED_TRACE(::testing::Message() << "sample=" << index << " u=" << inputs[index].u << " v=" << inputs[index].v);
@@ -299,12 +304,12 @@ TEST_P(LegacyTextureSamplingTest, NativeExplicitLodMatchesLoaderWrapper) {
     for (float lod : {0.f, .25f, .5f, .75f, 1.f, 1.25f, 2.25f, 3.f})
         inputs.push_back(inputFor(handle, SamplingPath::Lod, .5f, .5f, lod));
     std::vector<SamplingResult> wrapped, direct;
-    ASSERT_EQ(harness_.sample(loader_->getDeviceContext(), inputs, wrapped), hipSuccess);
+    ASSERT_EQ(harness_.sample(block_, inputs, wrapped), hipSuccess);
     for (auto& input : inputs) {
         input.textureId = 0;
         input.path = SamplingPath::NativeLod;
     }
-    ASSERT_EQ(harness_.sample(context, inputs, direct), hipSuccess);
+    ASSERT_EQ(harness_.sample(blockWith(context), inputs, direct), hipSuccess);
     ASSERT_EQ(direct.size(), wrapped.size());
     for (size_t i = 0; i < direct.size(); ++i) {
         expectSample(direct[i], components(wrapped[i].value));
@@ -346,15 +351,17 @@ TEST_P(LegacyTextureSamplingTest, NativeMipWeightSweepDiagnostics) {
                 ASSERT_EQ(creation, hipSuccess);
                 ASSERT_EQ(hipMalloc(&native.table, sizeof(TextureObject)), hipSuccess);
                 ASSERT_EQ(hipMemcpy(native.table, &native.object, sizeof(native.object), hipMemcpyHostToDevice), hipSuccess);
-                auto context = loader_->getDeviceContext();
+                // The context of the loader, with the table of the native texture.
+                DeviceContext context = hip_demand::deviceContext(block_);
                 context.textures = native.table;
+                const DeviceContextBlock nativeBlock = blockWith(context);
                 std::vector<SamplingResult> descriptor;
-                ASSERT_EQ(harness_.sample(context, {inputFor(0, SamplingPath::NativeSamplerWords, 0, 0)},
+                ASSERT_EQ(harness_.sample(nativeBlock, {inputFor(0, SamplingPath::NativeSamplerWords, 0, 0)},
                                           descriptor), hipSuccess);
                 ASSERT_EQ(descriptor.size(), 1u);
                 std::array<uint32_t, 4> words{};
                 std::memcpy(words.data(), &descriptor[0].value, sizeof(words));
-                ASSERT_EQ(harness_.sample(context, {inputFor(0, SamplingPath::NativeImageControlWord, 0, 0)},
+                ASSERT_EQ(harness_.sample(nativeBlock, {inputFor(0, SamplingPath::NativeImageControlWord, 0, 0)},
                                           descriptor), hipSuccess);
                 ASSERT_EQ(descriptor.size(), 1u);
                 uint32_t imageWord5 = 0;
@@ -374,7 +381,7 @@ TEST_P(LegacyTextureSamplingTest, NativeMipWeightSweepDiagnostics) {
                     }
                 }
                 std::vector<SamplingResult> results;
-                ASSERT_EQ(harness_.sample(context, inputs, results), hipSuccess);
+                ASSERT_EQ(harness_.sample(nativeBlock, inputs, results), hipSuccess);
                 ASSERT_EQ(results.size(), inputs.size());
                 for (size_t i = 0; i < inputs.size(); ++i) {
                     const float lod = inputs[i].lod;
@@ -455,7 +462,7 @@ TEST_P(LegacyTextureSamplingTest, SingleLevelLinearWrapPreservesBoundaryInterpol
         }
     }
     std::vector<SamplingResult> results;
-    ASSERT_EQ(harness_.sample(loader_->getDeviceContext(), inputs, results), hipSuccess);
+    ASSERT_EQ(harness_.sample(block_, inputs, results), hipSuccess);
     ASSERT_EQ(results.size(), inputs.size());
     for (size_t index = 0; index < results.size(); ++index) {
         SCOPED_TRACE(::testing::Message() << "path=" << static_cast<int>(inputs[index].path)
@@ -614,7 +621,7 @@ TEST_P(MipFilteringTest, GeneratedByteRoundingKeepsSpatialAndMipModesIndependent
         }
     }
     std::vector<SamplingResult> results;
-    ASSERT_EQ(harness_.sample(loader_->getDeviceContext(), inputs, results), hipSuccess);
+    ASSERT_EQ(harness_.sample(block_, inputs, results), hipSuccess);
     ASSERT_EQ(results.size(), expected.size());
     for (size_t i = 0; i < results.size(); ++i) {
         SCOPED_TRACE(i);
@@ -650,7 +657,7 @@ TEST_P(MipFilteringTest, AuthoredChainSamplerStateAndReload) {
             inputs.push_back(inputFor(handle, SamplingPath::Lod, .5f, .5f, -2));
             inputs.push_back(inputFor(handle, SamplingPath::Lod, .5f, .5f, 6));
             std::vector<SamplingResult> results;
-            ASSERT_EQ(harness_.sample(loader_->getDeviceContext(), inputs, results), hipSuccess);
+            ASSERT_EQ(harness_.sample(block_, inputs, results), hipSuccess);
             ASSERT_NO_FATAL_FAILURE(checkSamples(*source, desc, inputs, results, levels));
             std::vector<unsigned int> expectedReads;
             for (unsigned int repeat = 0; repeat <= pass; ++repeat)
@@ -679,7 +686,7 @@ TEST_P(MipFilteringTest, ExplicitSelectionTransitionsAndClamps) {
         for (float fraction : {0.f, .25f, .5f - 1.f/64, .5f + 1.f/64, .75f, 1.f - 1.f/64})
             inputs.push_back(inputFor(handle, SamplingPath::Lod, .5f, .5f, level + fraction));
     std::vector<SamplingResult> results;
-    ASSERT_EQ(harness_.sample(loader_->getDeviceContext(), inputs, results), hipSuccess);
+    ASSERT_EQ(harness_.sample(block_, inputs, results), hipSuccess);
     checkSamples(*source, desc, inputs, results);
     reportKnownIssue();
 }
@@ -695,7 +702,7 @@ TEST_P(MipFilteringTest, HalfwayTiesAreCharacterizedSeparately) {
     for (unsigned int level = 0; level < 4; ++level)
         inputs.push_back(inputFor(handle, SamplingPath::Lod, .5f, .5f, level + .5f));
     std::vector<SamplingResult> results;
-    ASSERT_EQ(harness_.sample(loader_->getDeviceContext(), inputs, results), hipSuccess);
+    ASSERT_EQ(harness_.sample(block_, inputs, results), hipSuccess);
     if (desc.mipmapFilterMode == hipFilterModeLinear) {
         checkSamples(*source, desc, inputs, results);
     } else {
@@ -734,7 +741,7 @@ TEST_P(MipFilteringTest, NonconstantSpatialAndMipModesAreIndependent) {
                                    {1.03125f, .375f}, {.1875f, .375f}, {.375f, .1875f}})
                 inputs.push_back(inputFor(handle, SamplingPath::Lod, uv[0], uv[1], lod));
         std::vector<SamplingResult> results;
-        ASSERT_EQ(harness_.sample(loader_->getDeviceContext(), inputs, results), hipSuccess);
+        ASSERT_EQ(harness_.sample(block_, inputs, results), hipSuccess);
         checkSamples(*source, desc, inputs, results);
         loader_->unloadTexture(handle);
         EXPECT_EQ(loader_->getTotalTextureMemory(), 0u);
@@ -775,7 +782,7 @@ TEST_P(MipFilteringTest, IsotropicGradientsMatchOriginalLodAcrossShapesAndAxes) 
                 }
             }
             std::vector<SamplingResult> results;
-            ASSERT_EQ(harness_.sample(loader_->getDeviceContext(), inputs, results), hipSuccess);
+            ASSERT_EQ(harness_.sample(block_, inputs, results), hipSuccess);
             checkSamples(*source, desc, inputs, results);
             ASSERT_EQ(results.size(), inputs.size());
             for (size_t i = 0; i < results.size(); i += 2) {
@@ -825,7 +832,7 @@ TEST_P(MipFilteringTest, IntentionalSingleLevelIsNotMipCapabilityFallback) {
                     inputs.push_back(input);
                 }
             std::vector<SamplingResult> results;
-            ASSERT_EQ(harness_.sample(loader_->getDeviceContext(), inputs, results), hipSuccess);
+            ASSERT_EQ(harness_.sample(block_, inputs, results), hipSuccess);
             checkSamples(*source, desc, inputs, results, 1);
             loader_->unloadTexture(handle);
             EXPECT_EQ(loader_->getTotalTextureMemory(), 0u);
@@ -847,16 +854,16 @@ TEST_P(MipFilteringTest, FailedMultilevelLoadNeverPublishesAndRetryRetainsMode) 
         const auto error = fault.first == HipOperation::AllocateMipmapped ? hipErrorOutOfMemory
                                                                          : hipErrorNotSupported;
         faults_->fail(fault.first, error, fault.second);
-        loader_->launchPrepare();
+        loader_->launchPrepare(nullptr, block_);
         ASSERT_EQ(hipDeviceSynchronize(), hipSuccess);
         std::vector<SamplingResult> results;
         const auto miss = inputFor(handle, SamplingPath::Gradient, .5f, .5f, 2);
-        ASSERT_EQ(harness_.sample(loader_->getDeviceContext(), {miss}, results), hipSuccess);
+        ASSERT_EQ(harness_.sample(block_, {miss}, results), hipSuccess);
         ASSERT_EQ(results.size(), 1u);
         EXPECT_EQ(results[0].resident, 0u);
         // The pass has one texture, so the HIP error of its load throws. The text has the HIP error.
         const std::string text = thrownText<std::runtime_error>(
-            [&] { loader_->processRequests(nullptr, loader_->getDeviceContext()); });
+            [&] { loader_->processRequests(nullptr, block_); });
         EXPECT_TRUE(namesHipError(text, error)) << text;
         EXPECT_EQ(loader_->getTotalTextureMemory(), 0u);
         EXPECT_EQ(loader_->getResidentTextureCount(), 0u);
@@ -864,10 +871,10 @@ TEST_P(MipFilteringTest, FailedMultilevelLoadNeverPublishesAndRetryRetainsMode) 
         EXPECT_TRUE(std::any_of(records.begin(), records.end(), [&](const internal::HipCallRecord& record) {
             return record.operation == fault.first && record.error == error && record.injected;
         }));
-        loader_->launchPrepare();
+        loader_->launchPrepare(nullptr, block_);
         ASSERT_EQ(hipDeviceSynchronize(), hipSuccess);
         hipTextureObject_t texture{};
-        ASSERT_EQ(hipMemcpy(&texture, loader_->getDeviceContext().textures + handle, sizeof(texture),
+        ASSERT_EQ(hipMemcpy(&texture, hip_demand::deviceContext(block_).textures + handle, sizeof(texture),
                             hipMemcpyDeviceToHost), hipSuccess);
         EXPECT_EQ(texture, hipTextureObject_t{});
         ASSERT_NO_FATAL_FAILURE(requestAndLoad(source, desc, handle, texture));
@@ -875,7 +882,7 @@ TEST_P(MipFilteringTest, FailedMultilevelLoadNeverPublishesAndRetryRetainsMode) 
         ASSERT_NO_FATAL_FAILURE(verifySampler(texture, desc, 5));
         const auto input = inputFor(handle, SamplingPath::Lod, .5f, .5f,
                                     desc.mipmapFilterMode == hipFilterModePoint ? .75f : 2.f);
-        ASSERT_EQ(harness_.sample(loader_->getDeviceContext(), {input}, results), hipSuccess);
+        ASSERT_EQ(harness_.sample(block_, {input}, results), hipSuccess);
         checkSamples(*source, desc, {input}, results);
         loader_->unloadTexture(handle);
         EXPECT_EQ(loader_->getTotalTextureMemory(), 0u);
@@ -907,7 +914,7 @@ TEST_F(SamplingHarnessDeviceTest, SuccessfulCleanupAndReopen) {
             inputs.push_back(input);
         }
         std::vector<SamplingResult> results;
-        ASSERT_EQ(harness.sample(DeviceContext{}, inputs, results), hipSuccess);
+        ASSERT_EQ(harness.sample(DeviceContextBlock{}, inputs, results), hipSuccess);
         ASSERT_EQ(results.size(), inputs.size());
         for (size_t i = 0; i < results.size(); ++i) {
             SCOPED_TRACE(testing::Message() << "path=" << static_cast<int>(inputs[i].path));
@@ -917,7 +924,7 @@ TEST_F(SamplingHarnessDeviceTest, SuccessfulCleanupAndReopen) {
                 EXPECT_EQ(components(results[i].value), (std::array<float, 4>{-2, .25f, 7, .5f}));
                 continue;
             }
-            // With an empty context each id is an id that no texture has: zero and resident.
+            // An empty block holds an empty context. Each id is then an id that no texture has: zero and resident.
             EXPECT_EQ(results[i].resident, 1u);
             EXPECT_EQ(components(results[i].value), (std::array<float, 4>{0, 0, 0, 0}));
         }
@@ -938,9 +945,10 @@ TEST_F(SamplingHarnessDeviceTest, PartialSetupFailureRollsBackAndNextLaunchSucce
     EXPECT_TRUE(harness.isClosed());
     ASSERT_EQ(harness.open(module), hipSuccess);
     std::vector<SamplingResult> results;
-    ASSERT_EQ(harness.sample(DeviceContext{}, {SamplingInput{}}, results), hipSuccess);
+    ASSERT_EQ(harness.sample(DeviceContextBlock{}, {SamplingInput{}}, results), hipSuccess);
     ASSERT_EQ(results.size(), 1u);
-    // An empty context: the id is an id that no texture has, so the lookup gives zero and resident.
+    // An empty block holds an empty context: the id is an id that no texture has, so the lookup gives zero
+    // and resident.
     EXPECT_EQ(results[0].resident, 1u);
     EXPECT_EQ(components(results[0].value), (std::array<float, 4>{0, 0, 0, 0}));
     EXPECT_EQ(harness.close(), hipSuccess);
@@ -954,22 +962,23 @@ TEST_F(SamplingHarnessDeviceTest, InvalidBatchDoesNotMutateOutputAndFixtureRemai
     ASSERT_EQ(harness.open(module), hipSuccess);
     std::vector<SamplingResult> results(1);
     results[0].resident = 123;
-    EXPECT_EQ(harness.sample(DeviceContext{}, {}, results), hipErrorInvalidValue);
-    EXPECT_EQ(harness.sample(DeviceContext{}, std::vector<SamplingInput>(TextureSamplingHarness::MaxSamples + 1),
+    EXPECT_EQ(harness.sample(DeviceContextBlock{}, {}, results), hipErrorInvalidValue);
+    EXPECT_EQ(harness.sample(DeviceContextBlock{}, std::vector<SamplingInput>(TextureSamplingHarness::MaxSamples + 1),
                              results), hipErrorInvalidValue);
     ASSERT_EQ(results.size(), 1u);
     EXPECT_EQ(results[0].resident, 123u);
-    ASSERT_EQ(harness.sample(DeviceContext{}, std::vector<SamplingInput>(TextureSamplingHarness::MaxSamples),
+    ASSERT_EQ(harness.sample(DeviceContextBlock{}, std::vector<SamplingInput>(TextureSamplingHarness::MaxSamples),
                              results), hipSuccess);
     ASSERT_EQ(results.size(), TextureSamplingHarness::MaxSamples);
-    // An empty context: each id is an id that no texture has, so each lookup gives zero and resident.
+    // An empty block holds an empty context: each id is an id that no texture has, so each lookup gives zero
+    // and resident.
     // The harness fills the output with 0xff before the launch, so these values are those of the kernel.
     for (const auto& result : results) {
         EXPECT_EQ(result.resident, 1u);
         EXPECT_EQ(components(result.value), (std::array<float, 4>{0, 0, 0, 0}));
     }
     ASSERT_EQ(harness.close(), hipSuccess);
-    EXPECT_EQ(harness.sample(DeviceContext{}, {SamplingInput{}}, results), hipErrorInvalidValue);
+    EXPECT_EQ(harness.sample(DeviceContextBlock{}, {SamplingInput{}}, results), hipErrorInvalidValue);
     EXPECT_TRUE(harness.isClosed());
 }
 
@@ -988,9 +997,11 @@ TEST_F(TextureSamplingTest, OtkStyleEntryPointsMatchLegacySampling) {
     uint32_t handle = InvalidTextureId;
     hipTextureObject_t texture{};
     ASSERT_NO_FATAL_FAILURE(requestAndLoad(source, desc, handle, texture));
-    DeviceContext context{};
-    ASSERT_TRUE(loader_->launchPrepare(nullptr, context));
+    DeviceContextBlock block;
+    const DeviceContext& context = hip_demand::deviceContext(block);
+    loader_->launchPrepare(nullptr, block);
     ASSERT_EQ(hipDeviceSynchronize(), hipSuccess);
+    ASSERT_TRUE(matches(block, Backend::HardwareTextures));
 
     const std::vector<std::pair<SamplingPath, SamplingPath>> pairs{
         {SamplingPath::Implicit, SamplingPath::OtkImplicit},
@@ -1006,7 +1017,7 @@ TEST_F(TextureSamplingTest, OtkStyleEntryPointsMatchLegacySampling) {
             SamplingInput otk = legacy;
             otk.path = otkPath;
             std::vector<SamplingResult> results;
-            ASSERT_EQ(harness_.sample(context, {legacy, otk}, results), hipSuccess);
+            ASSERT_EQ(harness_.sample(block, {legacy, otk}, results), hipSuccess);
             ASSERT_EQ(results.size(), 2u);
             EXPECT_EQ(results[1].resident, 1u);
             EXPECT_EQ(components(results[1].value), components(results[0].value));
@@ -1025,11 +1036,13 @@ TEST_F(TextureSamplingTest, PagingMapOrRequestPublishesSamplerOnlyWhileResident)
     uint32_t handle = InvalidTextureId;
     hipTextureObject_t texture{};
     ASSERT_NO_FATAL_FAILURE(requestAndLoad(source, desc, handle, texture));
-    DeviceContext context = loader_->getDeviceContext();
+    // The block of the last launchPrepare() of requestAndLoad().
+    DeviceContextBlock block = block_;
+    const DeviceContext& context = hip_demand::deviceContext(block);
     ASSERT_NE(context.samplers, nullptr);
 
     std::vector<SamplingResult> results;
-    ASSERT_EQ(harness_.sample(context, {inputFor(handle, SamplingPath::PagingSampler, 0, 0),
+    ASSERT_EQ(harness_.sample(block, {inputFor(handle, SamplingPath::PagingSampler, 0, 0),
                                         inputFor(handle, SamplingPath::PagingSamplerDesc, 0, 0)},
                               results), hipSuccess);
     ASSERT_EQ(results.size(), 2u);
@@ -1045,9 +1058,10 @@ TEST_F(TextureSamplingTest, PagingMapOrRequestPublishesSamplerOnlyWhileResident)
     auto other = std::make_shared<TypedImageSource>(makeAuthoredMipSource(false));
     const uint32_t pending = loader_->createTexture(other, TextureDescriptor{});
     ASSERT_NE(pending, InvalidTextureId);
-    ASSERT_TRUE(loader_->launchPrepare(nullptr, context));
+    loader_->launchPrepare(nullptr, block);
     ASSERT_EQ(hipDeviceSynchronize(), hipSuccess);
-    ASSERT_EQ(harness_.sample(context, {inputFor(pending, SamplingPath::PagingSampler, 0, 0),
+    ASSERT_TRUE(matches(block, Backend::HardwareTextures));
+    ASSERT_EQ(harness_.sample(block, {inputFor(pending, SamplingPath::PagingSampler, 0, 0),
                                         inputFor(context.maxTextures, SamplingPath::PagingSampler, 0, 0)},
                               results), hipSuccess);
     ASSERT_EQ(results.size(), 2u);
@@ -1060,9 +1074,10 @@ TEST_F(TextureSamplingTest, PagingMapOrRequestPublishesSamplerOnlyWhileResident)
 
     // Unloading retires the published sampler with the texture.
     loader_->unloadTextureTiles(handle);
-    ASSERT_TRUE(loader_->launchPrepare(nullptr, context));
+    loader_->launchPrepare(nullptr, block);
     ASSERT_EQ(hipDeviceSynchronize(), hipSuccess);
-    ASSERT_EQ(harness_.sample(context, {inputFor(handle, SamplingPath::PagingSampler, 0, 0),
+    ASSERT_TRUE(matches(block, Backend::HardwareTextures));
+    ASSERT_EQ(harness_.sample(block, {inputFor(handle, SamplingPath::PagingSampler, 0, 0),
                                         inputFor(handle, SamplingPath::OtkGradient, .5f, .5f)},
                               results), hipSuccess);
     ASSERT_EQ(results.size(), 2u);
@@ -1166,9 +1181,11 @@ std::shared_ptr<TypedImageSource> makeUniformSource() {
 TEST_F(TextureSamplingTest, IdThatNoTextureHasReadsAsZeroAndResident) {
     const auto expectZeroAndResident = [&](const char* state, uint32_t registered) {
         SCOPED_TRACE(state);
-        DeviceContext context{};
-        ASSERT_TRUE(loader_->launchPrepare(nullptr, context));
+        DeviceContextBlock block;
+        const DeviceContext& context = hip_demand::deviceContext(block);
+        loader_->launchPrepare(nullptr, block);
         ASSERT_EQ(hipDeviceSynchronize(), hipSuccess);
+        ASSERT_TRUE(matches(block, Backend::HardwareTextures));
         ASSERT_EQ(context.maxTextures, registered);
         ASSERT_NO_FATAL_FAILURE(writeRequestCanary(context));
         std::vector<SamplingInput> inputs;
@@ -1177,7 +1194,7 @@ TEST_F(TextureSamplingTest, IdThatNoTextureHasReadsAsZeroAndResident) {
             for (SamplingPath path : LookupPaths)
                 inputs.push_back(lookupInput(id, path));
         std::vector<SamplingResult> results;
-        ASSERT_EQ(harness_.sample(context, inputs, results), hipSuccess);
+        ASSERT_EQ(harness_.sample(block, inputs, results), hipSuccess);
         ASSERT_EQ(results.size(), inputs.size());
         for (size_t i = 0; i < results.size(); ++i) {
             SCOPED_TRACE(testing::Message() << "id=" << inputs[i].textureId
@@ -1186,7 +1203,7 @@ TEST_F(TextureSamplingTest, IdThatNoTextureHasReadsAsZeroAndResident) {
             EXPECT_EQ(components(results[i].value), (std::array<float, 4>{0, 0, 0, 0}));
         }
         ASSERT_NO_FATAL_FAILURE(expectNoRequest(context));
-        EXPECT_EQ(loader_->processRequests(nullptr, context), 0u);
+        EXPECT_EQ(loader_->processRequests(nullptr, block), 0u);
     };
 
     ASSERT_NO_FATAL_FAILURE(expectZeroAndResident("no texture", 0));
@@ -1210,40 +1227,53 @@ TEST_F(TextureSamplingTest, IdThatNoTextureHasReadsAsZeroAndResident) {
     ASSERT_NO_FATAL_FAILURE(expectZeroAndResident("one resident texture", 1));
 }
 
-// The limit of a context is that of the call that gave it. A context of before a registration does not have the
-// new id: the caller gets the context again. The new id needs no launchPrepare() to be requested.
+// The limit of a context is that of the launchPrepare() that filled its block. A block of before a registration
+// does not have the new id: a lookup with that id returns zero and says "resident", and records no request. The
+// block of the next launchPrepare() has the id.
 TEST_F(TextureSamplingTest, ContextOfBeforeARegistrationDoesNotHaveTheNewId) {
-    DeviceContext before{};
-    ASSERT_TRUE(loader_->launchPrepare(nullptr, before));
+    DeviceContextBlock before;
+    loader_->launchPrepare(nullptr, before);
     ASSERT_EQ(hipDeviceSynchronize(), hipSuccess);
+    ASSERT_TRUE(matches(before, Backend::HardwareTextures));
+    const DeviceContext& contextBefore = hip_demand::deviceContext(before);
     TextureDescriptor desc;
     const uint32_t handle = loader_->createTexture(makeUniformSource(), desc);
     ASSERT_NE(handle, InvalidTextureId);
-    ASSERT_EQ(before.maxTextures, handle);
-    ASSERT_NO_FATAL_FAILURE(writeRequestCanary(before));
+    ASSERT_EQ(contextBefore.maxTextures, handle);
+    ASSERT_NO_FATAL_FAILURE(writeRequestCanary(contextBefore));
     const std::vector<SamplingInput> inputs{lookupInput(handle, SamplingPath::Cubic)};
     std::vector<SamplingResult> results;
     ASSERT_EQ(harness_.sample(before, inputs, results), hipSuccess);
     ASSERT_EQ(results.size(), 1u);
     EXPECT_EQ(results[0].resident, 1u);
     EXPECT_EQ(components(results[0].value), (std::array<float, 4>{0, 0, 0, 0}));
-    ASSERT_NO_FATAL_FAILURE(expectNoRequest(before));
+    ASSERT_NO_FATAL_FAILURE(expectNoRequest(contextBefore));
 
-    const DeviceContext now = loader_->getDeviceContext();
-    ASSERT_EQ(now.maxTextures, handle + 1);
+    // The next launchPrepare() writes the number of registered textures into the block that it fills. The
+    // loader does not change a block that it filled before.
+    DeviceContextBlock now;
+    loader_->launchPrepare(nullptr, now);
+    ASSERT_EQ(hipDeviceSynchronize(), hipSuccess);
+    ASSERT_TRUE(matches(now, Backend::HardwareTextures));
+    const DeviceContext& contextNow = hip_demand::deviceContext(now);
+    ASSERT_EQ(contextNow.maxTextures, handle + 1);
+    ASSERT_EQ(contextBefore.maxTextures, handle);
+    ASSERT_NO_FATAL_FAILURE(expectNoRequest(contextNow));
+
     ASSERT_EQ(harness_.sample(now, inputs, results), hipSuccess);
     ASSERT_EQ(results.size(), 1u);
     EXPECT_EQ(results[0].resident, 0u);
     EXPECT_EQ(components(results[0].value), CallerDefault);
     RequestState state;
-    ASSERT_NO_FATAL_FAILURE(readRequestState(now, state));
+    ASSERT_NO_FATAL_FAILURE(readRequestState(contextNow, state));
     EXPECT_EQ(state.count, 1u);
     EXPECT_EQ(state.requests[0], handle);
     EXPECT_EQ(loader_->processRequests(nullptr, now), 1u);
 }
 
-// A loader that failed, and Arnold with no loader, give an empty context. Each id is then an id that no texture
-// has. The pointers of the context are null, so a lookup must return before it reads through one of them.
+// A client with no loader has an empty block, and Arnold with no loader has one. Its context is empty. Each id
+// is then an id that no texture has. The pointers of the context are null, so a lookup must return before it
+// reads through one of them.
 TEST_F(TextureSamplingTest, EmptyContextReadsAsZeroAndResident) {
     std::vector<SamplingInput> inputs;
     for (uint32_t id : {0u, 1u, 63u, 4096u, InvalidTextureId - 1, InvalidTextureId})
@@ -1254,7 +1284,7 @@ TEST_F(TextureSamplingTest, EmptyContextReadsAsZeroAndResident) {
     for (uint32_t id : {0u, InvalidTextureId})
         inputs.push_back(lookupInput(id, SamplingPath::PagingAddress));
     std::vector<SamplingResult> results;
-    ASSERT_EQ(harness_.sample(DeviceContext{}, inputs, results), hipSuccess);
+    ASSERT_EQ(harness_.sample(DeviceContextBlock{}, inputs, results), hipSuccess);
     ASSERT_EQ(results.size(), inputs.size());
     for (size_t i = 0; i < results.size(); ++i) {
         SCOPED_TRACE(testing::Message() << "id=" << inputs[i].textureId
@@ -1277,15 +1307,17 @@ TEST_F(TextureSamplingTest, RegisteredTextureGivesTheDefaultColorUntilItIsReside
     const uint32_t handle = loader_->createTexture(source, desc);
     ASSERT_NE(handle, InvalidTextureId);
 
-    DeviceContext context{};
+    DeviceContextBlock block;
+    const DeviceContext& context = hip_demand::deviceContext(block);
     std::vector<SamplingResult> results;
     for (SamplingPath path : LookupPaths) {
         SCOPED_TRACE(testing::Message() << "path=" << static_cast<int>(path));
         // launchPrepare() sets the number of requests to 0.
-        ASSERT_TRUE(loader_->launchPrepare(nullptr, context));
+        loader_->launchPrepare(nullptr, block);
         ASSERT_EQ(hipDeviceSynchronize(), hipSuccess);
+        ASSERT_TRUE(matches(block, Backend::HardwareTextures));
         ASSERT_NO_FATAL_FAILURE(writeRequestCanary(context));
-        ASSERT_EQ(harness_.sample(context, {lookupInput(handle, path)}, results), hipSuccess);
+        ASSERT_EQ(harness_.sample(block, {lookupInput(handle, path)}, results), hipSuccess);
         ASSERT_EQ(results.size(), 1u);
         EXPECT_EQ(results[0].resident, 0u);
         // The templates have no default color of the caller: they return the color of the OptiX Toolkit.
@@ -1301,10 +1333,11 @@ TEST_F(TextureSamplingTest, RegisteredTextureGivesTheDefaultColorUntilItIsReside
     }
 
     // In one launch with ids that no texture has: the request of the registered texture is the only one.
-    ASSERT_TRUE(loader_->launchPrepare(nullptr, context));
+    loader_->launchPrepare(nullptr, block);
     ASSERT_EQ(hipDeviceSynchronize(), hipSuccess);
+    ASSERT_TRUE(matches(block, Backend::HardwareTextures));
     ASSERT_NO_FATAL_FAILURE(writeRequestCanary(context));
-    ASSERT_EQ(harness_.sample(context, {lookupInput(handle, SamplingPath::Cubic),
+    ASSERT_EQ(harness_.sample(block, {lookupInput(handle, SamplingPath::Cubic),
                                         lookupInput(handle + 1, SamplingPath::Cubic),
                                         lookupInput(InvalidTextureId, SamplingPath::LinearMip)},
                               results), hipSuccess);
@@ -1321,14 +1354,15 @@ TEST_F(TextureSamplingTest, RegisteredTextureGivesTheDefaultColorUntilItIsReside
     EXPECT_EQ(state.requests[0], handle);
     EXPECT_EQ(state.requests[1], RequestCanary[1]);
 
-    ASSERT_EQ(loader_->processRequests(nullptr, context), 1u);
-    ASSERT_TRUE(loader_->launchPrepare(nullptr, context));
+    ASSERT_EQ(loader_->processRequests(nullptr, block), 1u);
+    loader_->launchPrepare(nullptr, block);
     ASSERT_EQ(hipDeviceSynchronize(), hipSuccess);
+    ASSERT_TRUE(matches(block, Backend::HardwareTextures));
     ASSERT_NO_FATAL_FAILURE(writeRequestCanary(context));
     std::vector<SamplingInput> inputs;
     for (SamplingPath path : LookupPaths)
         inputs.push_back(lookupInput(handle, path));
-    ASSERT_EQ(harness_.sample(context, inputs, results), hipSuccess);
+    ASSERT_EQ(harness_.sample(block, inputs, results), hipSuccess);
     ASSERT_EQ(results.size(), inputs.size());
     for (size_t i = 0; i < results.size(); ++i) {
         SCOPED_TRACE(testing::Message() << "path=" << static_cast<int>(inputs[i].path));
@@ -1345,9 +1379,11 @@ TEST_F(TextureSamplingTest, PagingMapOrRequestKeepsItsAnswerForAnIdThatNoTexture
     uint32_t handle = InvalidTextureId;
     hipTextureObject_t texture{};
     ASSERT_NO_FATAL_FAILURE(requestAndLoad(source, desc, handle, texture));
-    DeviceContext context{};
-    ASSERT_TRUE(loader_->launchPrepare(nullptr, context));
+    DeviceContextBlock block;
+    const DeviceContext& context = hip_demand::deviceContext(block);
+    loader_->launchPrepare(nullptr, block);
     ASSERT_EQ(hipDeviceSynchronize(), hipSuccess);
+    ASSERT_TRUE(matches(block, Backend::HardwareTextures));
     ASSERT_EQ(context.maxTextures, 1u);
     ASSERT_NO_FATAL_FAILURE(writeRequestCanary(context));
 
@@ -1356,7 +1392,7 @@ TEST_F(TextureSamplingTest, PagingMapOrRequestKeepsItsAnswerForAnIdThatNoTexture
         inputs.push_back(lookupInput(id, SamplingPath::PagingAddress));
     inputs.push_back(lookupInput(1, SamplingPath::PagingSampler));
     std::vector<SamplingResult> results;
-    ASSERT_EQ(harness_.sample(context, inputs, results), hipSuccess);
+    ASSERT_EQ(harness_.sample(block, inputs, results), hipSuccess);
     ASSERT_EQ(results.size(), inputs.size());
     // A resident texture: the address of its sampler record.
     EXPECT_EQ(results[0].resident, 1u);
@@ -1375,11 +1411,12 @@ TEST_F(TextureSamplingTest, PagingMapOrRequestKeepsItsAnswerForAnIdThatNoTexture
     const uint32_t pending = loader_->createTexture(makeUniformSource(), desc);
     ASSERT_NE(pending, InvalidTextureId);
     ASSERT_EQ(pending, 1u);
-    ASSERT_TRUE(loader_->launchPrepare(nullptr, context));
+    loader_->launchPrepare(nullptr, block);
     ASSERT_EQ(hipDeviceSynchronize(), hipSuccess);
+    ASSERT_TRUE(matches(block, Backend::HardwareTextures));
     ASSERT_EQ(context.maxTextures, 2u);
     ASSERT_NO_FATAL_FAILURE(writeRequestCanary(context));
-    ASSERT_EQ(harness_.sample(context, {lookupInput(pending, SamplingPath::PagingAddress),
+    ASSERT_EQ(harness_.sample(block, {lookupInput(pending, SamplingPath::PagingAddress),
                                         lookupInput(2, SamplingPath::PagingAddress)},
                               results), hipSuccess);
     ASSERT_EQ(results.size(), 2u);
@@ -1395,16 +1432,17 @@ TEST_F(TextureSamplingTest, PagingMapOrRequestKeepsItsAnswerForAnIdThatNoTexture
     EXPECT_EQ(state.requests[1], RequestCanary[1]);
 }
 
-// A client with the block: launchPrepare(stream, block), a kernel that takes the typed context out of the
-// block, and processRequests(stream, block). Each lookup through the block gives the answer of the same
-// lookup through the typed context: the same texels, the same "resident", and the requests of the launch.
+// The two ways of a client to give the context of a launch to its kernel. The kernel takes the block, and takes
+// the typed context out of it on the device: each other test of this file does that. Or the host takes the typed
+// context out of the block, and the kernel takes that type. Each lookup gives the same answer in both ways: the
+// same texels, the same "resident", and the requests of the launch.
 TEST_F(TextureSamplingTest, LookupsThroughTheBlockMatchTheTypedContext) {
-    TextureSamplingHarness blockHarness;
-    ASSERT_EQ(blockHarness.openBlockKernel(samplingModulePath()), hipSuccess);
+    TextureSamplingHarness typedHarness;
+    ASSERT_EQ(typedHarness.openTypedKernel(samplingModulePath()), hipSuccess);
     std::vector<SamplingResult> results;
     // Each harness gives its kernel only the type that the kernel takes.
-    EXPECT_EQ(blockHarness.sample(DeviceContext{}, {SamplingInput{}}, results), hipErrorInvalidValue);
-    EXPECT_EQ(harness_.sample(DeviceContextBlock{}, {SamplingInput{}}, results), hipErrorInvalidValue);
+    EXPECT_EQ(harness_.sample(DeviceContext{}, {SamplingInput{}}, results), hipErrorInvalidValue);
+    EXPECT_EQ(typedHarness.sample(DeviceContextBlock{}, {SamplingInput{}}, results), hipErrorInvalidValue);
 
     // Texture 0: 4 x 4 texels that all differ, one level, point filter. Texture 1: 4 levels of one color
     // each, linear filters.
@@ -1450,7 +1488,7 @@ TEST_F(TextureSamplingTest, LookupsThroughTheBlockMatchTheTypedContext) {
     loader_->launchPrepare(nullptr, block);
     ASSERT_EQ(hipDeviceSynchronize(), hipSuccess);
     ASSERT_TRUE(matches(block, Backend::HardwareTextures));
-    ASSERT_EQ(blockHarness.sample(block, inputs, results), hipSuccess);
+    ASSERT_EQ(harness_.sample(block, inputs, results), hipSuccess);
     ASSERT_EQ(results.size(), inputs.size());
     for (size_t i = 0; i < results.size(); ++i) {
         SCOPED_TRACE(testing::Message() << "input=" << i << " path=" << static_cast<int>(inputs[i].path));
@@ -1473,14 +1511,14 @@ TEST_F(TextureSamplingTest, LookupsThroughTheBlockMatchTheTypedContext) {
     // The loader reads the requests through the block, and loads both textures.
     ASSERT_EQ(loader_->processRequests(nullptr, block), 2u);
 
-    // The second launch: the block kernel, and the kernel of today with the typed context of the same
-    // launchPrepare().
+    // The second launch: the block kernel, and the typed kernel with the context that the host takes out of
+    // the block of the same launchPrepare().
     loader_->launchPrepare(nullptr, block);
     ASSERT_EQ(hipDeviceSynchronize(), hipSuccess);
     ASSERT_TRUE(matches(block, Backend::HardwareTextures));
     std::vector<SamplingResult> typedResults;
-    ASSERT_EQ(blockHarness.sample(block, inputs, results), hipSuccess);
-    ASSERT_EQ(harness_.sample(hip_demand::deviceContext(block), inputs, typedResults), hipSuccess);
+    ASSERT_EQ(harness_.sample(block, inputs, results), hipSuccess);
+    ASSERT_EQ(typedHarness.sample(hip_demand::deviceContext(block), inputs, typedResults), hipSuccess);
     ASSERT_EQ(results.size(), inputs.size());
     ASSERT_EQ(typedResults.size(), inputs.size());
     for (size_t i = 0; i < results.size(); ++i) {
@@ -1559,7 +1597,7 @@ TEST_F(TextureSamplingTest, CubicSamplingMatchesBSplineReference) {
         }
     }
     std::vector<SamplingResult> results;
-    ASSERT_EQ(harness_.sample(loader_->getDeviceContext(), inputs, results), hipSuccess);
+    ASSERT_EQ(harness_.sample(block_, inputs, results), hipSuccess);
     ASSERT_EQ(results.size(), inputs.size());
     // The bilinear fetches use 8-bit weights
     const float tolerance = 1.f / 64;
@@ -1600,7 +1638,7 @@ TEST_F(TextureSamplingTest, LinearMipBlendIsLinearInTheFractionalLod) {
         }
     }
     std::vector<SamplingResult> results;
-    ASSERT_EQ(harness_.sample(loader_->getDeviceContext(), inputs, results), hipSuccess);
+    ASSERT_EQ(harness_.sample(block_, inputs, results), hipSuccess);
     ASSERT_EQ(results.size(), inputs.size());
     // The level colors differ by up to 10, so allow for the float precision of the LOD
     for (size_t index = 0; index < results.size(); ++index) {
@@ -1665,7 +1703,7 @@ TEST_F(TextureSamplingTest, LinearMipAveragesAnisotropicTapsAlongTheMajorAxis) {
     inputs.push_back(withoutMips);
 
     std::vector<SamplingResult> results;
-    ASSERT_EQ(harness_.sample(loader_->getDeviceContext(), inputs, results), hipSuccess);
+    ASSERT_EQ(harness_.sample(block_, inputs, results), hipSuccess);
     ASSERT_EQ(results.size(), inputs.size());
     const float tolerance = 1.f / 64;
     expectSample(results[0], {.5f, .5f, .5f, .5f}, {tolerance, tolerance, tolerance, tolerance});
@@ -1715,16 +1753,18 @@ TEST_F(TextureSamplingTest, SamplerRecordHasTheMaxAnisotropyOfTheDescriptor) {
         ASSERT_EQ(hipGetTextureObjectTextureDesc(&returned, texture), hipSuccess);
         EXPECT_EQ(returned.maxAnisotropy, 0u);
     }
-    DeviceContext context{};
-    ASSERT_TRUE(loader_->launchPrepare(nullptr, context));
+    DeviceContextBlock block;
+    const DeviceContext& context = hip_demand::deviceContext(block);
+    loader_->launchPrepare(nullptr, block);
     ASSERT_EQ(hipDeviceSynchronize(), hipSuccess);
+    ASSERT_TRUE(matches(block, Backend::HardwareTextures));
 
     // The record: a kernel reads it, and the host reads the table of the context.
     std::vector<SamplingInput> inputs;
     for (uint32_t handle : handles)
         inputs.push_back(inputFor(handle, SamplingPath::PagingSamplerDesc, 0, 0));
     std::vector<SamplingResult> results;
-    ASSERT_EQ(harness_.sample(context, inputs, results), hipSuccess);
+    ASSERT_EQ(harness_.sample(block, inputs, results), hipSuccess);
     ASSERT_EQ(results.size(), handles.size());
     TextureSampler first{};
     for (size_t i = 0; i < handles.size(); ++i) {
@@ -1782,7 +1822,7 @@ TEST_F(TextureSamplingTest, SamplerRecordHasTheMaxAnisotropyOfTheDescriptor) {
             }
         }
         ASSERT_LE(inputs.size(), size_t{TextureSamplingHarness::MaxSamples});
-        ASSERT_EQ(harness_.sample(context, inputs, lookups.emplace_back()), hipSuccess);
+        ASSERT_EQ(harness_.sample(block, inputs, lookups.emplace_back()), hipSuccess);
         ASSERT_EQ(lookups.back().size(), inputs.size());
     }
     bool anyTexel = false;
@@ -1823,7 +1863,7 @@ TEST_F(SamplingHarnessDeviceTest, GetMipLevelMatchesOptixToolkitFootprint) {
         inputs.push_back(input);
     }
     std::vector<SamplingResult> results;
-    ASSERT_EQ(harness.sample(DeviceContext{}, inputs, results), hipSuccess);
+    ASSERT_EQ(harness.sample(DeviceContextBlock{}, inputs, results), hipSuccess);
     ASSERT_EQ(results.size(), std::size(cases));
     for (size_t i = 0; i < std::size(cases); ++i)
         EXPECT_NEAR(results[i].value.x, cases[i].expected, 1e-5f) << "case=" << i;

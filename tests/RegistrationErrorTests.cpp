@@ -95,36 +95,48 @@ std::shared_ptr<RegistrationSource> sourceWithLevels(bool mipmapped) {
     return source;
 }
 
-// Writes the requests on the device, as the lookups of a launch record them, and returns the context of that launch.
-void recordRequests(DemandTextureLoader& loader, const std::vector<uint32_t>& ids, DeviceContext& context) {
-    loader.launchPrepare();
-    context = loader.getDeviceContext();
+// Prepares a launch, and writes the requests on the device as the lookups of that launch record them. The block
+// is that of the launch.
+void recordRequests(DemandTextureLoader& loader, const std::vector<uint32_t>& ids, DeviceContextBlock& block) {
+    loader.launchPrepare(nullptr, block);
+    ASSERT_TRUE(matches(block, Backend::HardwareTextures));
+    const DeviceContext& context = deviceContext(block);
     const uint32_t count = static_cast<uint32_t>(ids.size());
     ASSERT_LE(count, context.maxRequests);
     ASSERT_EQ(hipMemcpy(context.requests, ids.data(), ids.size() * sizeof(uint32_t), hipMemcpyHostToDevice), hipSuccess);
     ASSERT_EQ(hipMemcpy(context.requestCount, &count, sizeof(count), hipMemcpyHostToDevice), hipSuccess);
 }
 
+// One launch with these requests, its request pass, and the launchPrepare() of the next launch. The block is
+// then that of the next launch.
+void request(DemandTextureLoader& loader, const std::vector<uint32_t>& ids, size_t expected, DeviceContextBlock& block) {
+    ASSERT_NO_FATAL_FAILURE(recordRequests(loader, ids, block));
+    ASSERT_EQ(loader.processRequests(nullptr, block), expected);
+    loader.launchPrepare(nullptr, block);
+    ASSERT_EQ(hipDeviceSynchronize(), hipSuccess);
+}
+
 void request(DemandTextureLoader& loader, const std::vector<uint32_t>& ids, size_t expected) {
-    DeviceContext context{};
-    ASSERT_NO_FATAL_FAILURE(recordRequests(loader, ids, context));
-    ASSERT_EQ(loader.processRequests(nullptr, context), expected);
-    loader.launchPrepare();
+    DeviceContextBlock block;
+    request(loader, ids, expected, block);
+}
+
+// A request pass that must throw std::runtime_error. Gives the text of the exception, and the block of the
+// next launch.
+void requestThrows(DemandTextureLoader& loader, const std::vector<uint32_t>& ids, std::string& text,
+                   DeviceContextBlock& block) {
+    ASSERT_NO_FATAL_FAILURE(recordRequests(loader, ids, block));
+    text = thrownText<std::runtime_error>([&] { loader.processRequests(nullptr, block); });
+    loader.launchPrepare(nullptr, block);
     ASSERT_EQ(hipDeviceSynchronize(), hipSuccess);
 }
 
-// A request pass that must throw std::runtime_error. Gives the text of the exception.
-void requestThrows(DemandTextureLoader& loader, const std::vector<uint32_t>& ids, std::string& text) {
-    DeviceContext context{};
-    ASSERT_NO_FATAL_FAILURE(recordRequests(loader, ids, context));
-    text = thrownText<std::runtime_error>([&] { loader.processRequests(nullptr, context); });
-    loader.launchPrepare();
-    ASSERT_EQ(hipDeviceSynchronize(), hipSuccess);
-}
-
-hipTextureObject_t textureObject(DemandTextureLoader& loader, uint32_t id) {
+// The texture object of an id in the table of the device, read through a block of the loader. The call makes
+// no launchPrepare(): the table has what the last launchPrepare() of the loader uploaded.
+hipTextureObject_t textureObject(const DeviceContextBlock& block, uint32_t id) {
     hipTextureObject_t object = 0;
-    EXPECT_EQ(hipMemcpy(&object, loader.getDeviceContext().textures + id, sizeof(object), hipMemcpyDeviceToHost), hipSuccess);
+    EXPECT_TRUE(matches(block, Backend::HardwareTextures));
+    EXPECT_EQ(hipMemcpy(&object, deviceContext(block).textures + id, sizeof(object), hipMemcpyDeviceToHost), hipSuccess);
     return object;
 }
 
@@ -188,7 +200,7 @@ TEST_P(RegistrationCapacity, ExhaustionAndDeduplicationPreserveZero) {
                                              loader.createTexture(sources.front(), singleLevel()));
         EXPECT_EQ(reused, 0u);
     }
-    EXPECT_EQ(loader.getDeviceContext().maxTextures, capacity);
+    EXPECT_EQ(preparedContext(loader).maxTextures, capacity);
     EXPECT_EQ(loader.getResidentTextureCount(), 0u);
     EXPECT_EQ(loader.getTotalTextureMemory(), 0u);
 }
@@ -287,13 +299,14 @@ TEST_F(RegistrationErrors, TheHardwareLoaderIgnoresTheVmmOptions) {
         const uint32_t b = loader.createTexture(std::make_shared<RegistrationSource>(), singleLevel());
         // No lookup before the first launch finds a resident texture: nothing was preloaded.
         EXPECT_EQ(loader.getResidentTextureCount(), 0u);
-        request(loader, {a}, 1);
-        request(loader, {b}, 1);
+        DeviceContextBlock block;
+        request(loader, {a}, 1, block);
+        request(loader, {b}, 1, block);
         // The load of b evicted a.
         EXPECT_EQ(loader.getResidentTextureCount(), 1u);
         EXPECT_EQ(loader.getTotalTextureMemory(), 16u);
-        EXPECT_EQ(textureObject(loader, a), hipTextureObject_t{});
-        EXPECT_NE(textureObject(loader, b), hipTextureObject_t{});
+        EXPECT_EQ(textureObject(block, a), hipTextureObject_t{});
+        EXPECT_NE(textureObject(block, b), hipTextureObject_t{});
     }
 }
 
@@ -349,7 +362,7 @@ TEST_F(RegistrationErrors, InvalidDataMetadataAndDescriptorsDoNotConsumeCapacity
         EXPECT_THROW(loader.createTextureFromMemory(pixel, 1, 1, 4, desc), std::invalid_argument);
     }
     // No call above used the one id of this loader.
-    EXPECT_EQ(loader.getDeviceContext().maxTextures, 0u);
+    EXPECT_EQ(preparedContext(loader).maxTextures, 0u);
     EXPECT_EQ(loader.createTextureFromMemory(pixel, 1, 1, 4), 0u);
 }
 
@@ -413,11 +426,11 @@ TEST_F(RegistrationErrors, WrongDescriptorIsRefusedFirstAndUsesNoId) {
     // No refused call made a HIP call or came to a step of the registration.
     EXPECT_EQ(faults.state->records().size(), hipCalls);
     // No refused call used an id or a place of maxTextures: the loader has its two ids, 0 and 1.
-    EXPECT_EQ(loader.getDeviceContext().maxTextures, 0u);
+    EXPECT_EQ(preparedContext(loader).maxTextures, 0u);
     EXPECT_EQ(loader.createTexture(std::make_shared<RegistrationSource>(), singleLevel()), 0u);
     EXPECT_EQ(loader.createTextureFromMemory(pixel, 1, 1, 4), 1u);
     EXPECT_THROW(loader.createTextureFromMemory(pixel, 1, 1, 4), std::runtime_error);
-    EXPECT_EQ(loader.getDeviceContext().maxTextures, 2u);
+    EXPECT_EQ(preparedContext(loader).maxTextures, 2u);
 }
 
 // Each value that HIP names, and the two ends of maxAnisotropy, are accepted.
@@ -474,7 +487,7 @@ TEST_F(RegistrationErrors, SourceExceptionsAndClosedSourcesRollBack) {
     EXPECT_THROW(loader.createTexture(source), std::runtime_error);
     source->failOpen = false;
     // No call above used the one id of this loader, and none left the source or its hash in a map.
-    EXPECT_EQ(loader.getDeviceContext().maxTextures, 0u);
+    EXPECT_EQ(preparedContext(loader).maxTextures, 0u);
     EXPECT_EQ(loader.createTexture(source), 0u);
     EXPECT_EQ(source->reads, 0u);
 }
@@ -555,10 +568,14 @@ TEST_F(RegistrationErrors, InvalidIdOperationsPreserveResidentAndColdZero) {
     const uint32_t zero = loader.createTexture(source, singleLevel());
     ASSERT_EQ(zero, 0u);
     EXPECT_THROW(loader.createTexture(std::make_shared<RegistrationSource>()), std::runtime_error);
+    // The block of a launch. The test reads the texture table of the device through it.
+    DeviceContextBlock block;
+    loader.launchPrepare(nullptr, block);
+    ASSERT_EQ(hipDeviceSynchronize(), hipSuccess);
     LoaderLogCapture log;
     for (bool resident : {false, true}) {
-        if (resident) request(loader, {zero}, 1);
-        const auto object = textureObject(loader, 0);
+        if (resident) request(loader, {zero}, 1, block);
+        const auto object = textureObject(block, 0);
         const auto memory = loader.getTotalTextureMemory();
         // The hook records each HIP call of an unload.
         const size_t hipCalls = faults.state->records().size();
@@ -567,8 +584,8 @@ TEST_F(RegistrationErrors, InvalidIdOperationsPreserveResidentAndColdZero) {
             EXPECT_NO_THROW(loader.updateEvictionPriority(id, EvictionPriority::KeepResident));
         }
         EXPECT_EQ(faults.state->records().size(), hipCalls);
-        request(loader, {InvalidTextureId, 1u, UINT32_MAX - 1}, 0);
-        EXPECT_EQ(textureObject(loader, 0), object);
+        request(loader, {InvalidTextureId, 1u, UINT32_MAX - 1}, 0, block);
+        EXPECT_EQ(textureObject(block, 0), object);
         EXPECT_EQ(loader.getResidentTextureCount(), resident ? 1u : 0u);
         EXPECT_EQ(loader.getTotalTextureMemory(), memory);
         EXPECT_EQ(source->reads, resident ? 1u : 0u);
@@ -604,9 +621,11 @@ TEST_F(RegistrationErrors, FailedRegistrationsNeverSampleOrRequestTextureZeroOnD
     ASSERT_EQ(harness.open(samplingModulePath()), hipSuccess);
     for (bool resident : {false, true}) {
         if (resident) request(loader, {zero}, 1);
-        loader.launchPrepare();
+        DeviceContextBlock block;
+        loader.launchPrepare(nullptr, block);
         ASSERT_EQ(hipDeviceSynchronize(), hipSuccess);
-        const auto context = loader.getDeviceContext();
+        ASSERT_TRUE(matches(block, Backend::HardwareTextures));
+        const DeviceContext& context = deviceContext(block);
         const std::array<uint32_t, 8> canary{17, 18, 19, 20, 21, 22, 23, 24};
         ASSERT_EQ(hipMemcpy(context.requests, canary.data(), sizeof(canary), hipMemcpyHostToDevice), hipSuccess);
         std::vector<SamplingInput> inputs;
@@ -628,7 +647,7 @@ TEST_F(RegistrationErrors, FailedRegistrationsNeverSampleOrRequestTextureZeroOnD
             }
         }
         std::vector<SamplingResult> results;
-        ASSERT_EQ(harness.sample(context, inputs, results), hipSuccess);
+        ASSERT_EQ(harness.sample(block, inputs, results), hipSuccess);
         ASSERT_EQ(results.size(), inputs.size());
         for (size_t i = 0; i < results.size(); ++i) {
             SCOPED_TRACE(testing::Message() << "path=" << static_cast<int>(inputs[i].path));
@@ -666,7 +685,7 @@ TEST_F(RegistrationErrors, FailedRegistrationsNeverSampleOrRequestTextureZeroOnD
                 input.path = path;
                 inputs.push_back(input);
             }
-            ASSERT_EQ(harness.sample(context, inputs, results), hipSuccess);
+            ASSERT_EQ(harness.sample(block, inputs, results), hipSuccess);
             for (const auto& result : results) {
                 EXPECT_EQ(result.resident, 1u);
                 EXPECT_NEAR(result.value.x, 63.f / 255, 1e-6f);
@@ -678,39 +697,43 @@ TEST_F(RegistrationErrors, FailedRegistrationsNeverSampleOrRequestTextureZeroOnD
     }
 }
 
+// The limit of the ids in the context of a block is the number of registered textures at the launchPrepare()
+// that filled the block.
 TEST_F(RegistrationErrors, DeviceContextLimitIsTheNumberOfRegisteredTextures) {
     DemandTextureLoader loader(smallOptions(3));
-    EXPECT_EQ(loader.getDeviceContext().maxTextures, 0u);
-    DeviceContext prepared{};
-    ASSERT_TRUE(loader.launchPrepare(nullptr, prepared));
-    EXPECT_EQ(prepared.maxTextures, 0u);
+    DeviceContextBlock first;
+    loader.launchPrepare(nullptr, first);
+    ASSERT_TRUE(matches(first, Backend::HardwareTextures));
+    EXPECT_EQ(deviceContext(first).maxTextures, 0u);
 
-    // The limit follows a registration with no launchPrepare().
+    // The block of the next launchPrepare() has each registration of before. The loader does not change a block
+    // that it filled before: the first block keeps its limit.
     const std::array<unsigned char, 4> pixel{63, 127, 191, 255};
     const auto source = std::make_shared<RegistrationSource>();
     ASSERT_EQ(loader.createTextureFromMemory(pixel.data(), 1, 1, 4, singleLevel()), 0u);
-    EXPECT_EQ(loader.getDeviceContext().maxTextures, 1u);
+    EXPECT_EQ(preparedContext(loader).maxTextures, 1u);
     ASSERT_EQ(loader.createTexture(source, singleLevel()), 1u);
-    EXPECT_EQ(loader.getDeviceContext().maxTextures, 2u);
+    EXPECT_EQ(preparedContext(loader).maxTextures, 2u);
+    EXPECT_EQ(deviceContext(first).maxTextures, 0u);
 
     // A registration that failed, and a registration that returns an id of before, add no id.
     EXPECT_THROW(loader.createTextureFromMemory(pixel.data(), 0, 1, 4), std::invalid_argument);
     EXPECT_EQ(loader.createTexture(source, singleLevel()), 1u);
-    EXPECT_EQ(loader.getDeviceContext().maxTextures, 2u);
+    EXPECT_EQ(preparedContext(loader).maxTextures, 2u);
 
     // The loader does not use an id again, so an unload does not move the limit.
     request(loader, {0u}, 1);
     loader.unloadTexture(0);
-    EXPECT_EQ(loader.getDeviceContext().maxTextures, 2u);
+    EXPECT_EQ(preparedContext(loader).maxTextures, 2u);
     loader.unloadAll();
-    ASSERT_TRUE(loader.launchPrepare(nullptr, prepared));
-    EXPECT_EQ(prepared.maxTextures, 2u);
+    EXPECT_EQ(preparedContext(loader).maxTextures, 2u);
 
     // With each id of the capacity registered, the limit is the capacity.
     ASSERT_EQ(loader.createTextureFromMemory(pixel.data(), 1, 1, 4, singleLevel()), 2u);
     EXPECT_THROW(loader.createTextureFromMemory(pixel.data(), 1, 1, 4), std::runtime_error);
-    EXPECT_EQ(loader.getDeviceContext().maxTextures, 3u);
-    EXPECT_EQ(loader.getDeviceContext().maxRequests, 8u);
+    const DeviceContext full = preparedContext(loader);
+    EXPECT_EQ(full.maxTextures, 3u);
+    EXPECT_EQ(full.maxRequests, 8u);
 }
 
 TEST_F(RegistrationErrors, ConcurrentRegistrationDeduplicatesAndExhaustsExactly) {
@@ -775,8 +798,9 @@ TEST_P(RegistrationInitialization, PartialFailureThrowsAndTheNextLoaderWorks) {
     DemandTextureLoader loader(smallOptions());
     const unsigned char pixel[4]{63, 127, 191, 255};
     loader.createTextureFromMemory(pixel, 1, 1, 4, singleLevel());
-    request(loader, {0u}, 1);
-    EXPECT_NE(textureObject(loader, 0), hipTextureObject_t{});
+    DeviceContextBlock block;
+    request(loader, {0u}, 1, block);
+    EXPECT_NE(textureObject(block, 0), hipTextureObject_t{});
 }
 
 INSTANTIATE_TEST_SUITE_P(Faults, RegistrationInitialization, testing::Values(
@@ -853,11 +877,11 @@ TEST_F(RegistrationErrors, RegistrationAllocationFailuresLeaveMapsAndIdsUnchange
         };
         // The hook fails the allocation of the step. It leaves the call as std::bad_alloc.
         EXPECT_THROW(create(), std::bad_alloc);
-        EXPECT_EQ(loader.getDeviceContext().maxTextures, 0u);
+        EXPECT_EQ(preparedContext(loader).maxTextures, 0u);
         EXPECT_EQ(loader.getResidentTextureCount(), 0u);
         // The call that threw left no name, no source and no hash in a map: the same call registers id 0.
         EXPECT_EQ(create(), 0u);
-        EXPECT_EQ(loader.getDeviceContext().maxTextures, 1u);
+        EXPECT_EQ(preparedContext(loader).maxTextures, 1u);
     }
 }
 
@@ -889,9 +913,9 @@ TEST_F(RegistrationErrors, FaultStateIsIsolatedResetAndRetainsRawErrors) {
     auto b = second.createTexture(std::make_shared<RegistrationSource>(), singleLevel());
     request(second, {b}, 1);
     // The pass has one texture. It loads on the thread of the caller, so its HIP error throws.
-    DeviceContext context{};
-    ASSERT_NO_FATAL_FAILURE(recordRequests(*first, {a}, context));
-    const std::string text = thrownText<std::runtime_error>([&] { first->processRequests(nullptr, context); });
+    DeviceContextBlock block;
+    ASSERT_NO_FATAL_FAILURE(recordRequests(*first, {a}, block));
+    const std::string text = thrownText<std::runtime_error>([&] { first->processRequests(nullptr, block); });
     EXPECT_TRUE(namesHipError(text, hipErrorInvalidValue)) << text;
     EXPECT_EQ(first->getResidentTextureCount(), 0u);
     // The load stopped at the call that failed: that call is the last one of the fault state.
@@ -931,7 +955,8 @@ TEST_F(RegistrationErrors, APassWithOneTextureThrowsTheHipErrorOfItsLoad) {
 
     LoaderLogCapture log;
     std::string text;
-    ASSERT_NO_FATAL_FAILURE(requestThrows(loader, {id}, text));
+    DeviceContextBlock block;
+    ASSERT_NO_FATAL_FAILURE(requestThrows(loader, {id}, text, block));
     const std::string logged = log.stop();
     EXPECT_TRUE(namesHipError(text, hipErrorOutOfMemory)) << text;
     EXPECT_NE(text.find("texture 0"), std::string::npos) << text;
@@ -939,11 +964,11 @@ TEST_F(RegistrationErrors, APassWithOneTextureThrowsTheHipErrorOfItsLoad) {
     EXPECT_EQ(countLines(logged, "did not load"), 0u) << logged;
     EXPECT_EQ(loader.getResidentTextureCount(), 0u);
     EXPECT_EQ(loader.getTotalTextureMemory(), 0u);
-    EXPECT_EQ(textureObject(loader, id), hipTextureObject_t{});
+    EXPECT_EQ(textureObject(block, id), hipTextureObject_t{});
 
     // The texture is not resident, so the next launch requests it again. With no fault it loads.
-    request(loader, {id}, 1);
-    EXPECT_NE(textureObject(loader, id), hipTextureObject_t{});
+    request(loader, {id}, 1, block);
+    EXPECT_NE(textureObject(block, id), hipTextureObject_t{});
 }
 
 // The error rule of a request pass, case 2: the pass has two textures or more. They load on the
@@ -960,12 +985,13 @@ TEST_F(RegistrationErrors, APassWithTwoTexturesLogsTheHipErrorOfAPoolThreadOneTi
     // Pass 1: the first allocation fails. One of the two loads fails, and the other one loads.
     faults.state->fail(HipOperation::AllocateArray, hipErrorOutOfMemory);
     LoaderLogCapture log;
-    request(loader, {a, b}, 1);
+    DeviceContextBlock block;
+    request(loader, {a, b}, 1, block);
     EXPECT_EQ(loader.getResidentTextureCount(), 1u);
-    const uint32_t failed = textureObject(loader, a) == hipTextureObject_t{} ? a : b;
+    const uint32_t failed = textureObject(block, a) == hipTextureObject_t{} ? a : b;
     const uint32_t loaded = failed == a ? b : a;
-    EXPECT_NE(textureObject(loader, loaded), hipTextureObject_t{});
-    EXPECT_EQ(textureObject(loader, failed), hipTextureObject_t{});
+    EXPECT_NE(textureObject(block, loaded), hipTextureObject_t{});
+    EXPECT_EQ(textureObject(block, failed), hipTextureObject_t{});
 
     // Pass 2: the texture that failed and a new one. Both allocations fail.
     faults.state->fail(HipOperation::AllocateArray, hipErrorOutOfMemory, 1);
@@ -1014,7 +1040,8 @@ TEST_F(RegistrationErrors, AnEvictionThatFailsThrowsOnTheThreadOfTheCaller) {
     faults.state->fail(HipOperation::DestroySampler, hipErrorUnknown);
     LoaderLogCapture log;
     std::string text;
-    ASSERT_NO_FATAL_FAILURE(requestThrows(loader, {b}, text));
+    DeviceContextBlock block;
+    ASSERT_NO_FATAL_FAILURE(requestThrows(loader, {b}, text, block));
     const std::string logged = log.stop();
     EXPECT_TRUE(namesHipError(text, hipErrorUnknown)) << text;
     EXPECT_NE(text.find("the eviction of texture 0"), std::string::npos) << text;
@@ -1023,13 +1050,13 @@ TEST_F(RegistrationErrors, AnEvictionThatFailsThrowsOnTheThreadOfTheCaller) {
     // The pass loaded nothing. Texture a is not resident on the host and on the device, and the
     // loader still counts its device memory.
     EXPECT_EQ(loader.getResidentTextureCount(), 0u);
-    EXPECT_EQ(textureObject(loader, a), hipTextureObject_t{});
-    EXPECT_EQ(textureObject(loader, b), hipTextureObject_t{});
+    EXPECT_EQ(textureObject(block, a), hipTextureObject_t{});
+    EXPECT_EQ(textureObject(block, b), hipTextureObject_t{});
     EXPECT_EQ(loader.getTotalTextureMemory(), 16u);
 
     // With no fault the next pass loads b. An unload of a then frees what the eviction did not.
-    request(loader, {b}, 1);
-    EXPECT_NE(textureObject(loader, b), hipTextureObject_t{});
+    request(loader, {b}, 1, block);
+    EXPECT_NE(textureObject(block, b), hipTextureObject_t{});
     loader.unloadTexture(a);
     EXPECT_EQ(loader.getTotalTextureMemory(), 16u);
     EXPECT_EQ(loader.getResidentTextureCount(), 1u);
@@ -1045,34 +1072,39 @@ TEST_F(RegistrationErrors, LaunchPrepareThrowsTheHipErrorOfItsUploads) {
         ScopedFaults faults;
         DemandTextureLoader loader(smallOptions());
         const uint32_t id = loader.createTexture(std::make_shared<RegistrationSource>(), singleLevel());
-        DeviceContext context{};
-        ASSERT_NO_FATAL_FAILURE(recordRequests(loader, {id}, context));
-        ASSERT_EQ(loader.processRequests(nullptr, context), 1u);
+        DeviceContextBlock block;
+        ASSERT_NO_FATAL_FAILURE(recordRequests(loader, {id}, block));
+        const DeviceContext& context = deviceContext(block);
+        ASSERT_EQ(loader.processRequests(nullptr, block), 1u);
         // The texture is resident on the host. The device does not have it yet.
-        ASSERT_EQ(textureObject(loader, id), hipTextureObject_t{});
+        ASSERT_EQ(textureObject(block, id), hipTextureObject_t{});
 
         const size_t callsBefore = faults.state->records().size();
         faults.state->fail(HipOperation::PrepareLaunch, hipErrorInvalidValue, invocation);
-        const std::string text = thrownText<std::runtime_error>([&] { loader.launchPrepare(); });
+        const DeviceContextBlock blockBefore = block;
+        const std::string text = thrownText<std::runtime_error>([&] { loader.launchPrepare(nullptr, block); });
         EXPECT_TRUE(namesHipError(text, hipErrorInvalidValue)) << text;
         // The call stopped at the HIP call that failed.
         const auto records = faults.state->records();
         ASSERT_EQ(records.size(), callsBefore + invocation);
         EXPECT_EQ(records.back().operation, HipOperation::PrepareLaunch);
         EXPECT_TRUE(records.back().injected);
+        // The call that threw left the block of the caller as it was.
+        EXPECT_EQ(std::memcmp(&block, &blockBefore, sizeof(block)), 0);
 
-        // The form with a typed context throws too, and leaves the context of the caller.
+        // A second call that throws, with a block that no loader filled: that block stays as the caller gave it.
         faults.state->fail(HipOperation::PrepareLaunch, hipErrorInvalidValue, 1);
-        DeviceContext typed{};
-        typed.maxRequests = 77;
-        EXPECT_THROW(loader.launchPrepare(nullptr, typed), std::runtime_error);
-        EXPECT_EQ(typed.maxRequests, 77u);
-        EXPECT_EQ(typed.textures, nullptr);
+        DeviceContextBlock marked;
+        marked.reserved = 77;
+        EXPECT_THROW(loader.launchPrepare(nullptr, marked), std::runtime_error);
+        EXPECT_EQ(marked.reserved, 77u);
+        EXPECT_EQ(marked.layoutVersion, 0u);
+        EXPECT_EQ(deviceContext(marked).textures, nullptr);
 
         // With no fault the next call uploads the state: the device has the texture and no request.
-        ASSERT_NO_THROW(loader.launchPrepare());
+        ASSERT_NO_THROW(loader.launchPrepare(nullptr, block));
         ASSERT_EQ(hipDeviceSynchronize(), hipSuccess);
-        EXPECT_NE(textureObject(loader, id), hipTextureObject_t{});
+        EXPECT_NE(textureObject(block, id), hipTextureObject_t{});
         uint32_t resident = 0, count = UINT32_MAX;
         ASSERT_EQ(hipMemcpy(&resident, context.residentFlags, sizeof(resident), hipMemcpyDeviceToHost), hipSuccess);
         ASSERT_EQ(hipMemcpy(&count, context.requestCount, sizeof(count), hipMemcpyDeviceToHost), hipSuccess);
@@ -1091,11 +1123,11 @@ TEST_F(RegistrationErrors, ProcessRequestsThrowsTheHipErrorOfItsReadback) {
         DemandTextureLoader loader(smallOptions());
         auto source = std::make_shared<RegistrationSource>();
         const uint32_t id = loader.createTexture(source, singleLevel());
-        DeviceContext context{};
-        ASSERT_NO_FATAL_FAILURE(recordRequests(loader, {id}, context));
+        DeviceContextBlock block;
+        ASSERT_NO_FATAL_FAILURE(recordRequests(loader, {id}, block));
 
         faults.state->fail(HipOperation::ReadRequests, hipErrorInvalidValue, invocation);
-        const std::string text = thrownText<std::runtime_error>([&] { loader.processRequests(nullptr, context); });
+        const std::string text = thrownText<std::runtime_error>([&] { loader.processRequests(nullptr, block); });
         EXPECT_TRUE(namesHipError(text, hipErrorInvalidValue)) << text;
         ASSERT_EQ(hipDeviceSynchronize(), hipSuccess);
         EXPECT_EQ(source->reads, 0u);
@@ -1103,7 +1135,7 @@ TEST_F(RegistrationErrors, ProcessRequestsThrowsTheHipErrorOfItsReadback) {
         EXPECT_EQ(loader.getRequestCount(), 0u);
 
         // The requests are still on the device. With no fault the pass loads the texture.
-        EXPECT_EQ(loader.processRequests(nullptr, context), 1u);
+        EXPECT_EQ(loader.processRequests(nullptr, block), 1u);
         EXPECT_EQ(loader.getRequestCount(), 1u);
         EXPECT_EQ(loader.getResidentTextureCount(), 1u);
     }
@@ -1129,12 +1161,13 @@ TEST_P(RegistrationUploadFailure, FailureRollbackCleanupAndRetry) {
     // One texture: the load is on the thread of the caller, and its HIP error throws. The text has
     // the HIP error of the load, and that of the cleanup when the cleanup failed too.
     std::string text;
-    ASSERT_NO_FATAL_FAILURE(requestThrows(loader, {texture}, text));
+    DeviceContextBlock block;
+    ASSERT_NO_FATAL_FAILURE(requestThrows(loader, {texture}, text, block));
     EXPECT_TRUE(namesHipError(text, hipErrorInvalidValue)) << text;
     EXPECT_EQ(namesHipError(text, hipErrorUnknown), failureOperation != allocation) << text;
     EXPECT_EQ(loader.getResidentTextureCount(), 0u);
     EXPECT_EQ(loader.getTotalTextureMemory(), 0u);
-    EXPECT_EQ(textureObject(loader, texture), hipTextureObject_t{});
+    EXPECT_EQ(textureObject(block, texture), hipTextureObject_t{});
     bool primary = false, secondary = false;
     for (const auto& record : faults.state->records()) {
         if (record.operation == failureOperation && record.injected)

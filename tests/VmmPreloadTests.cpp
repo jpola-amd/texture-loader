@@ -39,7 +39,7 @@ class VmmPreloadTest : public VmmLoaderTest
     // What a renderer does before a launch.
     void prepareLaunch()
     {
-        loader_->launchPrepare( stream_, context_ );
+        loader_->launchPrepare( stream_, block_ );
         ASSERT_EQ( hipStreamSynchronize( stream_ ), hipSuccess );
     }
 

@@ -248,9 +248,10 @@ class VmmLoaderTest : public ::testing::Test
         auto* owner = dynamic_cast<DemandTextureLoaderOwner*>( loader_.get() );
         ASSERT_NE( owner, nullptr );
         impl_ = &owner->impl();
-        // Fills the context with the resource table the request ids are computed from.
-        loader_->launchPrepare( stream_, context_ );
+        // Fills the block. Its context has the resource table the request ids are computed from.
+        loader_->launchPrepare( stream_, block_ );
         ASSERT_EQ( hipStreamSynchronize( stream_ ), hipSuccess );
+        ASSERT_TRUE( matches( block_, Backend::Vmm ) );
     }
 
     uint32_t textureInfoResourceId( uint32_t textureId ) const
@@ -280,13 +281,13 @@ class VmmLoaderTest : public ::testing::Test
     // Starts a request pass for the given resources and returns its ticket without waiting for it.
     Ticket startPass( const std::vector<uint32_t>& resourceIds )
     {
-        loader_->launchPrepare( stream_, context_ );
+        loader_->launchPrepare( stream_, block_ );
         EXPECT_EQ( hipStreamSynchronize( stream_ ), hipSuccess );
         std::vector<uint32_t> words( context_.referenceBits.len, 0 );
         for( uint32_t resourceId : resourceIds )
             words[resourceId / 32] |= 1u << ( resourceId % 32 );
         EXPECT_EQ( hipMemcpy( context_.referenceBits.ptr, words.data(), words.size() * sizeof( uint32_t ), hipMemcpyHostToDevice ), hipSuccess );
-        return loader_->processRequests( stream_, context_ );
+        return loader_->processRequests( stream_, block_ );
     }
 
     // A pass that references nothing.
@@ -409,7 +410,12 @@ class VmmLoaderTest : public ::testing::Test
     Options                              options_{};
     std::unique_ptr<DemandTextureLoader> loader_;
     DemandTextureLoaderImpl*             impl_ = nullptr;
-    DeviceContext                        context_{};
+    // The block of the last launchPrepare() of the fixture: what the loader fills, and what a kernel and
+    // processRequests() take.
+    DeviceContextBlock block_{};
+    // The typed context of block_, for a test that examines a field of it or that reads and writes device memory
+    // through it. It has the content of block_ at each moment.
+    const DeviceContext& context_ = vmm::deviceContext( block_ );
 };
 
 
