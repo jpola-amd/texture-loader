@@ -1609,6 +1609,68 @@ TEST_F( VmmSamplerTest, ALookupWithAnIdThatNoTextureHasRecordsNothingWithTheEvic
     EXPECT_TRUE( context_.requestIfResident );
 }
 
+// --- a texture that is loaded and empty ---
+
+// An empty cell of a UDIM grid is a texture that is loaded and empty. A lookup with the id of the cell, through each
+// public lookup that takes a texture and no grid, returns zero, says "resident" and records no request. Such a
+// texture has no mip level and no page: the lookup must not select a level of it.
+// tex2DGradUdim() takes the id as the entry of the grid: UdimCellsSampleTheirTextures has its empty cell.
+TEST_F( VmmSamplerTest, ALookupOfAnEmptyTextureIsZeroAndResident )
+{
+    for( bool eviction : { false, true } )
+    {
+        SCOPED_TRACE( eviction ? "with the eviction" : "without the eviction" );
+        Options options = defaultOptions();
+        if( eviction )
+        {
+            options.enableEviction      = true;
+            options.vmm.maxEvictedPages = 64;
+        }
+        createLoader( options );
+        // A grid of 2 x 1 cells. The second cell is empty.
+        const uint32_t entry =
+            impl_->createUdimTexture( { uniformImage( 255 ), nullptr }, std::vector<TextureDescriptor>( 2 ), 2, 1 );
+        const uint32_t                 empty  = entry + 1;
+        const std::vector<SamplePoint> points = pointsOfEachFootprint();
+
+        for( const PublicLookup& lookup : publicLookups() )
+        {
+            if( lookup.kernel == vmmUdim_ )
+                continue;
+            SCOPED_TRACE( lookup.name );
+            // The launches of a client until each lookup is resident. The loop has a limit of 16 launches.
+            uint32_t passes = 0;
+            const std::vector<SampleResult> results = sampleVmm( lookup.kernel, empty, points, passes, lookup.argument );
+            EXPECT_LE( passes, 2u ) << "the metadata of the cell, and then nothing";
+            EXPECT_TRUE( areZeroAndResident( results ) );
+        }
+        const DeviceTextureInfo info = readTextureInfo( empty );
+        ASSERT_TRUE( info.isLoaded() );
+        ASSERT_TRUE( info.isEmpty() );
+        EXPECT_EQ( info.mipCount(), 0u );
+
+        // One launch of each lookup with the cell loaded: no lookup records a request, also not for the record of
+        // the texture, which a lookup of a texture with texels references when the eviction is on.
+        loader_->launchPrepare( stream_, block_ );
+        ASSERT_EQ( hipStreamSynchronize( stream_ ), hipSuccess );
+        for( const PublicLookup& lookup : publicLookups() )
+        {
+            if( lookup.kernel == vmmUdim_ )
+                continue;
+            SCOPED_TRACE( lookup.name );
+            EXPECT_TRUE( areZeroAndResident( sampleBlockOnce( block_, lookup.kernel, empty, points, lookup.argument ) ) );
+        }
+        EXPECT_EQ( numReferencedResources(), 0u ) << "a lookup of an empty texture recorded a request";
+        Ticket ticket = loader_->processRequests( stream_, block_ );
+        ticket.wait();
+        EXPECT_EQ( hipStreamSynchronize( stream_ ), hipSuccess );
+        EXPECT_EQ( ticket.numTasksTotal(), 0 );
+        EXPECT_EQ( loader_->getStatistics().residentTileBytes, 0u ) << "an empty texture has no page";
+        // The end of this loader, before the loop makes the next one.
+        loader_.reset();
+    }
+}
+
 // --- sRGB textures ---
 
 TEST_F( VmmSamplerTest, SrgbTexelsAreDecodedToLinear )

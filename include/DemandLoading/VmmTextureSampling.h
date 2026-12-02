@@ -117,6 +117,11 @@ struct TextureMetadata
 // Reads a texture's metadata and reports whether it is resident, requesting it otherwise. The metadata array is
 // always allocated, so the descriptor is read first; it is resident once the loader has copied it, which is visible
 // as the loaded bit because the copy and every kernel that can read it are ordered on the same stream.
+// The function does not compare the id with the number of textures: the caller does that.
+// A texture that is loaded and empty (info.isEmpty()) is resident, and it has no texel: it is an empty cell of a UDIM
+// grid, or a texture whose image did not open. Its record says so: width, height, mipCount(), mipTailFirstLevel()
+// and maxAnisotropy() are 0, and mipTailPage is INVALID_PAGE. It has no mip level and no page, so the caller must
+// not select a level of it. Each public lookup below returns zero for it.
 HIP_DEMAND_INLINE TextureMetadata loadTextureMetadata( const DeviceContext& context, uint32_t textureId, bool& resident )
 {
     const DeviceTextureInfo* texture  = context.textureInfos.ptr + textureId;
@@ -1127,6 +1132,12 @@ HIP_DEMAND_INLINE void splitUdimCoordinate( float x, uint32_t cells, uint32_t ad
 
 // ---------------------------------------------------------------------------------------------------------------------
 // Public sampling API
+//
+// Two lookups return zero and say "resident", with no request, so that nothing waits for them:
+//  - A lookup with an id that no texture has: an id at or above the number of textures of the context. With an empty
+//    block that is each id.
+//  - A lookup of a texture that is loaded and empty: an empty cell of a UDIM grid, or a texture whose image did not
+//    open. Such a texture has no mip level and no page. Each lookup examines isEmpty() before it selects a level.
 // ---------------------------------------------------------------------------------------------------------------------
 
 template <class Sample>
@@ -1138,7 +1149,7 @@ HIP_DEMAND_INLINE Sample tex2DLod( const DeviceContext& context, uint32_t textur
         return Sample{};
 
     const TextureMetadata metadata = loadTextureMetadata( context, textureId, resident );
-    if( !resident )
+    if( !resident || metadata.info.isEmpty() )
         return Sample{};
 
     const Sample sample = sampleTexture<Sample>( context, metadata, x, y, lod, resident );
@@ -1160,7 +1171,7 @@ HIP_DEMAND_INLINE Sample tex2DGrad( const DeviceContext& context, uint32_t textu
         return Sample{};
 
     const TextureMetadata metadata = loadTextureMetadata( context, textureId, resident );
-    if( !resident )
+    if( !resident || metadata.info.isEmpty() )
         return Sample{};
 
     const Sample sample = sampleTextureGrad<Sample>( context, metadata, x, y, ddx, ddy, resident );
@@ -1188,7 +1199,7 @@ HIP_DEMAND_INLINE Sample tex2DGradLinearMip( const DeviceContext& context,
         return Sample{};
 
     const TextureMetadata metadata = loadTextureMetadata( context, textureId, resident );
-    if( !resident )
+    if( !resident || metadata.info.isEmpty() )
         return Sample{};
 
     const Sample sample = sampleGradLinearMip<Sample>( context, metadata, x, y, ddx, ddy, maxAnisotropy, resident );
@@ -1218,7 +1229,7 @@ HIP_DEMAND_INLINE Sample tex2DCubic( const DeviceContext& context,
         return Sample{};
 
     const TextureMetadata metadata = loadTextureMetadata( context, textureId, resident );
-    if( !resident )
+    if( !resident || metadata.info.isEmpty() )
         return Sample{};
 
     const bool pointMips = metadata.info.mipmapFilterMode() == hipFilterModePoint;
@@ -1276,7 +1287,11 @@ HIP_DEMAND_INLINE Sample tex2DGradUdim( const DeviceContext& context,
 
     Sample sample{};
     if( !entry.info.isUdim() )
-        sample = sampleTextureGrad<Sample>( context, entry, x, y, ddx, ddy, resident );
+    {
+        // A texture that is not in a grid. An empty one has no texel.
+        if( !entry.info.isEmpty() )
+            sample = sampleTextureGrad<Sample>( context, entry, x, y, ddx, ddy, resident );
+    }
     else if( channel < entry.info.udimChannels() )
     {
         uint32_t u, v;
