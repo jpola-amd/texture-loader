@@ -26,14 +26,6 @@ class VmmStatisticsTest : public VmmLoaderTest
     }
 };
 
-// An image whose open() throws.
-class ClosedImage : public TestImage
-{
-  public:
-    using TestImage::TestImage;
-    void open( TextureInfo* ) override { throw std::runtime_error( "the image of the test does not open" ); }
-};
-
 // An image that says how long its reads took.
 class TimedImage : public TestImage
 {
@@ -170,30 +162,64 @@ TEST_F( VmmStatisticsTest, TheFieldsOfTheHardwareBackendStayZero )
     expectNoHardwareCount( stats );
 }
 
-// No backend fills numFailedOpens yet. An image that does not open is a failed request of this loader: the
-// texture is not resident, the next launch requests it again, and each failure counts in numFailedRequests.
-TEST_F( VmmStatisticsTest, AnImageThatDoesNotOpenIsAFailedRequest )
+// numFailedOpens is the number of the textures whose image did not open. Such a texture is loaded and empty: it is
+// resident, and the next launch does not request it again. It is no failed request and no failed read. The texture
+// stays registered: it counts in numTextures and in numImageSources.
+// Before L14 an image that did not open was a failed request: 1 in numFailedRequests with each launch.
+TEST_F( VmmStatisticsTest, AnImageThatDoesNotOpenIsAFailedOpen )
 {
     createLoader( false );
-    const uint32_t texture = loader_->createTexture( std::make_shared<ClosedImage>( 256, 256, 1, true, 0 ), TextureDescriptor{} );
+    const auto     image    = std::make_shared<FailingOpenImage>( FailingOpenImage::Failure::Throws );
+    const uint32_t texture  = loader_->createTexture( image, TextureDescriptor{} );
     const uint32_t resource = textureInfoResourceId( texture );
+    EXPECT_EQ( image->numOpens(), 0u ) << "createTexture() does not open the image";
 
     hip_demand::test::LoaderLogCapture log;
-    for( uint32_t launch = 1; launch <= 2; ++launch )
+    for( uint32_t launch = 1; launch <= 3; ++launch )
     {
         SCOPED_TRACE( testing::Message() << "launch " << launch );
         Ticket ticket = requestResources( { resource } );
-        EXPECT_EQ( ticket.numTasksTotal(), 1 );
+        EXPECT_EQ( ticket.numTasksTotal(), launch == 1 ? 1 : 0 ) << "only the first launch requests the texture";
         EXPECT_EQ( ticket.numTasksRemaining(), 0 );
-        EXPECT_FALSE( isResourceResident( resource ) );
+        EXPECT_TRUE( isResourceResident( resource ) );
         const Statistics stats = loader_->getStatistics();
-        EXPECT_EQ( stats.numFailedRequests, launch );
-        EXPECT_EQ( stats.numFailedOpens, 0u );
+        EXPECT_EQ( stats.numFailedOpens, 1u );
+        EXPECT_EQ( stats.numFailedRequests, 0u );
         EXPECT_EQ( stats.numFailedReads, 0u );
         EXPECT_EQ( stats.numTextures, 1u );
+        EXPECT_EQ( stats.numImageSources, 1u );
+        EXPECT_EQ( stats.virtualTextureBytes, 0u ) << "the loader does not read the info of an image that did not open";
+        EXPECT_EQ( stats.residentTileBytes, 0u );
+        expectNoHardwareCount( stats );
     }
     const std::string logged = log.stop();
     EXPECT_EQ( hip_demand::test::countLines( logged, "the image of the test does not open" ), 1u ) << logged;
+    EXPECT_EQ( image->numOpens(), 1u );
+    EXPECT_EQ( image->numGetInfos(), 0u );
+}
+
+// Two textures of one image source that does not open: each texture is a failed open, and the image source counts
+// one time. A texture whose image opens is no failed open.
+TEST_F( VmmStatisticsTest, EachTextureWhoseImageDoesNotOpenCountsOneTime )
+{
+    createLoader( false );
+    const auto     closed = std::make_shared<FailingOpenImage>( FailingOpenImage::Failure::StaysClosed );
+    const auto     usable = std::make_shared<TestImage>( 256, 256, 1, true, 7 );
+    const uint32_t first  = loader_->createTexture( closed, TextureDescriptor{} );
+    const uint32_t good   = loader_->createTexture( usable, TextureDescriptor{} );
+    const uint32_t second = loader_->createTexture( closed, TextureDescriptor{} );
+    requestResources( { textureInfoResourceId( first ), textureInfoResourceId( good ), textureInfoResourceId( second ) } );
+
+    const Statistics stats = loader_->getStatistics();
+    EXPECT_EQ( stats.numFailedOpens, 2u );
+    EXPECT_EQ( stats.numTextures, 3u );
+    EXPECT_EQ( stats.numImageSources, 2u );
+    EXPECT_EQ( stats.numFailedRequests, 0u );
+    EXPECT_EQ( stats.virtualTextureBytes, getTextureSizeInBytes( usable->getInfo() ) ) << "the image that opened, and "
+                                                                                          "no other";
+    EXPECT_EQ( closed->numOpens(), 2u ) << "each texture opens its image one time";
+    EXPECT_EQ( closed->numGetInfos(), 0u );
+    EXPECT_FALSE( readTextureInfo( good ).isEmpty() );
 }
 
 TEST_F( VmmStatisticsTest, EmptyUdimCellsAreNotTextures )

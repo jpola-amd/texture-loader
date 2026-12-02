@@ -151,7 +151,11 @@ TEST_F( VmmPreloadTest, UdimCellsAreLoaded )
     EXPECT_EQ( loader_->getStatistics().residentTileBytes, pageBytes ) << "an empty cell has no mip tail";
 }
 
-TEST_F( VmmPreloadTest, AnImageThatDoesNotLoadIsLeftToTheRequests )
+// An image whose info is not valid does not open: launchPrepare() makes its texture loaded and empty, and a launch
+// does not request it.
+// Before L14 the name of the test was AnImageThatDoesNotLoadIsLeftToTheRequests: the texture was not loaded, and
+// each launch that sampled it requested its metadata again.
+TEST_F( VmmPreloadTest, AnImageWithAnInfoThatIsNotValidIsAnEmptyTexture )
 {
     createLoader( preloadOptions() );
     const auto invalid             = tilesImage();
@@ -160,15 +164,19 @@ TEST_F( VmmPreloadTest, AnImageThatDoesNotLoadIsLeftToTheRequests )
     const uint32_t valid           = loader_->createTexture( tilesImage(), TextureDescriptor{} );
     prepareLaunch();
 
-    EXPECT_FALSE( isTextureLoaded( broken ) );
+    ASSERT_TRUE( isTextureLoaded( broken ) );
+    EXPECT_TRUE( readTextureInfo( broken ).isEmpty() );
     ASSERT_TRUE( isTextureLoaded( valid ) );
     const DeviceTextureInfo info = readTextureInfo( valid );
+    EXPECT_FALSE( info.isEmpty() );
     EXPECT_EQ( info.getMipLevel( 0 ).startPage, 0u ) << "the texture that failed got no pages";
     EXPECT_TRUE( isResident( info.mipTailPage ) );
 
-    // A launch that samples the texture requests its metadata, as without preloading.
-    EXPECT_EQ( requestResources( { textureInfoResourceId( broken ) } ).numTasksTotal(), 1 );
-    EXPECT_FALSE( isTextureLoaded( broken ) );
+    // A launch that samples the texture requests nothing.
+    EXPECT_EQ( requestResources( { textureInfoResourceId( broken ) } ).numTasksTotal(), 0 );
+    const Statistics stats = loader_->getStatistics();
+    EXPECT_EQ( stats.numFailedOpens, 1u );
+    EXPECT_EQ( stats.numFailedRequests, 0u );
 }
 
 TEST_F( VmmPreloadTest, MipTailsBeyondTheBudgetAreLoadedOnRequest )

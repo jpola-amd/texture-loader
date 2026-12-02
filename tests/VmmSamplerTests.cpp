@@ -2,6 +2,7 @@
 // Tests for the VMM sampler (VmmTextureSampling.h): its results against a native HIP texture of the same content,
 // the requests it records for missing resources, and UDIM grids.
 
+#include "TestUtils.h"
 #include "VmmLoaderTestUtils.h"
 #include "VmmSamplerTestTypes.h"
 #include <array>
@@ -1668,6 +1669,64 @@ TEST_F( VmmSamplerTest, ALookupOfAnEmptyTextureIsZeroAndResident )
         EXPECT_EQ( loader_->getStatistics().residentTileBytes, 0u ) << "an empty texture has no page";
         // The end of this loader, before the loop makes the next one.
         loader_.reset();
+    }
+}
+
+// A texture whose image does not open, through each public lookup, also through tex2DGradUdim(), which takes a
+// texture outside a grid too. The loop of the test is that of a client: it launches until each lookup is resident,
+// with a limit of 16 launches, and it ends at the second launch. Each lookup is zero and says "resident". The launch
+// after it records no request. The statistics count one failed open, and the log has one line.
+// The image has the value 0x55 in each texel: a lookup that read a texel is not zero.
+TEST_F( VmmSamplerTest, ALookupOfATextureWhoseImageDoesNotOpenIsZeroAndResident )
+{
+    const std::vector<SamplePoint> points = pointsOfEachFootprint();
+    for( FailingOpenImage::Failure failure : FailingOpenImage::eachFailure() )
+    {
+        SCOPED_TRACE( FailingOpenImage::nameOf( failure ) );
+        for( const PublicLookup& lookup : publicLookups() )
+        {
+            SCOPED_TRACE( lookup.name );
+            Options options = defaultOptions();
+            // The eviction makes a lookup of a resident texture record a reference.
+            options.enableEviction      = true;
+            options.vmm.maxEvictedPages = 64;
+            createLoader( options );
+            const uint32_t valid   = loader_->createTexture( uniformImage( 255 ), TextureDescriptor{} );
+            const auto     image   = std::make_shared<FailingOpenImage>( failure );
+            const uint32_t texture = loader_->createTexture( image, TextureDescriptor{} );
+
+            hip_demand::test::LoaderLogCapture log;
+            uint32_t                           passes = 0;
+            const std::vector<SampleResult> results = sampleVmm( lookup.kernel, texture, points, passes, lookup.argument );
+            const std::string logged = log.stop();
+            EXPECT_EQ( passes, 2u ) << "the first launch requests the texture, and the second one finds it resident";
+            EXPECT_TRUE( areZeroAndResident( results ) );
+            EXPECT_EQ( hip_demand::test::countLines( logged, "the image did not open" ), 1u ) << logged;
+
+            // One more launch: it records no request, and its pass has none.
+            loader_->launchPrepare( stream_, block_ );
+            ASSERT_EQ( hipStreamSynchronize( stream_ ), hipSuccess );
+            EXPECT_TRUE( areZeroAndResident( sampleBlockOnce( block_, lookup.kernel, texture, points, lookup.argument ) ) );
+            // tex2DGradUdim() references the record of its entry, as for each texture: that is no request.
+            if( lookup.kernel != vmmUdim_ )
+                EXPECT_EQ( numReferencedResources(), 0u );
+            Ticket ticket = loader_->processRequests( stream_, block_ );
+            ticket.wait();
+            EXPECT_EQ( hipStreamSynchronize( stream_ ), hipSuccess );
+            EXPECT_EQ( ticket.numTasksTotal(), 0 );
+
+            const Statistics stats = loader_->getStatistics();
+            EXPECT_EQ( stats.numFailedOpens, 1u );
+            EXPECT_EQ( stats.numFailedRequests, 0u );
+            EXPECT_EQ( stats.numFailedReads, 0u );
+            EXPECT_EQ( stats.residentTileBytes, 0u );
+            EXPECT_EQ( image->numOpens(), 1u );
+            EXPECT_EQ( image->getNumTilesRead(), 0u );
+            EXPECT_FALSE( readTextureInfo( valid ).isLoaded() ) << "the other texture was not sampled";
+
+            // The end of this loader, before the loop makes the next one.
+            loader_.reset();
+        }
     }
 }
 
