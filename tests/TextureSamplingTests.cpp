@@ -3,6 +3,7 @@
 #include "ImageDataTestUtils.h"
 #include "TextureSamplingHarness.h"
 #include <DemandLoading/Internal/HipCalls.h>
+#include <ImageSource/MipMapImageSource.h>
 #include <cmath>
 #include <iomanip>
 #include <set>
@@ -79,7 +80,7 @@ protected:
         EXPECT_TRUE(harness_.isClosed());
         LoaderTestFixture::TearDown();
     }
-    void requestAndLoad(const std::shared_ptr<TypedImageSource>& source, const TextureDesc& desc,
+    void requestAndLoad(const std::shared_ptr<ImageSource>& source, const TextureDescriptor& desc,
                         uint32_t& handle, hipTextureObject_t& texture) {
         handle = loader_->createTexture(source, desc);
         ASSERT_NE(handle, InvalidTextureId);
@@ -164,8 +165,7 @@ class LegacyTextureSamplingTest : public TextureSamplingTest, public testing::Wi
  */
 TEST_P(LegacyTextureSamplingTest, AuthoredMipExplicitLodAndGradient) {
     auto source = std::make_shared<TypedImageSource>(makeAuthoredMipSource(GetParam()));
-    TextureDesc desc;
-    desc.generateMipmaps = true;
+    TextureDescriptor desc;
     desc.filterMode = hipFilterModeLinear;
     desc.mipmapFilterMode = hipFilterModeLinear; // Qualify current linear mode, not item 02.
     uint32_t handle = InvalidTextureId;
@@ -230,8 +230,7 @@ TEST_P(LegacyTextureSamplingTest, AuthoredMipExplicitLodAndGradient) {
 
 TEST_P(LegacyTextureSamplingTest, SingleLevelPointWrapPreservesSpatialPixels) {
     auto source = std::make_shared<TypedImageSource>(makeBoundaryPatternSource(GetParam()));
-    TextureDesc desc;
-    desc.generateMipmaps = false;
+    TextureDescriptor desc;
     desc.filterMode = hipFilterModePoint;
     uint32_t handle = InvalidTextureId;
     hipTextureObject_t texture{};
@@ -265,7 +264,7 @@ TEST_P(LegacyTextureSamplingTest, SingleLevelPointWrapPreservesSpatialPixels) {
 
 TEST_P(LegacyTextureSamplingTest, NativeExplicitLodMatchesLoaderWrapper) {
     auto source = std::make_shared<TypedImageSource>(makeAuthoredMipSource(GetParam()));
-    TextureDesc desc;
+    TextureDescriptor desc;
     uint32_t handle = InvalidTextureId;
     hipTextureObject_t texture{};
     ASSERT_NO_FATAL_FAILURE(requestAndLoad(source, desc, handle, texture));
@@ -318,7 +317,7 @@ TEST_P(LegacyTextureSamplingTest, NativeMipWeightSweepDiagnostics) {
     auto source = std::make_shared<TypedImageSource>(makeAuthoredMipSource(GetParam()));
     uint32_t handle = InvalidTextureId;
     hipTextureObject_t texture{};
-    ASSERT_NO_FATAL_FAILURE(requestAndLoad(source, TextureDesc{}, handle, texture));
+    ASSERT_NO_FATAL_FAILURE(requestAndLoad(source, TextureDescriptor{}, handle, texture));
     ASSERT_NO_FATAL_FAILURE(verifyStorage(*source, texture, true));
     hipResourceDesc resource{};
     ASSERT_EQ(hipGetTextureObjectResourceDesc(&resource, texture), hipSuccess);
@@ -404,7 +403,7 @@ TEST_P(LegacyTextureSamplingTest, NativeMipWeightSweepDiagnostics) {
 }
 
 std::array<float, 4> spatialPixel(const TypedImageSource& source, unsigned int level,
-                                float u, float v, const TextureDesc& desc) {
+                                float u, float v, const TextureDescriptor& desc) {
     const int width = std::max(1u, source.info.width >> level);
     const int height = std::max(1u, source.info.height >> level);
     const auto address = [](int index, int size, hipTextureAddressMode mode) {
@@ -435,8 +434,7 @@ std::array<float, 4> spatialPixel(const TypedImageSource& source, unsigned int l
 
 TEST_P(LegacyTextureSamplingTest, SingleLevelLinearWrapPreservesBoundaryInterpolation) {
     auto source = std::make_shared<TypedImageSource>(makeBoundaryPatternSource(GetParam()));
-    TextureDesc desc;
-    desc.generateMipmaps = false;
+    TextureDescriptor desc;
     desc.filterMode = hipFilterModeLinear;
     uint32_t handle = InvalidTextureId;
     hipTextureObject_t texture{};
@@ -488,14 +486,14 @@ protected:
         allowKnownIssue_ = hasKnownMipBlendIssue(false, properties.gcnArchName);
 #endif
     }
-    TextureDesc descriptor() const {
-        TextureDesc desc;
+    TextureDescriptor descriptor() const {
+        TextureDescriptor desc;
         desc.filterMode = std::get<0>(GetParam());
         desc.mipmapFilterMode = std::get<1>(GetParam());
         desc.sRGB = false;
         return desc;
     }
-    void verifySampler(hipTextureObject_t texture, const TextureDesc& desc, unsigned int levels,
+    void verifySampler(hipTextureObject_t texture, const TextureDescriptor& desc, unsigned int levels,
                        bool mipmapped = true) {
         hipTextureDesc returned{};
         ASSERT_EQ(hipGetTextureObjectTextureDesc(&returned, texture), hipSuccess);
@@ -513,7 +511,7 @@ protected:
             EXPECT_FLOAT_EQ(returned.maxMipmapLevelClamp, float(levels - 1));
         }
     }
-    void checkSamples(const TypedImageSource& source, const TextureDesc& desc,
+    void checkSamples(const TypedImageSource& source, const TextureDescriptor& desc,
                       const std::vector<SamplingInput>& inputs, const std::vector<SamplingResult>& results,
                       unsigned int levels = 5) {
         ASSERT_EQ(results.size(), inputs.size());
@@ -568,20 +566,29 @@ protected:
     bool observedKnownIssue_ = false;
 };
 
+// A byte image with one level in a MipMapImageSource. The texture has the levels of the wrapper, and
+// the spatial filter and the mip filter are independent on them. The loader builds no level.
 TEST_P(MipFilteringTest, GeneratedByteRoundingKeepsSpatialAndMipModesIndependent) {
     auto source = std::make_shared<TypedImageSource>(makeBoundaryPatternSource(false));
+    // The reference: the levels of a second wrapper, around a copy of the source.
     TypedImageSource reference = *source;
-    reference.info.numMipLevels = calculateNumMipLevels(reference.info.width, reference.info.height);
-    reference.mipPixels.push_back(reference.pixels);
-    auto image = internal::decodeImagePixels(source->pixels.data(), source->info);
-    for (unsigned int level = 1; level < reference.info.numMipLevels; ++level) {
-        image = internal::downsampleImage(image);
-        reference.mipPixels.push_back(image.bytes);
+    {
+        MipMapImageSource wrapper(std::make_shared<TypedImageSource>(*source));
+        TextureInfo info;
+        wrapper.open(&info);
+        ASSERT_EQ(info.numMipLevels, 3u);
+        reference.info.numMipLevels = info.numMipLevels;
+        for (unsigned int level = 0; level < info.numMipLevels; ++level) {
+            const unsigned int side = 4u >> level;
+            std::vector<unsigned char> pixels(side * side * 4);
+            ASSERT_TRUE(wrapper.readMipLevel(reinterpret_cast<char*>(pixels.data()), level, side, side));
+            reference.mipPixels.push_back(pixels);
+        }
     }
     const auto desc = descriptor();
     uint32_t handle = InvalidTextureId;
     hipTextureObject_t texture{};
-    ASSERT_NO_FATAL_FAILURE(requestAndLoad(source, desc, handle, texture));
+    ASSERT_NO_FATAL_FAILURE(requestAndLoad(createMipMapImageSource(source), desc, handle, texture));
     ASSERT_NO_FATAL_FAILURE(verifyStorage(reference, texture, true));
     const bool point = desc.mipmapFilterMode == hipFilterModePoint;
     // Half-way linear weights are exact and distinct from the known quarter-LOD
@@ -616,24 +623,27 @@ TEST_P(MipFilteringTest, GeneratedByteRoundingKeepsSpatialAndMipModesIndependent
     EXPECT_EQ(source->readLevels, (std::vector<unsigned int>{0}));
 }
 
+// The source has the full chain of 16 x 16 (5 levels), one level, or a part of the chain (3 levels).
+// The texture has exactly the levels of the source, also after an unload and a new load.
 TEST_P(MipFilteringTest, AuthoredChainSamplerStateAndReload) {
-    for (unsigned int limit : {0u, 1u, 3u, std::numeric_limits<unsigned int>::max()}) {
+    for (unsigned int levels : {5u, 1u, 3u}) {
         auto source = std::make_shared<TypedImageSource>(makeFilteringMipSource());
+        source->info.numMipLevels = levels;
+        source->mipPixels.resize(levels);
         auto desc = descriptor();
-        desc.maxMipLevel = limit;
         desc.addressMode[1] = hipAddressModeClamp;
-        const unsigned int levels = limit == 0 ? 5 : std::min(limit, 5u);
+        const bool mipmapped = levels > 1;
         uint32_t registeredId = InvalidTextureId;
         for (unsigned int pass = 0; pass < 3; ++pass) {
-            SCOPED_TRACE(testing::Message() << "limit=" << limit << " pass=" << pass);
+            SCOPED_TRACE(testing::Message() << "levels=" << levels << " pass=" << pass);
             uint32_t handle = InvalidTextureId;
             hipTextureObject_t texture{};
             ASSERT_NO_FATAL_FAILURE(requestAndLoad(source, desc, handle, texture));
             if (pass == 0)
                 registeredId = handle;
             EXPECT_EQ(handle, registeredId);
-            ASSERT_NO_FATAL_FAILURE(verifyStorage(*source, texture, true, levels));
-            ASSERT_NO_FATAL_FAILURE(verifySampler(texture, desc, levels));
+            ASSERT_NO_FATAL_FAILURE(verifyStorage(*source, texture, mipmapped, levels));
+            ASSERT_NO_FATAL_FAILURE(verifySampler(texture, desc, levels, mipmapped));
             std::vector<SamplingInput> inputs;
             for (unsigned int level = 0; level < levels; ++level)
                 inputs.push_back(inputFor(handle, SamplingPath::Lod, .5f, .5f, float(level)));
@@ -787,13 +797,17 @@ TEST_P(MipFilteringTest, IsotropicGradientsMatchOriginalLodAcrossShapesAndAxes) 
     reportKnownIssue();
 }
 
+// A source with one level gives a plain array with one level, for a 16 x 16 image and for a 1 x 1
+// image. Each LOD and each gradient then reads level 0. That is not the fallback of a device that
+// has no mipmapped arrays.
 TEST_P(MipFilteringTest, IntentionalSingleLevelIsNotMipCapabilityFallback) {
     for (bool singleton : {false, true}) {
         for (bool normalized : {false, true}) {
             auto source = std::make_shared<TypedImageSource>(
                 makeFilteringMipSource(singleton ? 1 : 16, singleton ? 1 : 16, true));
+            source->info.numMipLevels = 1;
+            source->mipPixels.resize(1);
             auto desc = descriptor();
-            desc.generateMipmaps = singleton;
             desc.normalizedCoords = normalized;
             desc.addressMode[0] = desc.addressMode[1] = hipAddressModeClamp;
             uint32_t handle = InvalidTextureId;
@@ -967,7 +981,7 @@ uint32_t readRequestCount(const DeviceContext& context) {
 
 TEST_F(TextureSamplingTest, OtkStyleEntryPointsMatchLegacySampling) {
     auto source = std::make_shared<TypedImageSource>(makeAuthoredMipSource(false));
-    TextureDesc desc;
+    TextureDescriptor desc;
     desc.filterMode = hipFilterModePoint;
     desc.mipmapFilterMode = hipFilterModePoint;
     desc.addressMode[0] = desc.addressMode[1] = hipAddressModeClamp;
@@ -1005,7 +1019,7 @@ TEST_F(TextureSamplingTest, OtkStyleEntryPointsMatchLegacySampling) {
 
 TEST_F(TextureSamplingTest, PagingMapOrRequestPublishesSamplerOnlyWhileResident) {
     auto source = std::make_shared<TypedImageSource>(makeAuthoredMipSource(true));
-    TextureDesc desc;
+    TextureDescriptor desc;
     desc.addressMode[0] = hipAddressModeClamp;
     desc.mipmapFilterMode = hipFilterModeLinear;
     uint32_t handle = InvalidTextureId;
@@ -1029,7 +1043,7 @@ TEST_F(TextureSamplingTest, PagingMapOrRequestPublishesSamplerOnlyWhileResident)
 
     // A non-resident sampler page records one request; out-of-range pages record none.
     auto other = std::make_shared<TypedImageSource>(makeAuthoredMipSource(false));
-    const uint32_t pending = loader_->createTexture(other, TextureDesc{});
+    const uint32_t pending = loader_->createTexture(other, TextureDescriptor{});
     ASSERT_NE(pending, InvalidTextureId);
     ASSERT_TRUE(loader_->launchPrepare(nullptr, context));
     ASSERT_EQ(hipDeviceSynchronize(), hipSuccess);
@@ -1178,8 +1192,7 @@ TEST_F(TextureSamplingTest, IdThatNoTextureHasReadsAsZeroAndResident) {
     ASSERT_NO_FATAL_FAILURE(expectZeroAndResident("no texture", 0));
 
     const auto source = makeUniformSource();
-    TextureDesc desc;
-    desc.generateMipmaps = false;
+    TextureDescriptor desc;
     const uint32_t pending = loader_->createTexture(source, desc);
     ASSERT_NE(pending, InvalidTextureId);
     ASSERT_EQ(pending, 0u);
@@ -1203,8 +1216,7 @@ TEST_F(TextureSamplingTest, ContextOfBeforeARegistrationDoesNotHaveTheNewId) {
     DeviceContext before{};
     ASSERT_TRUE(loader_->launchPrepare(nullptr, before));
     ASSERT_EQ(hipDeviceSynchronize(), hipSuccess);
-    TextureDesc desc;
-    desc.generateMipmaps = false;
+    TextureDescriptor desc;
     const uint32_t handle = loader_->createTexture(makeUniformSource(), desc);
     ASSERT_NE(handle, InvalidTextureId);
     ASSERT_EQ(before.maxTextures, handle);
@@ -1261,8 +1273,7 @@ TEST_F(TextureSamplingTest, EmptyContextReadsAsZeroAndResident) {
 // "not resident" and records one request. When the texture is resident, the lookup returns its texels.
 TEST_F(TextureSamplingTest, RegisteredTextureGivesTheDefaultColorUntilItIsResident) {
     const auto source = makeUniformSource();
-    TextureDesc desc;
-    desc.generateMipmaps = false;
+    TextureDescriptor desc;
     const uint32_t handle = loader_->createTexture(source, desc);
     ASSERT_NE(handle, InvalidTextureId);
 
@@ -1330,8 +1341,7 @@ TEST_F(TextureSamplingTest, RegisteredTextureGivesTheDefaultColorUntilItIsReside
 // false and records no request. That did not change with the rule of the lookups.
 TEST_F(TextureSamplingTest, PagingMapOrRequestKeepsItsAnswerForAnIdThatNoTextureHas) {
     const auto source = makeUniformSource();
-    TextureDesc desc;
-    desc.generateMipmaps = false;
+    TextureDescriptor desc;
     uint32_t handle = InvalidTextureId;
     hipTextureObject_t texture{};
     ASSERT_NO_FATAL_FAILURE(requestAndLoad(source, desc, handle, texture));
@@ -1399,11 +1409,10 @@ TEST_F(TextureSamplingTest, LookupsThroughTheBlockMatchTheTypedContext) {
     // Texture 0: 4 x 4 texels that all differ, one level, point filter. Texture 1: 4 levels of one color
     // each, linear filters.
     const auto pattern = std::make_shared<TypedImageSource>(makeBoundaryPatternSource(true));
-    TextureDesc patternDesc;
-    patternDesc.generateMipmaps = false;
+    TextureDescriptor patternDesc;
     patternDesc.filterMode = hipFilterModePoint;
     const auto levels = std::make_shared<TypedImageSource>(makeAuthoredMipSource(false));
-    TextureDesc levelsDesc;
+    TextureDescriptor levelsDesc;
     levelsDesc.addressMode[0] = levelsDesc.addressMode[1] = hipAddressModeClamp;
     const uint32_t patternHandle = loader_->createTexture(pattern, patternDesc);
     const uint32_t levelsHandle = loader_->createTexture(levels, levelsDesc);
@@ -1512,8 +1521,7 @@ TEST_F(TextureSamplingTest, CubicSamplingMatchesBSplineReference) {
     source->pixels.resize(texels.size() * sizeof(float));
     std::memcpy(source->pixels.data(), texels.data(), source->pixels.size());
 
-    TextureDesc desc;
-    desc.generateMipmaps = false;
+    TextureDescriptor desc;
     desc.filterMode = hipFilterModeLinear;
     desc.addressMode[0] = desc.addressMode[1] = hipAddressModeClamp;
     uint32_t handle = InvalidTextureId;
@@ -1567,7 +1575,7 @@ TEST_F(TextureSamplingTest, CubicSamplingMatchesBSplineReference) {
 
 TEST_F(TextureSamplingTest, LinearMipBlendIsLinearInTheFractionalLod) {
     auto source = std::make_shared<TypedImageSource>(makeAuthoredMipSource(true));
-    TextureDesc desc;
+    TextureDescriptor desc;
     desc.addressMode[0] = desc.addressMode[1] = hipAddressModeClamp;
     desc.mipmapFilterMode = hipFilterModeLinear;
     uint32_t handle = InvalidTextureId;
@@ -1618,18 +1626,16 @@ TEST_F(TextureSamplingTest, LinearMipAveragesAnisotropicTapsAlongTheMajorAxis) {
     source->pixels.resize(texels.size() * sizeof(float));
     std::memcpy(source->pixels.data(), texels.data(), source->pixels.size());
 
-    // The taps need a mip chain: a texture without mips reads one sample (see below)
-    TextureDesc desc;
-    desc.generateMipmaps = true;
+    // The taps need a mip chain: a texture without mips reads one sample (see below). The source has
+    // one level, so the chain comes from a MipMapImageSource.
+    TextureDescriptor desc;
     desc.filterMode = hipFilterModeLinear;
     desc.addressMode[0] = desc.addressMode[1] = hipAddressModeClamp;
     uint32_t handle = InvalidTextureId;
     hipTextureObject_t texture{};
-    ASSERT_NO_FATAL_FAILURE(requestAndLoad(source, desc, handle, texture));
-    TextureDesc singleLevelDesc = desc;
-    singleLevelDesc.generateMipmaps = false;
+    ASSERT_NO_FATAL_FAILURE(requestAndLoad(createMipMapImageSource(source), desc, handle, texture));
     uint32_t singleLevel = InvalidTextureId;
-    ASSERT_NO_FATAL_FAILURE(requestAndLoad(std::make_shared<TypedImageSource>(*source), singleLevelDesc,
+    ASSERT_NO_FATAL_FAILURE(requestAndLoad(std::make_shared<TypedImageSource>(*source), desc,
                                            singleLevel, texture));
 
     // The centre of texel 4 (value 0)

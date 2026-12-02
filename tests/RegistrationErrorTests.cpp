@@ -42,8 +42,10 @@ public:
     bool readMipLevel(char* dest, unsigned int mip, unsigned int width,
                       unsigned int height, hipStream_t = nullptr) override {
         ++reads;
-        if (failRead || mip != 0 || width != 2 || height != 2) return false;
-        std::memcpy(dest, pixels.data(), pixels.size());
+        // 2 x 2 texels. With info.numMipLevels = 2 the image has the level 1 x 1 too.
+        const unsigned int side = mip == 0 ? 2 : 1;
+        if (failRead || mip >= info.numMipLevels || mip > 1 || width != side || height != side) return false;
+        std::memcpy(dest, pixels.data(), side * side * 4);
         return true;
     }
     bool readTile(char*, unsigned int, const Tile&, hipStream_t) override { return false; }
@@ -77,11 +79,19 @@ LoaderOptions smallOptions(size_t capacity = 4) {
     return options;
 }
 
-TextureDesc singleLevel() {
-    TextureDesc desc;
-    desc.generateMipmaps = false;
+// The descriptor of the tests: the point filter. The image of RegistrationSource has one level, so its
+// texture has one level.
+TextureDescriptor singleLevel() {
+    TextureDescriptor desc;
     desc.filterMode = hipFilterModePoint;
     return desc;
+}
+
+// An image source with the two levels of 2 x 2 texels (mipmapped), or with one level.
+std::shared_ptr<RegistrationSource> sourceWithLevels(bool mipmapped) {
+    auto source = std::make_shared<RegistrationSource>();
+    source->info.numMipLevels = mipmapped ? 2 : 1;
+    return source;
 }
 
 // Writes the requests on the device, as the lookups of a launch record them, and returns the context of that launch.
@@ -240,13 +250,12 @@ TEST_F(RegistrationErrors, InvalidDataMetadataAndDescriptorsDoNotConsumeCapacity
         }
         EXPECT_THROW(loader.createTexture(source), std::invalid_argument);
     }
-    for (int invalid = 0; invalid < 4; ++invalid) {
+    for (int invalid = 0; invalid < 3; ++invalid) {
         SCOPED_TRACE(testing::Message() << "descriptor " << invalid);
-        TextureDesc desc;
+        TextureDescriptor desc;
         if (invalid == 0) desc.filterMode = static_cast<hipTextureFilterMode>(-1);
         if (invalid == 1) desc.mipmapFilterMode = static_cast<hipTextureFilterMode>(-1);
         if (invalid == 2) desc.addressMode[1] = static_cast<hipTextureAddressMode>(-1);
-        if (invalid == 3) desc.evictionPriority = static_cast<EvictionPriority>(-1);
         EXPECT_THROW(loader.createTexture("lazy", desc), std::invalid_argument);
         EXPECT_THROW(loader.createTexture(std::make_shared<RegistrationSource>(), desc), std::invalid_argument);
         EXPECT_THROW(loader.createTextureFromMemory(pixel, 1, 1, 4, desc), std::invalid_argument);
@@ -920,9 +929,9 @@ TEST_P(RegistrationUploadFailure, FailureRollbackCleanupAndRetry) {
     const auto [mipmapped, operation] = GetParam();
     ScopedFaults faults;
     DemandTextureLoader loader(smallOptions());
-    TextureDesc desc = singleLevel();
-    desc.generateMipmaps = mipmapped;
-    const auto texture = loader.createTexture(std::make_shared<RegistrationSource>(), desc);
+    // mipmapped: the image has two levels, so the load allocates a mipmapped array.
+    const TextureDescriptor desc = singleLevel();
+    const auto texture = loader.createTexture(sourceWithLevels(mipmapped), desc);
     ASSERT_NE(texture, InvalidTextureId);
     const auto allocation = mipmapped ? HipOperation::AllocateMipmapped : HipOperation::AllocateArray;
     const auto cleanup = mipmapped ? HipOperation::FreeMipmapped : HipOperation::FreeArray;
@@ -962,9 +971,9 @@ TEST_F(RegistrationErrors, CleanupFailureRetainsBackingUntilRetry) {
     for (auto operation : {HipOperation::DestroySampler, HipOperation::FreeArray, HipOperation::FreeMipmapped}) {
         ScopedFaults faults;
         DemandTextureLoader loader(smallOptions());
-        auto desc = singleLevel();
-        desc.generateMipmaps = operation == HipOperation::FreeMipmapped;
-        auto handle = loader.createTexture(std::make_shared<RegistrationSource>(), desc);
+        // The image of the FreeMipmapped case has two levels: its texture is a mipmapped array.
+        const auto desc = singleLevel();
+        auto handle = loader.createTexture(sourceWithLevels(operation == HipOperation::FreeMipmapped), desc);
         request(loader, {handle}, 1);
         const auto memory = loader.getTotalTextureMemory();
         faults.state->fail(operation, hipErrorUnknown);

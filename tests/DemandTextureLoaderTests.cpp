@@ -200,7 +200,7 @@ TEST_F(LoaderTestFixture, CreateTextureFromImageSource) {
 TEST_F(LoaderTestFixture, CreateTextureFromImageSourceWithDesc) {
     auto imgSource = std::make_shared<MockImageSource>(64, 64, 3);
     
-    TextureDesc desc;
+    TextureDescriptor desc;
     desc.addressMode[0] = hipAddressModeClamp;
     desc.addressMode[1] = hipAddressModeClamp;
     desc.filterMode = hipFilterModePoint;
@@ -260,7 +260,7 @@ TEST_F(LoaderTestFixture, CreateTextureInvalidParams) {
 TEST_F(LoaderTestFixture, CreateTextureWithDescriptor) {
     auto imageData = generateTestImage(64, 64, 4);
     
-    TextureDesc desc;
+    TextureDescriptor desc;
     desc.addressMode[0] = hipAddressModeClamp;
     desc.addressMode[1] = hipAddressModeClamp;
     desc.filterMode = hipFilterModePoint;

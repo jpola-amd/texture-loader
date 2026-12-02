@@ -48,7 +48,7 @@ void swapSampleBytes16(void* samples, size_t count) {
         std::swap(bytes[2 * i], bytes[2 * i + 1]);
 }
 
-bool validDescriptor(const TextureDesc& desc) {
+bool validDescriptor(const TextureDescriptor& desc) {
     const auto validAddress = [](hipTextureAddressMode mode) {
         return mode == hipAddressModeWrap || mode == hipAddressModeClamp ||
                mode == hipAddressModeMirror || mode == hipAddressModeBorder;
@@ -57,15 +57,23 @@ bool validDescriptor(const TextureDesc& desc) {
         return mode == hipFilterModePoint || mode == hipFilterModeLinear;
     };
     return validAddress(desc.addressMode[0]) && validAddress(desc.addressMode[1]) &&
-           validFilter(desc.filterMode) && validFilter(desc.mipmapFilterMode) &&
-           (desc.evictionPriority == EvictionPriority::Normal || desc.evictionPriority == EvictionPriority::Low ||
-            desc.evictionPriority == EvictionPriority::High || desc.evictionPriority == EvictionPriority::KeepResident);
+           validFilter(desc.filterMode) && validFilter(desc.mipmapFilterMode);
 }
 
-void requireValidDescriptor(const TextureDesc& desc) {
+void requireValidDescriptor(const TextureDescriptor& desc) {
     if (!validDescriptor(desc))
-        throw std::invalid_argument("hip_demand: createTexture: the descriptor has an address mode, a filter mode "
-                                    "or an eviction priority that is not valid");
+        throw std::invalid_argument("hip_demand: createTexture: the descriptor has an address mode or a filter "
+                                    "mode that is not valid");
+}
+
+// The number of mip levels of a texture: that of its image source. The loader builds no level.
+// A source that names more levels than the full chain of the size gives the full chain. Pixels in
+// memory, and a file that the loader reads with no image source, have one level.
+int textureMipLevels(const ImageSource* source, int width, int height) {
+    if (!source || !source->isOpen() || width <= 0 || height <= 0)
+        return 1;
+    const unsigned int fullChain = calculateMipLevels(static_cast<uint32_t>(width), static_cast<uint32_t>(height));
+    return static_cast<int>(std::clamp(source->getInfo().numMipLevels, 1u, fullChain));
 }
 
 // The text of an exception for a HIP call that failed.
@@ -343,7 +351,7 @@ void DemandTextureLoader::Impl::markResidentWordDirtyLocked(uint32_t wordIdx) {
 // Texture Creation
 // -----------------------------------------------------------------------------
 
-uint32_t DemandTextureLoader::Impl::createTexture(const std::string& filename, const TextureDesc& desc) {
+uint32_t DemandTextureLoader::Impl::createTexture(const std::string& filename, const TextureDescriptor& desc) {
     std::lock_guard<std::mutex> lock(mutex_);
     if (filename.empty() || filename.find('\0') != std::string::npos)
         throw std::invalid_argument("hip_demand: createTexture: the file name is empty or has a NUL character");
@@ -393,7 +401,7 @@ uint32_t DemandTextureLoader::Impl::createTexture(const std::string& filename, c
     return commitRegistration(std::move(info));
 }
 
-uint32_t DemandTextureLoader::Impl::createTexture(std::shared_ptr<ImageSource> imageSource, const TextureDesc& desc) {
+uint32_t DemandTextureLoader::Impl::createTexture(std::shared_ptr<ImageSource> imageSource, const TextureDescriptor& desc) {
     std::lock_guard<std::mutex> lock(mutex_);
     if (!imageSource)
         throw std::invalid_argument("hip_demand: createTexture: no image source");
@@ -457,7 +465,7 @@ uint32_t DemandTextureLoader::Impl::createTexture(std::shared_ptr<ImageSource> i
 }
 
 uint32_t DemandTextureLoader::Impl::createTextureFromMemory(const void* data, int width, int height,
-                                                             int channels, const TextureDesc& desc) {
+                                                             int channels, const TextureDescriptor& desc) {
     std::lock_guard<std::mutex> lock(mutex_);
 
     if (!data || width <= 0 || height <= 0 || channels <= 0 || channels > 4)
@@ -871,9 +879,9 @@ size_t DemandTextureLoader::Impl::processRequestsHost(uint32_t requestCount, con
                     if (w > 0 && h > 0) {
                         const bool floating = info.imageSource && info.imageSource->isOpen() &&
                             info.imageSource->getInfo().format != HIP_AD_FORMAT_UNSIGNED_INT8;
-                        int levels = info.desc.generateMipmaps ? calculateMipLevels(w, h) : 1;
-                        if (info.desc.maxMipLevel > 0)
-                            levels = static_cast<int>(std::min(static_cast<unsigned int>(levels), info.desc.maxMipLevel));
+                        // The levels of the image source. A file with no image source yet counts
+                        // with one level: the load knows its levels.
+                        const int levels = textureMipLevels(info.imageSource.get(), w, h);
                         try {
                             const size_t mipMemory = internal::mipImageByteSize(w, h,
                                 floating ? sizeof(float) : info.uploadBytesPerPixel / 4, levels);
@@ -1015,7 +1023,7 @@ bool DemandTextureLoader::Impl::loadTexture(uint32_t texId) {
     }
     info.primaryHipError = hipSuccess;
     info.cleanupHipError = hipSuccess;
-    TextureDesc desc = info.desc;
+    TextureDescriptor desc = info.desc;
     std::string filename = info.filename;
     std::shared_ptr<ImageSource> imageSource = info.imageSource;
     int initWidth = info.width;
@@ -1108,7 +1116,9 @@ bool DemandTextureLoader::Impl::loadTexture(uint32_t texId) {
     const char* step = "a HIP call";
     // What failed when the load has no HIP error: a mip level of the image source.
     std::string readFailure = "a mip level of the image failed";
-    bool useMipmaps = desc.generateMipmaps && (width > 1 || height > 1);
+    // The texture gets the levels of the image source. The loader builds no level.
+    int numLevels = textureMipLevels(imageSource.get(), width, height);
+    bool useMipmaps = numLevels > 1;
 
     if (useMipmaps) {
         // Check if mipmaps are supported on this GPU (one-time check)
@@ -1144,11 +1154,6 @@ bool DemandTextureLoader::Impl::loadTexture(uint32_t texId) {
     }
 
     if (useMipmaps) {
-        int numLevels = calculateMipLevels(width, height);
-        if (desc.maxMipLevel > 0) {
-            numLevels = static_cast<int>(std::min(static_cast<unsigned int>(numLevels), desc.maxMipLevel));
-        }
-
         hipExtent extent = make_hipExtent(width, height, 0);
 
         step = "hipMallocMipmappedArray";
@@ -1172,8 +1177,8 @@ bool DemandTextureLoader::Impl::loadTexture(uint32_t texId) {
         if (err == hipSuccess) {
             step = "the upload of a mip level";
             try {
-                success = generateMipLevels(info.mipmapArray, image, numLevels,
-                                               imageSource.get(), desc.sRGB, err);
+                success = uploadSourceMipLevels(info.mipmapArray, image, numLevels,
+                                                *imageSource, desc.sRGB, err);
             } catch (const std::exception& e) {
                 readFailure = std::string("a mip level of the image failed: ") + e.what();
                 success = false;
@@ -1293,26 +1298,25 @@ bool DemandTextureLoader::Impl::loadTexture(uint32_t texId) {
     return true;
 }
 
-bool DemandTextureLoader::Impl::generateMipLevels(hipMipmappedArray_t mipmapArray,
-                                                   const internal::ImageData& baseImage,
-                                                   int numLevels, ImageSource* source,
-                                                   bool sourceSRGB, hipError_t& error) {
-    internal::ImageData ownedCurrent;
-    const internal::ImageData* current = &baseImage;
+// Reads the levels 1 to numLevels - 1 of the image source and copies them to the device. The
+// caller copied level 0. Each level comes from the image source: the loader builds none, so
+// numLevels is not more than the number of levels of the source.
+bool DemandTextureLoader::Impl::uploadSourceMipLevels(hipMipmappedArray_t mipmapArray,
+                                                      const internal::ImageData& baseImage,
+                                                      int numLevels, ImageSource& source,
+                                                      bool sourceSRGB, hipError_t& error) {
+    unsigned int previousWidth = baseImage.width;
+    unsigned int previousHeight = baseImage.height;
     for (int level = 1; level < numLevels; ++level) {
         internal::ImageData next;
-        if (source && static_cast<unsigned int>(level) < source->getInfo().numMipLevels) {
-            if (!internal::readImageSource(*source, next, level))
-                return false;
-            if (sourceSRGB)
-                internal::linearizeFloatSRGB(next);
-            if (next.width != std::max(1u, current->width / 2) ||
-                next.height != std::max(1u, current->height / 2) ||
-                next.isFloat() != baseImage.isFloat())
-                return false;
-        } else {
-            next = internal::downsampleImage(*current, sourceSRGB);
-        }
+        if (!internal::readImageSource(source, next, level))
+            return false;
+        if (sourceSRGB)
+            internal::linearizeFloatSRGB(next);
+        if (next.width != std::max(1u, previousWidth / 2) ||
+            next.height != std::max(1u, previousHeight / 2) ||
+            next.isFloat() != baseImage.isFloat())
+            return false;
         hipArray_t levelArray;
         error = hipGetMipmappedArrayLevel(&levelArray, mipmapArray, level);
         if (error != hipSuccess)
@@ -1323,8 +1327,8 @@ bool DemandTextureLoader::Impl::generateMipLevels(hipMipmappedArray_t mipmapArra
         });
         if (error != hipSuccess)
             return false;
-        ownedCurrent = std::move(next);
-        current = &ownedCurrent;
+        previousWidth = next.width;
+        previousHeight = next.height;
     }
     return true;
 }
@@ -1429,7 +1433,7 @@ void DemandTextureLoader::Impl::evictIfNeeded(size_t requiredMemory) {
         }
         
         // Skip textures marked as KeepResident
-        if (tex.desc.evictionPriority == EvictionPriority::KeepResident) {
+        if (tex.evictionPriority == EvictionPriority::KeepResident) {
             continue;
         }
         
@@ -1444,7 +1448,7 @@ void DemandTextureLoader::Impl::evictIfNeeded(size_t requiredMemory) {
         // Priority scoring: Low=1, Normal=0, High=2 -> invert so Low evicted first
         // Map: Low(1)->0, Normal(0)->1, High(2)->2 (High never evicted before others)
         int priorityScore;
-        switch (tex.desc.evictionPriority) {
+        switch (tex.evictionPriority) {
             case EvictionPriority::Low:    priorityScore = 0; break;  // Evict first
             case EvictionPriority::Normal: priorityScore = 1; break;  // Evict second
             case EvictionPriority::High:   priorityScore = 2; break;  // Evict last
@@ -1539,7 +1543,7 @@ size_t DemandTextureLoader::Impl::getMaxTextureMemory() const {
 void DemandTextureLoader::Impl::updateEvictionPriority(uint32_t texId, EvictionPriority priority) {
     std::lock_guard<std::mutex> lock(mutex_);
     if (texId < nextTextureId_) {
-        textures_[texId].desc.evictionPriority = priority;
+        textures_[texId].evictionPriority = priority;
     } else {
         // The rule of unloadTexture() for an id that no texture has.
         if (!unknownPriorityIdReported_)

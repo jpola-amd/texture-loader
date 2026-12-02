@@ -36,10 +36,10 @@ public:
     Impl& operator=(const Impl&) = delete;
 
     // Public API implementations
-    uint32_t createTexture(const std::string& filename, const TextureDesc& desc);
-    uint32_t createTexture(std::shared_ptr<ImageSource> imageSource, const TextureDesc& desc);
+    uint32_t createTexture(const std::string& filename, const TextureDescriptor& desc);
+    uint32_t createTexture(std::shared_ptr<ImageSource> imageSource, const TextureDescriptor& desc);
     uint32_t createTextureFromMemory(const void* data, int width, int height,
-                                     int channels, const TextureDesc& desc);
+                                     int channels, const TextureDescriptor& desc);
     void launchPrepare(hipStream_t stream);
     DeviceContext getDeviceContext() const;
     void launchPrepare(hipStream_t stream, DeviceContextBlock& block);
@@ -89,9 +89,9 @@ private:
     // Request processing
     size_t processRequestsHost(uint32_t requestCount, const uint32_t* requests, bool callerThread);
 
-    // Mipmap generation
-    bool generateMipLevels(hipMipmappedArray_t mipmapArray, const internal::ImageData& baseImage,
-                          int numLevels, ImageSource* source, bool sourceSRGB, hipError_t& error);
+    // The mip levels of the image source
+    bool uploadSourceMipLevels(hipMipmappedArray_t mipmapArray, const internal::ImageData& baseImage,
+                               int numLevels, ImageSource& source, bool sourceSRGB, hipError_t& error);
 
     // Configuration
     LoaderOptions options_;

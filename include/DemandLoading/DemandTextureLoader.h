@@ -44,29 +44,31 @@ struct LoaderOptions {
     unsigned int minResidentFrames = 3;  // Thrashing prevention: don't evict textures younger than this
 };
 
-// Texture descriptor
-struct TextureDesc {
-    hipTextureAddressMode addressMode[2] = {hipAddressModeWrap, hipAddressModeWrap};
-    hipTextureFilterMode filterMode = hipFilterModeLinear;
-    hipTextureFilterMode mipmapFilterMode = hipFilterModeLinear;
-    bool normalizedCoords = true;
+/// How the shaders sample one texture.
+/// The struct has no field for the mip levels. A texture has the mip levels of its image: the
+/// loader builds no level. For an image with one level and a full chain, give the image in a
+/// MipMapImageSource (createMipMapImageSource() of ImageSource/MipMapImageSource.h).
+struct TextureDescriptor
+{
+    hipTextureAddressMode addressMode[2]   = { hipAddressModeWrap, hipAddressModeWrap };
+    hipTextureFilterMode  filterMode       = hipFilterModeLinear;
+    hipTextureFilterMode  mipmapFilterMode = hipFilterModeLinear;
+    bool                  normalizedCoords = true;
+    /// The image is sRGB encoded. The sampler gives linear values.
+    /// VMM: only for images of HIP_AD_FORMAT_UNSIGNED_INT8.
     bool sRGB = false;
-    bool generateMipmaps = true;  // Generate mipmaps for better quality
-    unsigned int maxMipLevel = 0;  // 0 = auto-generate all levels
-    EvictionPriority evictionPriority = EvictionPriority::Normal;  // Eviction priority hint
+    /// The most samples along the long axis of the footprint of a pixel, 1 to 16.
+    /// 1 selects isotropic filtering. The hardware loader does not use the value yet.
+    unsigned int maxAnisotropy = 1;
 };
 
-inline bool operator==(const TextureDesc& a, const TextureDesc& b) {
-    return (a.addressMode[0] == b.addressMode[0] &&
-            a.addressMode[1] == b.addressMode[1] &&
-            a.filterMode == b.filterMode &&
-            a.mipmapFilterMode == b.mipmapFilterMode &&
-            a.normalizedCoords == b.normalizedCoords &&
-            a.sRGB == b.sRGB &&
-            a.generateMipmaps == b.generateMipmaps &&
-            a.maxMipLevel == b.maxMipLevel &&
-            a.evictionPriority == b.evictionPriority);
+inline bool operator==( const TextureDescriptor& a, const TextureDescriptor& b )
+{
+    return a.addressMode[0] == b.addressMode[0] && a.addressMode[1] == b.addressMode[1]
+           && a.filterMode == b.filterMode && a.mipmapFilterMode == b.mipmapFilterMode
+           && a.normalizedCoords == b.normalizedCoords && a.sRGB == b.sRGB && a.maxAnisotropy == b.maxAnisotropy;
 }
+inline bool operator!=( const TextureDescriptor& a, const TextureDescriptor& b ) { return !( a == b ); }
 
 /// The loader gives this id to no texture. createTexture() never returns it.
 inline constexpr uint32_t InvalidTextureId = UINT32_MAX;
@@ -89,28 +91,35 @@ public:
     // Each of them throws std::invalid_argument for a wrong argument or a wrong descriptor, and
     // std::runtime_error when LoaderOptions::maxTextures textures exist. A call that throws
     // registers nothing and uses no id.
+    // Each texture starts with EvictionPriority::Normal: see updateEvictionPriority().
 
     /// Registers the image of a file. The call does not open the file: a file that cannot be
     /// read fails later, when a launch requests the texture.
+    /// The texture has one mip level. In a build with OpenImageIO it has the mip levels of the file.
     /// Throws std::invalid_argument for a file name that is empty or has a NUL character.
     uint32_t createTexture(const std::string& filename,
-                           const TextureDesc& desc = TextureDesc());
+                           const TextureDescriptor& desc = TextureDescriptor());
 
     /// Registers an image source. The call opens the image, and it throws std::runtime_error
     /// when the image does not open or when getHash() of the source throws.
     /// Throws std::invalid_argument for no image source and for metadata that is not valid.
     /// The same source object, or a source with the same nonzero getHash(), gets the id of the
     /// first call.
+    /// The texture has the mip levels of the image source, and the loader builds no other level.
+    /// A source with one level gives a texture with one level. A source with a part of the chain
+    /// gives a texture with that part. A source that names more levels than the full chain of its
+    /// size gives the full chain.
     /// The ImageSource is retained for the lifetime of the texture.
     uint32_t createTexture(std::shared_ptr<ImageSource> imageSource,
-                           const TextureDesc& desc = TextureDesc());
+                           const TextureDescriptor& desc = TextureDescriptor());
 
     /// Registers pixels in memory: 8 bits for each channel, 1 to 4 channels. The loader copies them.
+    /// The texture has one mip level.
     /// Throws std::invalid_argument for no data and for a width, a height or a channel count
     /// that is not valid.
     uint32_t createTextureFromMemory(const void* data,
                                      int width, int height, int channels,
-                                     const TextureDesc& desc = TextureDesc());
+                                     const TextureDescriptor& desc = TextureDescriptor());
 
     /// Prepares the next launch: queues the uploads of the device context on the stream.
     /// Throws std::runtime_error for a HIP error. The next call then queues the uploads again.
@@ -179,6 +188,7 @@ public:
     
     /// Update the eviction priority for a texture dynamically.
     /// Use this to adjust priorities based on camera distance, LOD importance, etc.
+    /// The descriptor has no field for the priority: this function is the one way to set it.
     /// An id that no texture has is ignored. The loader logs the first one.
     void updateEvictionPriority(uint32_t textureId, EvictionPriority priority);
 
