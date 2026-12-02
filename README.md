@@ -434,6 +434,10 @@ A registration:
 - A registration with an ImageSource opens the source. A source that does not open, and a source whose `open()` or
   `getHash()` throws a standard exception, gives `std::runtime_error`. Metadata that is not valid gives
   `std::invalid_argument`. The pixels are still read only on demand.
+- With `Backend::Vmm` a registration does not open the source. The loader opens it when a launch first samples the
+  texture, or in `launchPrepare()` with `VmmOptions::preloadTextures`. A source that does not open then makes the
+  texture empty: a device lookup returns zero and `true`, and no launch requests the texture again. The loader logs
+  the failure one time for the texture, and `Statistics::numFailedOpens` counts the texture.
 - `std::bad_alloc` leaves each function as it is.
 
 A launch and its request pass:

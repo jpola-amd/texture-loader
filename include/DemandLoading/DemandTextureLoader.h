@@ -177,10 +177,10 @@ struct Statistics
     /// Different image sources of these textures. Two ids of one image source count one time.
     /// Hardware textures: each id has an image of its own, so the number is numTextures.
     size_t numImageSources = 0;
-    /// Images that did not open after createTexture(). No backend counts them yet: 0.
-    /// Hardware textures: createTexture() opens the image of an image source, and it throws
-    /// when the image does not open.
-    /// VMM: an image that does not open is a failed request. See numFailedRequests.
+    /// Images that did not open after createTexture(). Each such texture is empty.
+    /// Hardware textures: 0, because createTexture() opens the image and throws.
+    /// VMM: the textures whose image did not open. Such a texture is no failed request, and
+    /// no launch requests it again.
     size_t numFailedOpens = 0;
     /// Reads that the image source failed.
     /// VMM: tiles and mip tails. What failed is resident and reads as zero.
@@ -343,10 +343,16 @@ class DemandTextureLoader
 
     /// Registers an image and returns the id of its texture. The first id is 0, and each new id
     /// is the last one plus 1. The pixels are not loaded until a launch requests them.
+    /// The call can open the image, and it throws when that fails. A backend that opens the image
+    /// later logs the failure one time and makes the texture empty: a lookup returns zero and
+    /// says "resident".
     /// VMM: each call returns a new id, also for the same image source. The call does not open
     /// the image: the loader opens it when a launch first samples the texture, or in
-    /// launchPrepare() with VmmOptions::preloadTextures. An image that does not open is a failed
-    /// request: see Statistics::numFailedRequests.
+    /// launchPrepare() with VmmOptions::preloadTextures. An image does not open when open() of
+    /// the source throws, when the source is not open after it, or when its info is not one
+    /// that the loader serves. The texture is then empty until the loader is destroyed: no
+    /// launch requests it again, and the loader does not open the image again, also not after
+    /// unloadTexture(). See Statistics::numFailedOpens.
     /// Hardware textures: the same source object, or a source with the same nonzero getHash(),
     /// gets the id of the first call, and that texture keeps its descriptor. The call opens the
     /// image. It throws std::runtime_error when the image does not open or when getHash() of the
