@@ -85,7 +85,10 @@ class DemandTextureLoader
     /// After abort(): a ticket that is complete and has no task. The loader does not examine the block.
     virtual Ticket processRequests( hipStream_t stream, const DeviceContextBlock& block ) = 0;
 
-    /// Returns the counters of the loader. The call makes no HIP call.
+    /// Returns the counters of the loader. The call makes no HIP call. It takes the lock of the loader, so it
+    /// waits for a caller that is inside launchPrepare() or processRequests(): see abort().
+    /// The fields are not one moment of the loader while the workers have a pass in work: the loader reads them
+    /// one after the other.
     virtual Statistics getStatistics() const = 0;
 
     /// Schedules the tiles and the mip tail of a texture to be unloaded by the next launchPrepare(), which clears

@@ -209,8 +209,9 @@ struct Statistics
     /// VMM: 1 for each request that failed on a worker. Two more failures count:
     ///  - A pass that failed before a worker got its requests: each request of the pass.
     ///  - A pass whose last update of the device failed: each resource that the pass loaded.
-    ///    Such a resource is loaded, and the device does not know it yet. It becomes resident
-    ///    with the next launchPrepare() or processRequests().
+    ///    Such a resource is not lost. It is loaded, and the device does not know it yet. It
+    ///    becomes resident with the next launchPrepare() or processRequests(), and a launch
+    ///    after that does not request it again.
     /// A failure on the thread of the caller does not count: the call throws it.
     size_t numFailedRequests = 0;
 
@@ -384,9 +385,14 @@ public:
     Ticket processRequests(hipStream_t stream, const DeviceContextBlock& block);
 
     /// Returns the counters of the loader. The call makes no HIP call.
+    /// The call takes the lock of the loader. So it waits while another thread is inside a
+    /// function of the loader that holds the lock during its HIP calls: launchPrepare(), an
+    /// eviction of processRequests(), unloadTexture() and unloadAll().
     /// This loader fills the fields of both backends and the fields of the hardware backend. It
     /// gives 0 and false for the fields of the VMM backend, and 0 for numFailedOpens and
     /// numFailedReads.
+    /// The fields are not one moment of the loader when another thread has a request pass in
+    /// work: the loader reads them one after the other.
     Statistics getStatistics() const;
 
     // Eviction control
