@@ -97,11 +97,13 @@ void validateRegistrationImage(const TextureInfo& info) {
 }
 }
 
+namespace hardware {
+
 // -----------------------------------------------------------------------------
 // Constructor / Destructor
 // -----------------------------------------------------------------------------
 
-DemandTextureLoader::Impl::Impl(const Options& options)
+DemandTextureLoaderImpl::DemandTextureLoaderImpl(const Options& options)
     : options_(options), device_(0)
 {
     // The destructor does not run for a constructor that throws. So the constructor frees what it
@@ -114,7 +116,7 @@ DemandTextureLoader::Impl::Impl(const Options& options)
     }
 }
 
-void DemandTextureLoader::Impl::initialize() {
+void DemandTextureLoaderImpl::initialize() {
     // The options are examined first, before a HIP call. The tag comes before each other field.
     // This loader takes the options of the hardware backend only: options with the tag of the VMM
     // backend, or with no backend, came to the wrong loader. Options::vmm is not examined.
@@ -221,7 +223,7 @@ void DemandTextureLoader::Impl::initialize() {
     deviceContext_.maxRequests = options_.maxRequests;
 }
 
-DemandTextureLoader::Impl::~Impl() {
+DemandTextureLoaderImpl::~DemandTextureLoaderImpl() {
     // The request pass does its work in the call of processRequests(), and its ticket is complete
     // when that call returns. So no pass is in work here: the destructor waits for none.
     releaseResources();
@@ -230,7 +232,7 @@ DemandTextureLoader::Impl::~Impl() {
 // Frees each resource of the loader: for the destructor, and for a constructor that throws. It
 // throws nothing: the first caller is a destructor, and the second one has an exception in work.
 // A HIP call that fails goes to the log, and the function frees what is left.
-void DemandTextureLoader::Impl::releaseResources() noexcept {
+void DemandTextureLoaderImpl::releaseResources() noexcept {
     const auto warn = [](hipError_t err, const char* step) {
         if (err != hipSuccess)
             logMessage(LogLevel::Error, "Loader teardown: %s failed: %s", step, hipGetErrorString(err));
@@ -279,7 +281,7 @@ void DemandTextureLoader::Impl::releaseResources() noexcept {
 // Dirty Tracking Helpers
 // -----------------------------------------------------------------------------
 
-void DemandTextureLoader::Impl::markAllDirty() {
+void DemandTextureLoaderImpl::markAllDirty() {
     residentFlagsDirty_ = true;
     texturesDirty_ = true;
     dirtyResidentWordBegin_ = 0;
@@ -288,7 +290,7 @@ void DemandTextureLoader::Impl::markAllDirty() {
     dirtyTextureEnd_ = options_.maxTextures ? (options_.maxTextures - 1) : 0;
 }
 
-void DemandTextureLoader::Impl::clearDirtyLocked() {
+void DemandTextureLoaderImpl::clearDirtyLocked() {
     residentFlagsDirty_ = false;
     texturesDirty_ = false;
     dirtyResidentWordBegin_ = std::numeric_limits<size_t>::max();
@@ -297,13 +299,13 @@ void DemandTextureLoader::Impl::clearDirtyLocked() {
     dirtyTextureEnd_ = 0;
 }
 
-void DemandTextureLoader::Impl::markTextureDirtyLocked(uint32_t texId) {
+void DemandTextureLoaderImpl::markTextureDirtyLocked(uint32_t texId) {
     texturesDirty_ = true;
     dirtyTextureBegin_ = std::min(dirtyTextureBegin_, static_cast<size_t>(texId));
     dirtyTextureEnd_ = std::max(dirtyTextureEnd_, static_cast<size_t>(texId));
 }
 
-void DemandTextureLoader::Impl::markResidentWordDirtyLocked(uint32_t wordIdx) {
+void DemandTextureLoaderImpl::markResidentWordDirtyLocked(uint32_t wordIdx) {
     residentFlagsDirty_ = true;
     dirtyResidentWordBegin_ = std::min(dirtyResidentWordBegin_, static_cast<size_t>(wordIdx));
     dirtyResidentWordEnd_ = std::max(dirtyResidentWordEnd_, static_cast<size_t>(wordIdx));
@@ -313,7 +315,7 @@ void DemandTextureLoader::Impl::markResidentWordDirtyLocked(uint32_t wordIdx) {
 // Texture Creation
 // -----------------------------------------------------------------------------
 
-uint32_t DemandTextureLoader::Impl::createTexture(const std::string& filename, const TextureDescriptor& desc) {
+uint32_t DemandTextureLoaderImpl::createTexture(const std::string& filename, const TextureDescriptor& desc) {
     internal::requireValidDescriptor(desc, "createTexture");
     std::lock_guard<std::mutex> lock(mutex_);
     if (filename.empty() || filename.find('\0') != std::string::npos)
@@ -363,7 +365,7 @@ uint32_t DemandTextureLoader::Impl::createTexture(const std::string& filename, c
     return commitRegistration(std::move(info));
 }
 
-uint32_t DemandTextureLoader::Impl::createTexture(std::shared_ptr<ImageSource> imageSource, const TextureDescriptor& desc) {
+uint32_t DemandTextureLoaderImpl::createTexture(std::shared_ptr<ImageSource> imageSource, const TextureDescriptor& desc) {
     internal::requireValidDescriptor(desc, "createTexture");
     std::lock_guard<std::mutex> lock(mutex_);
     if (!imageSource)
@@ -426,7 +428,7 @@ uint32_t DemandTextureLoader::Impl::createTexture(std::shared_ptr<ImageSource> i
     return commitRegistration(std::move(info), contentHash);
 }
 
-uint32_t DemandTextureLoader::Impl::createTextureFromMemory(const void* data, int width, int height,
+uint32_t DemandTextureLoaderImpl::createTextureFromMemory(const void* data, int width, int height,
                                                              int channels, const TextureDescriptor& desc) {
     internal::requireValidDescriptor(desc, "createTextureFromMemory");
     std::lock_guard<std::mutex> lock(mutex_);
@@ -466,7 +468,7 @@ uint32_t DemandTextureLoader::Impl::createTextureFromMemory(const void* data, in
 }
 
 // Throws when each id of the loader is in use.
-void DemandTextureLoader::Impl::requireFreeId() const {
+void DemandTextureLoaderImpl::requireFreeId() const {
     if (nextTextureId_ >= options_.maxTextures)
         throw std::runtime_error("hip_demand: createTexture: the loader has Options::maxTextures textures (" +
                                  std::to_string(options_.maxTextures) + ")");
@@ -474,11 +476,11 @@ void DemandTextureLoader::Impl::requireFreeId() const {
 
 // Stores the texture and returns its id. An allocation that fails leaves the call as
 // std::bad_alloc: the maps and the next id are then as before the call.
-uint32_t DemandTextureLoader::Impl::commitRegistration(TextureMetadata&& info,
+uint32_t DemandTextureLoaderImpl::commitRegistration(TextureMetadata&& info,
                                                        unsigned long long contentHash) {
     const uint32_t id = nextTextureId_;
     struct Rollback {
-        Impl& self;
+        DemandTextureLoaderImpl& self;
         const TextureMetadata& info;
         unsigned long long hash;
         bool filename = false, source = false, content = false, committed = false;
@@ -511,7 +513,7 @@ uint32_t DemandTextureLoader::Impl::commitRegistration(TextureMetadata&& info,
 // Launch Prepare
 // -----------------------------------------------------------------------------
 
-void DemandTextureLoader::Impl::queueLaunchUploads(hipStream_t stream) {
+void DemandTextureLoaderImpl::queueLaunchUploads(hipStream_t stream) {
     std::lock_guard<std::mutex> lock(mutex_);
 
     // Upload only dirty ranges for resident flags and texture objects.
@@ -587,7 +589,7 @@ void DemandTextureLoader::Impl::queueLaunchUploads(hipStream_t stream) {
     logMessage(LogLevel::Debug, "launchPrepare: frame=%u", currentFrame_);
 }
 
-DeviceContext DemandTextureLoader::Impl::launchContext() const {
+DeviceContext DemandTextureLoaderImpl::launchContext() const {
     DeviceContext context = deviceContext_;
     // The limit of the ids on the device is the number of registered textures, not the capacity
     // of the loader: an id at or above it is an id that no texture has (TextureSampling.h). The
@@ -598,7 +600,7 @@ DeviceContext DemandTextureLoader::Impl::launchContext() const {
     return context;
 }
 
-void DemandTextureLoader::Impl::launchPrepare(hipStream_t stream, DeviceContextBlock& block) {
+void DemandTextureLoaderImpl::launchPrepare(hipStream_t stream, DeviceContextBlock& block) {
     queueLaunchUploads(stream);
     // The one place that writes the number of registered textures for the device: the context in
     // the block has the number of this moment. A block of before does not follow a registration.
@@ -612,7 +614,7 @@ void DemandTextureLoader::Impl::launchPrepare(hipStream_t stream, DeviceContextB
 // The pass does its work in this call, on the thread of the caller and on the threads of the pool,
 // and the call waits for the pool. So the ticket that it returns is complete: the loader starts no
 // thread for a ticket, and it keeps no ticket.
-Ticket DemandTextureLoader::Impl::processRequests(hipStream_t stream, const DeviceContextBlock& block) {
+Ticket DemandTextureLoaderImpl::processRequests(hipStream_t stream, const DeviceContextBlock& block) {
     if (aborted_.load(std::memory_order_acquire)) {
         // A complete ticket with no request. It records no event.
         return TicketImpl::createCancelled(stream, abortState_);
@@ -679,7 +681,7 @@ Ticket DemandTextureLoader::Impl::processRequests(hipStream_t stream, const Devi
 // The thread of this call is that of the client: an error of a load on that thread throws. A load
 // on a thread of the loader cannot reach the client: its error goes to the log, one time for each
 // texture, and the pass goes on.
-void DemandTextureLoader::Impl::processRequestsHost(uint32_t requestCount, const uint32_t* requests) {
+void DemandTextureLoaderImpl::processRequestsHost(uint32_t requestCount, const uint32_t* requests) {
     // Deduplicate requests and gather texture info under lock
     std::unordered_set<uint32_t> uniqueRequests;
     std::vector<uint32_t> toLoad;
@@ -780,7 +782,7 @@ void DemandTextureLoader::Impl::processRequestsHost(uint32_t requestCount, const
 // Logs a load that failed, the first time for its texture. A texture that fails is requested again
 // by each launch, and the log must not grow with each launch.
 // The function throws nothing: a thread of the loader calls it from the handler of its task.
-void DemandTextureLoader::Impl::reportLoadFailureOnce(uint32_t texId, const char* message) noexcept {
+void DemandTextureLoaderImpl::reportLoadFailureOnce(uint32_t texId, const char* message) noexcept {
     try {
         std::lock_guard<std::mutex> lock(mutex_);
         reportLoadFailureLocked(texId, message);
@@ -789,7 +791,7 @@ void DemandTextureLoader::Impl::reportLoadFailureOnce(uint32_t texId, const char
     }
 }
 
-void DemandTextureLoader::Impl::reportLoadFailureLocked(uint32_t texId, const char* message) {
+void DemandTextureLoaderImpl::reportLoadFailureLocked(uint32_t texId, const char* message) {
     TextureMetadata& info = textures_[texId];
     if (info.loadFailureReported)
         return;
@@ -807,7 +809,7 @@ void DemandTextureLoader::Impl::reportLoadFailureLocked(uint32_t texId, const ch
 // the read: the texture stays not resident, and the loader logs that one time for the texture.
 // Throws std::runtime_error for a HIP error. The texture is then not resident and holds no device
 // memory that the loader does not know, so a later call can load it.
-bool DemandTextureLoader::Impl::loadTexture(uint32_t texId) {
+bool DemandTextureLoaderImpl::loadTexture(uint32_t texId) {
     // Early exit if aborted
     if (aborted_.load(std::memory_order_acquire)) {
         return false;
@@ -1131,7 +1133,7 @@ bool DemandTextureLoader::Impl::loadTexture(uint32_t texId) {
 // Reads the levels 1 to numLevels - 1 of the image source and copies them to the device. The
 // caller copied level 0. Each level comes from the image source: the loader builds none, so
 // numLevels is not more than the number of levels of the source.
-bool DemandTextureLoader::Impl::uploadSourceMipLevels(hipMipmappedArray_t mipmapArray,
+bool DemandTextureLoaderImpl::uploadSourceMipLevels(hipMipmappedArray_t mipmapArray,
                                                       const internal::ImageData& baseImage,
                                                       int numLevels, ImageSource& source,
                                                       bool sourceSRGB, hipError_t& error) {
@@ -1167,7 +1169,7 @@ bool DemandTextureLoader::Impl::uploadSourceMipLevels(hipMipmappedArray_t mipmap
 // Texture Unloading & Eviction
 // -----------------------------------------------------------------------------
 
-bool DemandTextureLoader::Impl::cleanupTextureResources(TextureMetadata& info) {
+bool DemandTextureLoaderImpl::cleanupTextureResources(TextureMetadata& info) {
     if (info.texObj) {
         const hipError_t err = hipCalls_.call(HipOperation::DestroySampler, [&] {
             return hipDestroyTextureObject(info.texObj);
@@ -1207,7 +1209,7 @@ bool DemandTextureLoader::Impl::cleanupTextureResources(TextureMetadata& info) {
 // the cleanup failed: what is left stays in the record of the texture, and the next unload or load
 // frees it. The function logs that failure, when report is true. A caller that passes false
 // reports the failure with its own error.
-bool DemandTextureLoader::Impl::destroyTexture(uint32_t texId, bool report) {
+bool DemandTextureLoaderImpl::destroyTexture(uint32_t texId, bool report) {
     TextureMetadata& info = textures_[texId];
     if (!info.resident.load(std::memory_order_acquire) && !info.texObj && !info.array && !info.mipmapArray)
         return true;
@@ -1237,7 +1239,7 @@ bool DemandTextureLoader::Impl::destroyTexture(uint32_t texId, bool report) {
     return true;
 }
 
-void DemandTextureLoader::Impl::evictIfNeeded(size_t requiredMemory) {
+void DemandTextureLoaderImpl::evictIfNeeded(size_t requiredMemory) {
     if (options_.maxTextureBytes == 0) {
         return;
     }
@@ -1309,7 +1311,7 @@ void DemandTextureLoader::Impl::evictIfNeeded(size_t requiredMemory) {
     }
 }
 
-void DemandTextureLoader::Impl::unloadTexture(uint32_t texId) {
+void DemandTextureLoaderImpl::unloadTexture(uint32_t texId) {
     std::lock_guard<std::mutex> lock(mutex_);
     if (texId >= nextTextureId_) {
         // No texture has this id. The call does nothing and makes no HIP call. The loader logs
@@ -1322,7 +1324,7 @@ void DemandTextureLoader::Impl::unloadTexture(uint32_t texId) {
     destroyTexture(texId);
 }
 
-void DemandTextureLoader::Impl::unloadAll() {
+void DemandTextureLoaderImpl::unloadAll() {
     std::lock_guard<std::mutex> lock(mutex_);
     for (uint32_t i = 0; i < nextTextureId_; ++i) {
         destroyTexture(i);
@@ -1337,7 +1339,7 @@ void DemandTextureLoader::Impl::unloadAll() {
 // The fields of the VMM backend stay 0 and false. numFailedOpens stays 0: createTexture() opens the
 // image of an image source and throws. numFailedReads stays 0: the loader does not count a read
 // that the image source failed.
-Statistics DemandTextureLoader::Impl::getStatistics() const {
+Statistics DemandTextureLoaderImpl::getStatistics() const {
     Statistics stats{};
     {
         std::lock_guard<std::mutex> lock(mutex_);
@@ -1356,22 +1358,22 @@ Statistics DemandTextureLoader::Impl::getStatistics() const {
     return stats;
 }
 
-void DemandTextureLoader::Impl::enableEviction(bool enable) {
+void DemandTextureLoaderImpl::enableEviction(bool enable) {
     std::lock_guard<std::mutex> lock(mutex_);
     options_.enableEviction = enable;
 }
 
-void DemandTextureLoader::Impl::setMaxTextureMemory(size_t bytes) {
+void DemandTextureLoaderImpl::setMaxTextureMemory(size_t bytes) {
     std::lock_guard<std::mutex> lock(mutex_);
     options_.maxTextureBytes = bytes;
 }
 
-size_t DemandTextureLoader::Impl::getMaxTextureMemory() const {
+size_t DemandTextureLoaderImpl::getMaxTextureMemory() const {
     std::lock_guard<std::mutex> lock(mutex_);
     return options_.maxTextureBytes;
 }
 
-void DemandTextureLoader::Impl::updateEvictionPriority(uint32_t texId, EvictionPriority priority) {
+void DemandTextureLoaderImpl::updateEvictionPriority(uint32_t texId, EvictionPriority priority) {
     std::lock_guard<std::mutex> lock(mutex_);
     if (texId < nextTextureId_) {
         textures_[texId].evictionPriority = priority;
@@ -1387,7 +1389,7 @@ void DemandTextureLoader::Impl::updateEvictionPriority(uint32_t texId, EvictionP
 // Abort
 // -----------------------------------------------------------------------------
 
-void DemandTextureLoader::Impl::abort() {
+void DemandTextureLoaderImpl::abort() {
     // Set aborted flag first to prevent new operations from starting
     aborted_.store(true, std::memory_order_seq_cst);
     
@@ -1409,8 +1411,9 @@ void DemandTextureLoader::Impl::abort() {
     logMessage(LogLevel::Info, "abort: completed gracefully");
 }
 
-bool DemandTextureLoader::Impl::isAborted() const {
+bool DemandTextureLoaderImpl::isAborted() const {
     return aborted_.load(std::memory_order_acquire);
 }
 
+} // namespace hardware
 } // namespace hip_demand

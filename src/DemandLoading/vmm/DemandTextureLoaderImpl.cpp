@@ -114,6 +114,18 @@ void removeCompleteTickets( std::vector<std::shared_ptr<TicketImpl>>& tickets )
 
 }  // namespace
 
+const Options& DemandTextureLoaderImpl::requireValidOptions( const Options& options )
+{
+    // Each function below makes no HIP call. The order is the order of the texts: the tag comes first.
+    requireVmmBackend( options );
+    budgetOf( options );
+    PageSystem::validateVirtualPageCount( options.vmm.maxVirtualPages );
+    resourceTableOf( options );
+    if( options.maxRequests == 0 )
+        throw std::invalid_argument( "Options::maxRequests must be 1 or more, got 0" );
+    return options;
+}
+
 const Options& DemandTextureLoaderImpl::requireVmmBackend( const Options& options )
 {
     // This loader takes the options of the VMM backend only. Options with the tag of the hardware backend, which is
@@ -168,8 +180,8 @@ ResourceTable DemandTextureLoaderImpl::resourceTableOf( const Options& options )
 }
 
 DemandTextureLoaderImpl::DemandTextureLoaderImpl( const Options& options )
-    // The tag and the budget come first, before the page system makes the first HIP call.
-    : options_( requireVmmBackend( options ) )
+    // Each check of the options comes first, before the page system makes the first HIP call.
+    : options_( requireValidOptions( options ) )
     , budget_( budgetOf( options_ ) )
     // The budget is kept by planEvictions(), which may go beyond it. The second argument is not the budget: the page
     // system has no limit of its own.
@@ -188,9 +200,8 @@ DemandTextureLoaderImpl::DemandTextureLoaderImpl( const Options& options )
 void DemandTextureLoaderImpl::init()
 {
     assert( !kernels_.module );
-
-    if( options_.maxRequests == 0 )
-        throw std::invalid_argument( "maxRequests cannot be 0" );
+    // The constructor examined the options: requireValidOptions().
+    assert( options_.maxRequests != 0 );
 
     // The kernels are a part of the library. The loader reads no code object file, also not one beside the library.
     logMessage( LogLevel::Debug, "vmm loader: kernels from the library, %zu bytes", kernelsCodeObjectSize );
@@ -1452,13 +1463,6 @@ void DemandTextureLoaderImpl::publishResources( hipStream_t stream, const HostSp
 
     memcpyHtoD( deviceContext_.processedResources, resourceIds, count, stream );
     HIP_CHECK( hipModuleLaunchKernel( kernels_.updateProcessedResources, gridSize, 1, 1, blockSize, 1, 1, 0, stream, args, nullptr ) );
-}
-
-std::unique_ptr<DemandTextureLoader> createDemandTextureLoader( const Options& options )
-{
-    auto loader = std::make_unique<DemandTextureLoaderImpl>( options );
-    loader->init();
-    return std::make_unique<DemandTextureLoaderOwner>( std::move( loader ) );
 }
 
 }  // namespace hip_demand::vmm

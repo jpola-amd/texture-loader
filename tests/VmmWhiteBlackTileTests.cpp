@@ -3,7 +3,6 @@
 
 #include <gtest/gtest.h>
 #include <hip/hip_runtime.h>
-#include <DemandLoading/VmmDemandTextureLoader.h>
 #include <DemandLoading/vmm/DemandTextureLoaderImpl.h>
 #include <DemandLoading/vmm/WhiteBlackTile.h>
 #include "VmmLoaderTestUtils.h"

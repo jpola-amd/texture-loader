@@ -189,7 +189,7 @@ TEST_F(SharedContractDevice, LegacyEntryPointAndTextureZeroAreUnchanged) {
     hip_demand::TextureDescriptor descriptor;
     descriptor.filterMode = hipFilterModePoint;
     const uint8_t pixel[]{64, 128, 192, 255};
-    const uint32_t id = loader.createTextureFromMemory(pixel, 1, 1, 4, descriptor);
+    const uint32_t id = hip_demand::test::hardwareImpl(loader)->createTextureFromMemory(pixel, 1, 1, 4, descriptor);
     ASSERT_EQ(id, 0u);
     hip_demand::DeviceContextBlock block;
     loader.launchPrepare(nullptr, block);

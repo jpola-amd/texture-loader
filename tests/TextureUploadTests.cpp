@@ -122,7 +122,7 @@ TEST_F(LoaderTestFixture, NativeChannelMemoryTextureCanReloadAfterUnload) {
         SCOPED_TRACE(channels);
         auto source = makeSource(0, channels);
         TextureDescriptor desc;
-        auto handle = loader_->createTextureFromMemory(source.pixels.data(), 3, 2, channels, desc);
+        auto handle = hardware_->createTextureFromMemory(source.pixels.data(), 3, 2, channels, desc);
         for (unsigned int pass = 0; pass < 2; ++pass) {
             hipTextureObject_t texture{};
             loadRequestedTexture(*loader_, handle, texture);
@@ -201,7 +201,7 @@ TEST_F(LoaderTestFixture, FilenameHdrAnd16BitPixelsKeepTheirPrecision) {
             }
         }
         TextureDescriptor desc;
-        auto handle = loader_->createTexture(path.string(), desc);
+        auto handle = hardware_->createTexture(path.string(), desc);
         hipTextureObject_t texture{};
         loadRequestedTexture(*loader_, handle, texture);
         hipResourceDesc resource{};

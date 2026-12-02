@@ -348,7 +348,7 @@ TEST_F(TextureLevelsTest, ImageThatNamesMoreLevelsThanTheFullChainGivesTheFullCh
 // Pixels in memory have one level: the texture has one level, for each size.
 TEST_F(TextureLevelsTest, PixelsInMemoryGiveOneLevel) {
     const std::vector<uint8_t> pixels = generateGradientImage(8, 4, 4);
-    const uint32_t handle = loader_->createTextureFromMemory(pixels.data(), 8, 4, 4, pointDescriptor());
+    const uint32_t handle = hardware_->createTextureFromMemory(pixels.data(), 8, 4, 4, pointDescriptor());
     DeviceContextBlock block;
     loader_->launchPrepare(nullptr, block);
     ASSERT_TRUE(matches(block, Backend::HardwareTextures));

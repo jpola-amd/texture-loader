@@ -1377,7 +1377,7 @@ TEST_F( VmmSamplerTest, UdimCellsSampleTheirTextures )
     createLoader( defaultOptions() );
     // A 2x2 grid: white, black, grey and an empty cell.
     const std::vector<std::shared_ptr<ImageSource>> cells{ uniformImage( 255 ), uniformImage( 0 ), uniformImage( 128 ), nullptr };
-    const uint32_t entry = loader_->createUdimTexture( cells, std::vector<TextureDescriptor>( 4 ), 2, 2 );
+    const uint32_t entry = impl_->createUdimTexture( cells, std::vector<TextureDescriptor>( 4 ), 2, 2 );
 
     // Grid coordinates: cell (u, v) spans [u, u + 1) x [v, v + 1); the entry wraps the grid by default.
     const std::vector<SamplePoint> points{ pointAt( 0.5f, 0.5f ), pointAt( 1.5f, 0.5f ), pointAt( 0.5f, 1.5f ),
@@ -1401,7 +1401,7 @@ TEST_F( VmmSamplerTest, UdimChannelSelectsTheTextureOfTheCell )
     createLoader( defaultOptions() );
     // A 2x1 grid of 2 channels: id = entry + cell * 2 + channel.
     const std::vector<std::shared_ptr<ImageSource>> cells{ uniformImage( 255 ), uniformImage( 64 ), uniformImage( 0 ), uniformImage( 192 ) };
-    const uint32_t entry = loader_->createUdimTexture( cells, std::vector<TextureDescriptor>( 4 ), 2, 1, 2 );
+    const uint32_t entry = impl_->createUdimTexture( cells, std::vector<TextureDescriptor>( 4 ), 2, 1, 2 );
 
     const std::vector<SamplePoint> points{ pointAt( 0.5f, 0.5f ), pointAt( 1.5f, 0.5f ) };
     uint32_t                       passes = 0;

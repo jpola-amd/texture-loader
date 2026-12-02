@@ -135,7 +135,7 @@ TEST_F( VmmPreloadTest, UdimCellsAreLoaded )
 {
     createLoader( preloadOptions() );
     // A 2x1 grid whose second cell is empty.
-    const uint32_t entry = loader_->createUdimTexture( { tilesImage(), nullptr }, std::vector<TextureDescriptor>( 2 ), 2, 1 );
+    const uint32_t entry = impl_->createUdimTexture( { tilesImage(), nullptr }, std::vector<TextureDescriptor>( 2 ), 2, 1 );
     prepareLaunch();
 
     ASSERT_TRUE( isTextureLoaded( entry ) );
