@@ -16,18 +16,18 @@ DemandTextureLoader::DemandTextureLoader(const LoaderOptions& options)
 DemandTextureLoader::~DemandTextureLoader() = default;
 
 uint32_t DemandTextureLoader::createTexture(const std::string& filename,
-                                            const TextureDesc& desc) {
+                                            const TextureDescriptor& desc) {
     return impl_->createTexture(filename, desc);
 }
 
 uint32_t DemandTextureLoader::createTexture(std::shared_ptr<ImageSource> imageSource,
-                                            const TextureDesc& desc) {
+                                            const TextureDescriptor& desc) {
     return impl_->createTexture(std::move(imageSource), desc);
 }
 
 uint32_t DemandTextureLoader::createTextureFromMemory(const void* data,
                                                       int width, int height, int channels,
-                                                      const TextureDesc& desc) {
+                                                      const TextureDescriptor& desc) {
     return impl_->createTextureFromMemory(data, width, height, channels, desc);
 }
 

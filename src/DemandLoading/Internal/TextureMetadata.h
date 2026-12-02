@@ -23,7 +23,9 @@ namespace internal {
 struct TextureMetadata {
     std::string filename;
     std::shared_ptr<ImageSource> imageSource;  // Optional: user-provided image source
-    TextureDesc desc{};
+    TextureDescriptor desc{};
+    // The descriptor has no field for the priority. updateEvictionPriority() sets it.
+    EvictionPriority evictionPriority = EvictionPriority::Normal;
     
     // GPU resources
     hipTextureObject_t texObj = 0;
@@ -61,6 +63,7 @@ struct TextureMetadata {
         : filename(std::move(other.filename))
         , imageSource(std::move(other.imageSource))
         , desc(other.desc)
+        , evictionPriority(other.evictionPriority)
         , texObj(other.texObj)
         , array(other.array)
         , mipmapArray(other.mipmapArray)
@@ -87,6 +90,7 @@ struct TextureMetadata {
             filename = std::move(other.filename);
             imageSource = std::move(other.imageSource);
             desc = other.desc;
+            evictionPriority = other.evictionPriority;
             texObj = other.texObj;
             array = other.array;
             mipmapArray = other.mipmapArray;

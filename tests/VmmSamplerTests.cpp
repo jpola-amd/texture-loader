@@ -686,6 +686,52 @@ TEST_F( VmmSamplerTest, Tex2DGradLinearMipMatchesTheHardwareTextureLoader )
     expectMatch( points, vmm, expected, filterTolerance );
 }
 
+// An image with a part of the mip chain: 512 x 512 with 3 of its 10 levels. The texture has exactly the levels of the
+// image: the loader builds no level. A lookup beyond the last level reads the last level. The hardware loader gives
+// the same levels for such an image (TextureLevelsTest.ImageWithAPartOfTheChainGivesExactlyItsLevels).
+TEST_F( VmmSamplerTest, ImageWithAPartOfTheChainGivesExactlyItsLevels )
+{
+    createLoader( defaultOptions() );
+    const auto             image = std::make_shared<TestImage>( 512, 512, 3, TestImage::Pattern::Noise, 0, 4 );
+    const ReferenceSampler reference( *image, hipAddressModeClamp, hipAddressModeClamp );
+
+    TextureDescriptor descriptor{};
+    descriptor.addressMode[0] = hipAddressModeClamp;
+    descriptor.addressMode[1] = hipAddressModeClamp;
+    const uint32_t texture    = loader_->createTexture( image, descriptor );
+
+    // On each level of the image, between two of them, and beyond the last one: where the full chain of 512 x 512 has
+    // its levels 3 to 9, and past that chain.
+    const std::vector<SamplePoint> points = gridPoints( 16, 0.0f, 1.0f, { 0.0f, 0.5f, 1.0f, 1.6f, 2.0f, 2.5f, 3.0f, 5.25f, 9.0f, 12.0f }, 512 );
+    uint32_t                        passes = 0;
+    const std::vector<SampleResult> vmm    = sampleVmm( vmmLod_, texture, points, passes );
+    EXPECT_LE( passes, 3u );
+    const std::vector<SampleResult> expected =
+        referenceResults( points, [&]( const SamplePoint& p ) { return reference.lod( p.x, p.y, p.lod, hipFilterModeLinear ); } );
+    expectMatch( points, vmm, expected, referenceTolerance );
+
+    // The record of the texture has the three levels of the image, with their sizes.
+    const DeviceTextureInfo info = readTextureInfo( texture );
+    EXPECT_EQ( info.mipCount(), 3u );
+    for( uint32_t level = 0; level < 3; ++level )
+    {
+        EXPECT_EQ( info.getMipLevel( level ).width, 512u >> level ) << "level " << level;
+        EXPECT_EQ( info.getMipLevel( level ).height, 512u >> level ) << "level " << level;
+    }
+
+    // tex2DGradLinearMip(), the lookup of Arnold, takes the number of levels from the record: on the levels of the
+    // image, and beyond the last one.
+    const std::vector<SamplePoint>  wholeLevels = gridPoints( 16, 0.0f, 1.0f, { 0.0f, 1.0f, 2.0f, 3.0f, 5.25f, 9.0f }, 512 );
+    const std::vector<SampleResult> linearMip   = sampleVmm( vmmGradLinearMip_, texture, wholeLevels, passes );
+    const std::vector<SampleResult> expectedLinearMip =
+        referenceResults( wholeLevels, [&]( const SamplePoint& p ) { return reference.lod( p.x, p.y, p.lod, hipFilterModeLinear ); } );
+    expectMatch( wholeLevels, linearMip, expectedLinearMip, referenceTolerance );
+
+    // The image fails the read of a level that it does not have. No read failed: the loader asked for no such level.
+    EXPECT_GT( loader_->getStatistics().numTilesRead, 0u );
+    EXPECT_EQ( loader_->getStatistics().numFailedReads, 0u );
+}
+
 // A client with the block: launchPrepare( stream, block ), a kernel that takes the typed context out of the block, and
 // processRequests( stream, block ). Each lookup through the block gives the texels of the same lookup through the
 // typed context.

@@ -200,7 +200,7 @@ TEST_F(LoaderTestFixture, CreateTextureFromImageSource) {
 TEST_F(LoaderTestFixture, CreateTextureFromImageSourceWithDesc) {
     auto imgSource = std::make_shared<MockImageSource>(64, 64, 3);
     
-    TextureDesc desc;
+    TextureDescriptor desc;
     desc.addressMode[0] = hipAddressModeClamp;
     desc.addressMode[1] = hipAddressModeClamp;
     desc.filterMode = hipFilterModePoint;
@@ -260,7 +260,7 @@ TEST_F(LoaderTestFixture, CreateTextureInvalidParams) {
 TEST_F(LoaderTestFixture, CreateTextureWithDescriptor) {
     auto imageData = generateTestImage(64, 64, 4);
     
-    TextureDesc desc;
+    TextureDescriptor desc;
     desc.addressMode[0] = hipAddressModeClamp;
     desc.addressMode[1] = hipAddressModeClamp;
     desc.filterMode = hipFilterModePoint;
@@ -345,6 +345,63 @@ TEST_F(LoaderTestFixture, UpdateEvictionPriority) {
     loader_->updateEvictionPriority(handle, EvictionPriority::High);
     loader_->updateEvictionPriority(handle, EvictionPriority::KeepResident);
     loader_->updateEvictionPriority(handle, EvictionPriority::Normal);
+}
+
+// The descriptor has no field for the priority. Each texture starts with EvictionPriority::Normal,
+// and updateEvictionPriority() sets the priority that decides which texture the loader evicts.
+TEST_F(HipTestFixture, EvictionPriorityStartsNormalAndUpdateDecidesTheEviction) {
+    enum class Change { None, KeepA, HighA, LowB };
+    for (Change change : {Change::None, Change::KeepA, Change::HighA, Change::LowB}) {
+        SCOPED_TRACE(testing::Message() << "change " << static_cast<int>(change));
+        // Three textures of 1024 bytes each, and a budget for two of them. The loader loads A, then
+        // B, then C. For C it evicts A or B.
+        LoaderOptions options;
+        options.maxTextures = 4;
+        options.maxRequestsPerLaunch = 8;
+        options.maxThreads = 1;
+        options.minResidentFrames = 0;
+        options.maxTextureMemory = 2048;
+        options.enableEviction = true;
+        DemandTextureLoader loader(options);
+        const auto pixels = generateTestImage(16, 16, 4);
+        const uint32_t a = loader.createTextureFromMemory(pixels.data(), 16, 16, 4);
+        const uint32_t b = loader.createTextureFromMemory(pixels.data(), 16, 16, 4);
+        const uint32_t c = loader.createTextureFromMemory(pixels.data(), 16, 16, 4);
+        const auto request = [&](uint32_t id) {
+            loader.launchPrepare();
+            const DeviceContext context = loader.getDeviceContext();
+            const uint32_t count = 1;
+            ASSERT_EQ(hipMemcpy(context.requests, &id, sizeof(id), hipMemcpyHostToDevice), hipSuccess);
+            ASSERT_EQ(hipMemcpy(context.requestCount, &count, sizeof(count), hipMemcpyHostToDevice), hipSuccess);
+            ASSERT_EQ(loader.processRequests(nullptr, context), 1u);
+        };
+        const auto resident = [&](uint32_t id) {
+            loader.launchPrepare();
+            EXPECT_EQ(hipDeviceSynchronize(), hipSuccess);
+            hipTextureObject_t texture{};
+            EXPECT_EQ(hipMemcpy(&texture, loader.getDeviceContext().textures + id, sizeof(texture),
+                                hipMemcpyDeviceToHost), hipSuccess);
+            return texture != hipTextureObject_t{};
+        };
+        ASSERT_NO_FATAL_FAILURE(request(a));
+        ASSERT_NO_FATAL_FAILURE(request(b));
+        ASSERT_EQ(loader.getTotalTextureMemory(), 2048u);
+        if (change == Change::KeepA)
+            loader.updateEvictionPriority(a, EvictionPriority::KeepResident);
+        if (change == Change::HighA)
+            loader.updateEvictionPriority(a, EvictionPriority::High);
+        if (change == Change::LowB)
+            loader.updateEvictionPriority(b, EvictionPriority::Low);
+        ASSERT_NO_FATAL_FAILURE(request(c));
+        EXPECT_EQ(loader.getResidentTextureCount(), 2u);
+        EXPECT_EQ(loader.getTotalTextureMemory(), 2048u);
+        EXPECT_TRUE(resident(c));
+        // With no change, A and B have the same priority, Normal: the loader evicts A, which it
+        // loaded first. Each change makes the loader evict B, which it loaded after A.
+        const bool evictsA = change == Change::None;
+        EXPECT_EQ(resident(a), !evictsA);
+        EXPECT_EQ(resident(b), evictsA);
+    }
 }
 
 // ============================================================================

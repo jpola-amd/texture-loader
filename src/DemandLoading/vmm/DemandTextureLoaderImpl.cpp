@@ -1,4 +1,5 @@
 #include "DemandTextureLoaderImpl.h"
+#include "../Internal/TextureDescriptorCheck.h"
 #include "KernelsCodeObject.h"
 #include "WhiteBlackTile.h"
 #include <DemandLoading/Logging.h>
@@ -213,6 +214,7 @@ DemandTextureLoaderImpl::~DemandTextureLoaderImpl()
 
 uint32_t DemandTextureLoaderImpl::createTexture( std::shared_ptr<ImageSource> imageSource, const TextureDescriptor& descriptor )
 {
+    internal::requireValidDescriptor( descriptor, "createTexture" );
     std::lock_guard lock( mutex_ );
 
     if( !imageSource )
@@ -232,6 +234,9 @@ uint32_t DemandTextureLoaderImpl::createUdimTexture( const std::vector<std::shar
                                                      uint32_t                                         vdim,
                                                      uint32_t                                         numChannels )
 {
+    // Each descriptor that the call takes, also that of an empty cell.
+    for( const TextureDescriptor& descriptor : textureDescs )
+        internal::requireValidDescriptor( descriptor, "createUdimTexture" );
     std::scoped_lock lock( mutex_, metadataMutex_ );
 
     constexpr uint32_t maxGridDimension = 0xFFFF;  // DeviceTextureInfo::udimGrid packs udim and vdim into 16 bits each.
@@ -813,7 +818,8 @@ void DemandTextureLoaderImpl::processTextureInfo( hipStream_t stream, DemandText
     info.setFilterMode( texture.descriptor.filterMode );
     info.setMipmapFilterMode( texture.descriptor.mipmapFilterMode );
     info.setNormalizedCoords( texture.descriptor.normalizedCoords );
-    info.setMaxAnisotropy( std::clamp( texture.descriptor.maxAnisotropy, 1u, 16u ) );
+    // createTexture() refused a value outside 1 to 16. The record holds the value in 5 bits.
+    info.setMaxAnisotropy( texture.descriptor.maxAnisotropy );
     // The sampler decodes 8-bit unsigned channels only.
     info.setSRGB( texture.descriptor.sRGB && image.format == HIP_AD_FORMAT_UNSIGNED_INT8 );
     info.setTexel( image.format, image.numChannels, bytesPerTexel );

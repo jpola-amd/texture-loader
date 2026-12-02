@@ -177,17 +177,16 @@ TEST_F(SharedContractDevice, RequiredMipPolicyRejectsUndeclaredBaseOnlyFallback)
 }
 
 TEST_F(SharedContractDevice, LegacyEntryPointAndTextureZeroAreUnchanged) {
-    static_assert(sizeof(hip_demand::TextureDesc) == 28);
+    static_assert(sizeof(hip_demand::TextureDescriptor) == 24);
     static_assert(sizeof(hip_demand::DeviceContext) == 56);
     static_assert(offsetof(hip_demand::DeviceContext, maxTextures) == 40);
     static_assert(offsetof(hip_demand::DeviceContext, samplers) == 48);
-    static_assert(offsetof(hip_demand::TextureDesc, evictionPriority) == 24);
+    static_assert(offsetof(hip_demand::TextureDescriptor, maxAnisotropy) == 20);
     hip_demand::LoaderOptions options;
     options.maxTextures = 2;
     options.maxThreads = 1;
     hip_demand::DemandTextureLoader loader(options);
-    hip_demand::TextureDesc descriptor;
-    descriptor.generateMipmaps = false;
+    hip_demand::TextureDescriptor descriptor;
     descriptor.filterMode = hipFilterModePoint;
     const uint8_t pixel[]{64, 128, 192, 255};
     const uint32_t id = loader.createTextureFromMemory(pixel, 1, 1, 4, descriptor);

@@ -2,7 +2,10 @@
 // Tests for the VMM loader's texture creation, image validation and the page layout of a loaded texture.
 
 #include "VmmLoaderTestUtils.h"
+#include <climits>
+#include <functional>
 #include <stdexcept>
+#include <string>
 #include <type_traits>
 
 namespace hip_demand::vmm::test {
@@ -314,16 +317,116 @@ TEST_F( VmmTextureTest, SrgbFlagIsSetFor8BitUnsignedImagesOnly )
     }
 }
 
-TEST_F( VmmTextureTest, AnisotropyIsClampedTo1To16 )
+// The loader does not clamp maxAnisotropy. It refuses a value outside 1 to 16, and the call uses no id.
+// Before, the loader took each value: it made 0 into 1 and 32 into 16 when it opened the image.
+TEST_F( VmmTextureTest, AnisotropyOutside1To16IsRefused )
 {
     createLoader( defaultOptions() );
     TextureDescriptor descriptor{};
-    descriptor.maxAnisotropy = 0;
-    EXPECT_EQ( loadTextureInfo( loader_->createTexture( image1024(), descriptor ) ).maxAnisotropy(), 1u );
-    descriptor.maxAnisotropy = 32;
-    EXPECT_EQ( loadTextureInfo( loader_->createTexture( image1024(), descriptor ) ).maxAnisotropy(), 16u );
+    for( unsigned int wrong : { 0u, 17u, 32u, 33u, UINT_MAX } )
+    {
+        descriptor.maxAnisotropy = wrong;
+        EXPECT_THROW( loader_->createTexture( image1024(), descriptor ), std::invalid_argument ) << wrong;
+    }
+    EXPECT_EQ( loader_->getStatistics().numTextures, 0u );
+
+    // The two ends of the range are in the record as they are, and the textures have the first two ids.
     descriptor.maxAnisotropy = 16;
-    EXPECT_EQ( loadTextureInfo( loader_->createTexture( image1024(), descriptor ) ).maxAnisotropy(), 16u );
+    const uint32_t most = loader_->createTexture( image1024(), descriptor );
+    EXPECT_EQ( most, 0u );
+    EXPECT_EQ( loadTextureInfo( most ).maxAnisotropy(), 16u );
+    descriptor.maxAnisotropy = 1;
+    const uint32_t least = loader_->createTexture( image1024(), descriptor );
+    EXPECT_EQ( least, 1u );
+    EXPECT_EQ( loadTextureInfo( least ).maxAnisotropy(), 1u );
+}
+
+// A wrong descriptor: an address mode or a filter mode that HIP does not name, and a maxAnisotropy outside 1 to 16.
+// createTexture() and createUdimTexture() examine each descriptor first, and throw std::invalid_argument with the name
+// of the field. The call registers nothing and uses no id. The hardware loader has the same rule
+// (RegistrationErrors.WrongDescriptorIsRefusedFirstAndUsesNoId).
+TEST_F( VmmTextureTest, WrongDescriptorIsRefusedFirstAndUsesNoId )
+{
+    struct Wrong
+    {
+        const char*       field;
+        TextureDescriptor descriptor;
+    };
+    std::vector<Wrong> cases;
+    const auto add = [&cases]( const char* field, void ( *change )( TextureDescriptor& ) ) {
+        TextureDescriptor descriptor{};
+        change( descriptor );
+        cases.push_back( { field, descriptor } );
+    };
+    // HIP names the address modes 0 to 3, and the filter modes 0 and 1. The device record keeps two bits of an address
+    // mode and one bit of a filter mode: 4 would be wrap there, and 2 would be the point filter.
+    add( "addressMode[0]", []( TextureDescriptor& d ) { d.addressMode[0] = static_cast<hipTextureAddressMode>( 4 ); } );
+    add( "addressMode[0]", []( TextureDescriptor& d ) { d.addressMode[0] = static_cast<hipTextureAddressMode>( -1 ); } );
+    add( "addressMode[1]", []( TextureDescriptor& d ) { d.addressMode[1] = static_cast<hipTextureAddressMode>( 4 ); } );
+    add( "filterMode", []( TextureDescriptor& d ) { d.filterMode = static_cast<hipTextureFilterMode>( 2 ); } );
+    add( "filterMode", []( TextureDescriptor& d ) { d.filterMode = static_cast<hipTextureFilterMode>( -1 ); } );
+    add( "mipmapFilterMode", []( TextureDescriptor& d ) { d.mipmapFilterMode = static_cast<hipTextureFilterMode>( 2 ); } );
+    add( "maxAnisotropy", []( TextureDescriptor& d ) { d.maxAnisotropy = 0; } );
+    add( "maxAnisotropy", []( TextureDescriptor& d ) { d.maxAnisotropy = 17; } );
+
+    // The text of the std::invalid_argument that the call throws.
+    const auto refusal = []( const std::function<void()>& call ) -> std::string {
+        try
+        {
+            call();
+        }
+        catch( const std::invalid_argument& e )
+        {
+            return e.what();
+        }
+        catch( const std::exception& e )
+        {
+            ADD_FAILURE() << "the call threw another type of exception: " << e.what();
+            return {};
+        }
+        ADD_FAILURE() << "the call threw nothing";
+        return {};
+    };
+
+    Options options     = defaultOptions();
+    options.maxTextures = 6;
+    createLoader( options );
+    const auto image = image1024();
+    for( const Wrong& wrong : cases )
+    {
+        SCOPED_TRACE( ::testing::Message() << wrong.field << ", maxAnisotropy " << wrong.descriptor.maxAnisotropy );
+        const std::string field = std::string( "TextureDescriptor::" ) + wrong.field;
+        std::string       text  = refusal( [&] { loader_->createTexture( image, wrong.descriptor ); } );
+        EXPECT_NE( text.find( field ), std::string::npos ) << text;
+        // The descriptor comes first: with no image source too, the exception names the descriptor.
+        text = refusal( [&] { loader_->createTexture( nullptr, wrong.descriptor ); } );
+        EXPECT_NE( text.find( field ), std::string::npos ) << text;
+
+        // A grid of 2 x 2 with two empty cells. The wrong descriptor is that of a cell with an image (0), or that of
+        // an empty cell (1).
+        const std::vector<std::shared_ptr<ImageSource>> cells{ image, nullptr, nullptr, image };
+        for( size_t cell : { size_t( 0 ), size_t( 1 ) } )
+        {
+            std::vector<TextureDescriptor> descriptors( 4 );
+            descriptors[cell] = wrong.descriptor;
+            text              = refusal( [&] { loader_->createUdimTexture( cells, descriptors, 2, 2 ); } );
+            EXPECT_NE( text.find( field ), std::string::npos ) << "cell " << cell << ": " << text;
+            // With a wrong grid size too, the exception names the descriptor.
+            text = refusal( [&] { loader_->createUdimTexture( cells, descriptors, 0, 2 ); } );
+            EXPECT_NE( text.find( field ), std::string::npos ) << "cell " << cell << ": " << text;
+        }
+    }
+    // The loader kept no reference to the image of a refused call, and did not open it.
+    EXPECT_EQ( image.use_count(), 1 );
+    EXPECT_FALSE( image->isOpen() );
+    EXPECT_EQ( loader_->getStatistics().numTextures, 0u );
+
+    // No refused call used an id or a place of maxTextures: the loader has its six ids, 0 to 5.
+    EXPECT_EQ( loader_->createTexture( image, TextureDescriptor{} ), 0u );
+    const std::vector<std::shared_ptr<ImageSource>> cells{ image, nullptr, nullptr, image };
+    EXPECT_EQ( loader_->createUdimTexture( cells, std::vector<TextureDescriptor>( 4 ), 2, 2 ), 1u );
+    EXPECT_EQ( loader_->createTexture( image, TextureDescriptor{} ), 5u );
+    EXPECT_THROW( loader_->createTexture( image, TextureDescriptor{} ), std::runtime_error );
 }
 
 TEST_F( VmmTextureTest, TileShapeFollowsTheTexelSize )
