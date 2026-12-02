@@ -2045,6 +2045,112 @@ TEST_F(TextureSamplingTest, ATextureOfOneTexelOfZeroIsZeroThroughEachLookup) {
     EXPECT_EQ(loader_->processRequests(nullptr, block).numTasksTotal(), 0) << "the launch asked for nothing";
 }
 
+// The texture of an image whose read failed, through each lookup, with the descriptors and the lookups of the
+// test above. The image is a float image with 3 channels and 3 mip levels, and none of its texels is zero. The
+// loader gives the texture one texel of zero with 4 channels of 8 bits: each lookup returns zero in each
+// channel, alpha too, and says "resident". No lookup returns the default color of the caller, and none
+// records a request. The sampler record says what the texture object is: 1 x 1 texels and one mip level.
+TEST_F(TextureSamplingTest, ATextureWhoseReadFailedIsZeroThroughEachLookup) {
+    const auto descriptors = zeroTexelDescriptors();
+    std::vector<uint32_t> handles;
+    std::vector<TextureDescriptor> descs;
+    for (size_t i = 0; i < descriptors.size(); ++i) {
+        SCOPED_TRACE(descriptors[i].name);
+        auto source = std::make_shared<TypedImageSource>();
+        source->info.width = source->info.height = 4;
+        source->info.numChannels = 3;
+        source->info.numMipLevels = 3;
+        source->info.format = HIP_AD_FORMAT_FLOAT;
+        source->info.isValid = true;
+        for (unsigned int level = 0; level < 3; ++level) {
+            const size_t side = size_t{4} >> level;
+            const std::vector<float> texels(side * side * 3, .75f);
+            source->mipPixels.emplace_back(texels.size() * sizeof(float));
+            std::memcpy(source->mipPixels.back().data(), texels.data(), source->mipPixels.back().size());
+        }
+        // The read of level 0 fails for one half of the textures, and the read of level 1 for the other half:
+        // the load of these copied level 0 into a mipmapped array before.
+        source->failReadLevel = static_cast<unsigned int>(i % 2);
+        TextureDescriptor desc = descriptors[i].desc;
+        desc.maxAnisotropy = 1 + static_cast<unsigned int>(i % 16);
+        descs.push_back(desc);
+        uint32_t handle = InvalidTextureId;
+        ASSERT_NO_THROW(handle = loader_->createTexture(source, desc));
+        ASSERT_EQ(handle, handles.size());
+        handles.push_back(handle);
+    }
+
+    // The first launch requests each texture.
+    DeviceContextBlock block;
+    const DeviceContext& context = hip_demand::deviceContext(block);
+    loader_->launchPrepare(nullptr, block);
+    ASSERT_EQ(hipDeviceSynchronize(), hipSuccess);
+    ASSERT_TRUE(matches(block, Backend::HardwareTextures));
+    std::vector<SamplingInput> inputs;
+    for (uint32_t handle : handles)
+        inputs.push_back(lookupInput(handle, SamplingPath::LinearMip));
+    std::vector<SamplingResult> results;
+    ASSERT_EQ(harness_.sample(block, inputs, results), hipSuccess);
+    ASSERT_EQ(results.size(), handles.size());
+    for (const SamplingResult& result : results) {
+        EXPECT_EQ(result.resident, 0u);
+        EXPECT_EQ(components(result.value), CallerDefault);
+    }
+    ASSERT_EQ(readRequestCount(context), handles.size());
+
+    // The pass does not throw, and each texture is resident after it.
+    Ticket ticket;
+    ASSERT_NO_THROW(ticket = loader_->processRequests(nullptr, block));
+    EXPECT_EQ(ticket.numTasksTotal(), static_cast<int>(handles.size()));
+    EXPECT_EQ(ticket.numTasksRemaining(), 0);
+    const Statistics stats = loader_->getStatistics();
+    EXPECT_EQ(stats.numResidentTextures, handles.size());
+    EXPECT_EQ(stats.residentTextureBytes, 4 * handles.size());
+    EXPECT_EQ(stats.numFailedReads, handles.size());
+    EXPECT_EQ(stats.numFailedRequests, 0u);
+
+    loader_->launchPrepare(nullptr, block);
+    ASSERT_EQ(hipDeviceSynchronize(), hipSuccess);
+    ASSERT_TRUE(matches(block, Backend::HardwareTextures));
+    ASSERT_NO_FATAL_FAILURE(writeRequestCanary(context));
+    for (size_t i = 0; i < handles.size(); ++i) {
+        SCOPED_TRACE(testing::Message() << "texture " << handles[i] << ": " << descriptors[i].name);
+        // The record, as a kernel reads it: the size and the levels of the texture object, the mip tail at
+        // level 0, the anisotropy and the modes of the descriptor, and the handle of the table.
+        ASSERT_EQ(harness_.sample(block, {inputFor(handles[i], SamplingPath::PagingSampler, 0, 0),
+                                          inputFor(handles[i], SamplingPath::PagingSamplerDesc, 0, 0)},
+                                  results), hipSuccess);
+        ASSERT_EQ(results.size(), 2u);
+        EXPECT_EQ(results[0].resident, 1u);
+        EXPECT_EQ(components(results[0].value), (std::array<float, 4>{1, 1, 1, 0}));
+        EXPECT_EQ(results[1].resident, 1u);
+        EXPECT_EQ(components(results[1].value),
+                  (std::array<float, 4>{static_cast<float>(descs[i].maxAnisotropy),
+                                        static_cast<float>(descs[i].addressMode[0]),
+                                        descs[i].mipmapFilterMode == hipFilterModeLinear ? 1.f : 0.f, 1.f}));
+        // The texture object is a plain array of 1 x 1 texels with 8 bits for each channel.
+        hipTextureObject_t texture{};
+        ASSERT_EQ(hipMemcpy(&texture, context.textures + handles[i], sizeof(texture), hipMemcpyDeviceToHost),
+                  hipSuccess);
+        ASSERT_NE(texture, hipTextureObject_t{});
+        hipResourceDesc resource{};
+        ASSERT_EQ(hipGetTextureObjectResourceDesc(&resource, texture), hipSuccess);
+        ASSERT_EQ(resource.resType, hipResourceTypeArray);
+        hipChannelFormatDesc channel{};
+        hipExtent extent{};
+        unsigned int flags = 0;
+        ASSERT_EQ(hipArrayGetInfo(&channel, &extent, &flags, resource.res.array.array), hipSuccess);
+        EXPECT_EQ(extent.width, 1u);
+        EXPECT_EQ(extent.height, 1u);
+        EXPECT_EQ(channel.x, 8);
+
+        ASSERT_NO_FATAL_FAILURE(expectZeroAndResident(harness_, block, zeroTexelLookups(handles[i])));
+    }
+    ASSERT_NO_FATAL_FAILURE(expectNoRequest(context));
+    EXPECT_EQ(loader_->processRequests(nullptr, block).numTasksTotal(), 0) << "the launch asked for nothing";
+    EXPECT_EQ(loader_->getStatistics().numFailedReads, handles.size()) << "no later pass read an image again";
+}
+
 TEST_F(SamplingHarnessDeviceTest, GetMipLevelMatchesOptixToolkitFootprint) {
     TextureSamplingHarness harness;
     std::filesystem::path module;

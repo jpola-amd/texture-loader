@@ -541,5 +541,136 @@ TEST_F( VmmRunHardwareAbortTest, AbortReturnsWhileAPoolThreadIsHeldInTheLoadOfAT
         ASSERT_NO_FATAL_FAILURE( abortWhileALoadIsHeld( true, internal::HipOperation::MipmapSupport ) );
     }
 }
+
+namespace {
+// An image of 64 x 64 texels with one level whose read waits at a hold point of the test, and then fails.
+class HeldFailingImage : public ImageSource
+{
+  public:
+    explicit HeldFailingImage( std::shared_ptr<HoldPoint> hold )
+        : hold_( std::move( hold ) )
+    {
+        info_.width        = 64;
+        info_.height       = 64;
+        info_.numChannels  = 4;
+        info_.format       = HIP_AD_FORMAT_UNSIGNED_INT8;
+        info_.numMipLevels = 1;
+        info_.isValid      = true;
+    }
+    void open( TextureInfo* info ) override
+    {
+        open_ = true;
+        if( info )
+            *info = info_;
+    }
+    void               close() override { open_ = false; }
+    bool               isOpen() const override { return open_; }
+    const TextureInfo& getInfo() const override { return info_; }
+    bool               readMipLevel( char*, unsigned int, unsigned int, unsigned int, hipStream_t ) override
+    {
+        ++reads_;
+        hold_->hold();
+        return false;
+    }
+    bool               readTile( char*, unsigned int, const Tile&, hipStream_t ) override { return false; }
+    bool               readBaseColor( float4& ) override { return false; }
+    unsigned long long getNumBytesRead() const override { return 0; }
+    double             getTotalReadTime() const override { return 0.0; }
+
+    uint32_t reads() const { return reads_; }
+
+  private:
+    TextureInfo                info_{};
+    std::shared_ptr<HoldPoint> hold_;
+    std::atomic<bool>          open_{ false };
+    std::atomic<uint32_t>      reads_{ 0 };
+};
+}  // namespace
+
+// A load that is in work when abort() comes goes on to its end, also when its read fails. The image source holds
+// the thread of the pass in its read. abort() returns, with no HIP call. The read then returns false: the load
+// counts the failed read and makes the texture of zeros, with its 3 HIP calls, as a load whose read passes makes its
+// texture. The texture is resident in the host state only: launchPrepare() does nothing after abort().
+TEST_F( VmmRunHardwareAbortTest, ALoadWhoseReadFailsAfterAbortGoesOnToItsEnd )
+{
+    std::unique_ptr<DemandTextureLoader> loader = makeLoader( 1 );
+    ASSERT_NE( loader, nullptr );
+    // The image source and the thread of the pass share the hold point: an aborted loader keeps its image sources.
+    const auto         hold  = std::make_shared<HoldPoint>();
+    const auto         image = std::make_shared<HeldFailingImage>( hold );
+    const uint32_t     id    = loader->createTexture( image, TextureDescriptor{} );
+    DeviceContextBlock block;
+    ASSERT_NO_FATAL_FAILURE( launchWithRequests( *loader, block, { id } ) );
+
+    struct Shared
+    {
+        std::mutex mutex;
+        Ticket     ticket;
+    };
+    const auto shared = std::make_shared<Shared>();
+    // The pass has one texture, so its load is on this thread.
+    DetachedCall pass( [shared, loader = loader.get(), stream = stream_, block] {
+        Ticket                      ticket = loader->processRequests( stream, block );
+        std::lock_guard<std::mutex> lock( shared->mutex );
+        shared->ticket = ticket;
+    } );
+    // At each end of the test the thread of the pass is let go. A thread that does not return is still inside the
+    // loader: the loader then stays alive.
+    struct Release
+    {
+        HoldPoint&                            hold;
+        DetachedCall&                         pass;
+        std::unique_ptr<DemandTextureLoader>& loader;
+        ~Release()
+        {
+            hold.release();
+            if( !pass.finished() )
+                (void)loader.release();
+        }
+    } release{ *hold, pass, loader };
+
+    ASSERT_TRUE( hold->reached() ) << "the pass did not come to the read of the image";
+    EXPECT_FALSE( pass.isDone() );
+    EXPECT_EQ( image->reads(), 1u );
+    const size_t hipCallsAtAbort = hipCallCount();
+
+    DetachedCall aborter( [loader = loader.get()] { loader->abort(); } );
+    ASSERT_TRUE( aborter.finished() ) << "abort() waits for the thread that is held in the read";
+    EXPECT_TRUE( loader->isAborted() );
+    EXPECT_FALSE( pass.isDone() ) << "the pass is still in work";
+    EXPECT_EQ( hipCallCount(), hipCallsAtAbort ) << "abort() made a HIP call";
+
+    // The read returns false now. The load goes on to its end.
+    hold->release();
+    ASSERT_TRUE( pass.finished() ) << "the thread that was held did not end its function";
+    Ticket ticket;
+    {
+        std::lock_guard<std::mutex> lock( shared->mutex );
+        ticket = shared->ticket;
+    }
+    EXPECT_EQ( ticket.numTasksTotal(), 1 );
+    EXPECT_EQ( ticket.numTasksRemaining(), 0 );
+    // The allocation of the array of one texel, the copy of the texel, and the texture object.
+    EXPECT_EQ( hipCallCount() - hipCallsAtAbort, 3u ) << "the HIP calls of the texture of zeros";
+    const Statistics statistics = loader->getStatistics();
+    EXPECT_EQ( statistics.numResidentTextures, 1u );
+    EXPECT_EQ( statistics.residentTextureBytes, 4u );
+    EXPECT_EQ( statistics.numFailedReads, 1u );
+    EXPECT_EQ( statistics.numFailedRequests, 0u );
+    EXPECT_EQ( image->reads(), 1u );
+
+    // The device does not get the texture: launchPrepare() makes no HIP call and leaves the block as it is.
+    const size_t       hipCalls = hipCallCount();
+    DeviceContextBlock used;
+    std::memset( static_cast<void*>( &used ), 0xA5, sizeof( used ) );
+    const DeviceContextBlock usedBefore = used;
+    EXPECT_NO_THROW( loader->launchPrepare( stream_, used ) );
+    EXPECT_EQ( std::memcmp( &used, &usedBefore, sizeof( used ) ), 0 );
+    Ticket afterAbort;
+    EXPECT_NO_THROW( afterAbort = loader->processRequests( stream_, block ) );
+    EXPECT_EQ( afterAbort.numTasksTotal(), 0 );
+    EXPECT_EQ( hipCallCount(), hipCalls ) << "a function made a HIP call after abort()";
+    EXPECT_EQ( loader->getStatistics().numFailedReads, 1u );
+}
 }  // namespace test
 }  // namespace hip_demand

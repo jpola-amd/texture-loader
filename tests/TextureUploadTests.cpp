@@ -471,9 +471,10 @@ TEST_P(MipRoundingUploadTest, FloatHalfIntegerHDRAndSRGBPreservation) {
     ASSERT_NO_FATAL_FAILURE(checkReloads(source, true, true));
 }
 
-// The source has 3 of the 4 levels of 8 x 8. A level that fails leaves no texture, and the next
-// load gives the 3 levels of the source.
-TEST_P(MipRoundingUploadTest, FailedSourceLevelNeverPublishesAndCanRetry) {
+// The source has 3 of the 4 levels of 8 x 8. A level that fails makes the whole texture zero: a
+// texture object of one texel, and each lookup gives zero and "resident". After unloadTexture(),
+// with reads that pass, the next load gives the 3 levels of the source.
+TEST_P(MipRoundingUploadTest, AFailedSourceLevelMakesTheTextureZeroAndAnUnloadReadsAgain) {
     for (unsigned int failedLevel : {0u, 1u, 2u}) {
         SCOPED_TRACE(failedLevel);
         auto source = std::make_shared<TypedImageSource>(makeAuthoredMipSource(false));
@@ -485,6 +486,7 @@ TEST_P(MipRoundingUploadTest, FailedSourceLevelNeverPublishesAndCanRetry) {
         source->failReadLevel = failedLevel;
         const auto handle = loader_->createTexture(source, desc);
         ASSERT_NE(handle, InvalidTextureId);
+        const size_t failedReadsBefore = loader_->getStatistics().numFailedReads;
         DeviceContextBlock block;
         loader_->launchPrepare(nullptr, block);
         ASSERT_EQ(hipDeviceSynchronize(), hipSuccess);
@@ -493,21 +495,34 @@ TEST_P(MipRoundingUploadTest, FailedSourceLevelNeverPublishesAndCanRetry) {
         const uint32_t count = 1;
         ASSERT_EQ(hipMemcpy(context.requests, &handle, sizeof(handle), hipMemcpyHostToDevice), hipSuccess);
         ASSERT_EQ(hipMemcpy(context.requestCount, &count, sizeof(count), hipMemcpyHostToDevice), hipSuccess);
-        // A read that the image source failed does not throw. The pass loads nothing, and the log of
-        // the loader has the failure of the texture.
-        LoaderLogCapture log;
-        size_t loaded = 1;
+        // A read that the image source failed does not throw. The pass makes the texture resident
+        // with one texel of zero, and the log of the loader has the failure of the texture.
+        LoaderLogCapture log(LogLevel::Warn);
+        size_t loaded = 0;
         EXPECT_NO_THROW(loaded = loadedByPass(*loader_, nullptr, block));
         const std::string logged = log.stop();
-        EXPECT_EQ(loaded, 0u);
-        EXPECT_EQ(countLines(logged, "texture " + std::to_string(handle) + " did not load"), 1u) << logged;
-        EXPECT_EQ(loader_->getStatistics().numResidentTextures, 0u);
-        EXPECT_EQ(loader_->getStatistics().residentTextureBytes, 0u);
+        EXPECT_EQ(loaded, 1u);
+        EXPECT_EQ(countLines(logged, "texture " + std::to_string(handle) +
+                                         ": the image could not be read and reads as zero"), 1u) << logged;
+        EXPECT_EQ(countLines(logged, "did not load"), 0u) << logged;
+        EXPECT_EQ(loader_->getStatistics().numResidentTextures, 1u);
+        EXPECT_EQ(loader_->getStatistics().residentTextureBytes, 4u);
+        EXPECT_EQ(loader_->getStatistics().numFailedReads, failedReadsBefore + 1);
         loader_->launchPrepare(nullptr, block);
         ASSERT_EQ(hipDeviceSynchronize(), hipSuccess);
         hipTextureObject_t texture{};
         ASSERT_EQ(hipMemcpy(&texture, context.textures + handle, sizeof(texture), hipMemcpyDeviceToHost), hipSuccess);
-        EXPECT_EQ(texture, hipTextureObject_t{});
+        ASSERT_NE(texture, hipTextureObject_t{});
+        // The texture object is a plain array of 1 x 1 texels, and not the mipmapped array of the image.
+        hipResourceDesc resource{};
+        ASSERT_EQ(hipGetTextureObjectResourceDesc(&resource, texture), hipSuccess);
+        ASSERT_EQ(resource.resType, hipResourceTypeArray);
+        hipChannelFormatDesc channel{};
+        hipExtent extent{};
+        unsigned int flags = 0;
+        ASSERT_EQ(hipArrayGetInfo(&channel, &extent, &flags, resource.res.array.array), hipSuccess);
+        EXPECT_EQ(extent.width, 1u);
+        EXPECT_EQ(extent.height, 1u);
         SamplingInput input;
         input.textureId = handle;
         input.path = SamplingPath::Lod;
@@ -515,20 +530,25 @@ TEST_P(MipRoundingUploadTest, FailedSourceLevelNeverPublishesAndCanRetry) {
         std::vector<SamplingResult> results;
         ASSERT_EQ(harness_.sample(block, {input}, results), hipSuccess);
         ASSERT_EQ(results.size(), 1u);
-        EXPECT_EQ(results[0].resident, 0u);
-        EXPECT_EQ(results[0].value.x, input.defaultColor.x);
-        EXPECT_EQ(results[0].value.y, input.defaultColor.y);
-        EXPECT_EQ(results[0].value.z, input.defaultColor.z);
-        EXPECT_EQ(results[0].value.w, input.defaultColor.w);
+        EXPECT_EQ(results[0].resident, 1u);
+        EXPECT_EQ(results[0].value.x, 0.f);
+        EXPECT_EQ(results[0].value.y, 0.f);
+        EXPECT_EQ(results[0].value.z, 0.f);
+        EXPECT_EQ(results[0].value.w, 0.f);
         std::vector<unsigned int> reads;
         for (unsigned int level = 0; level <= failedLevel; ++level)
             reads.push_back(level);
         EXPECT_EQ(source->readLevels, reads);
+        // The texture is resident, so no launch requests it. After an unload the next request reads
+        // the image again: with reads that pass, the texture has the 3 levels of the source.
         source->failReadLevel = std::numeric_limits<unsigned int>::max();
+        loader_->unloadTexture(handle);
+        EXPECT_EQ(loader_->getStatistics().residentTextureBytes, 0u);
         ASSERT_NO_FATAL_FAILURE(loadRequestedTexture(*loader_, handle, texture, block_));
         ASSERT_NO_FATAL_FAILURE(verifyChain(chain, desc, handle, texture));
         reads.insert(reads.end(), {0, 1, 2});
         EXPECT_EQ(source->readLevels, reads);
+        EXPECT_EQ(loader_->getStatistics().numFailedReads, failedReadsBefore + 1);
         loader_->unloadTexture(handle);
         EXPECT_EQ(loader_->getStatistics().residentTextureBytes, 0u);
     }

@@ -429,8 +429,8 @@ A registration:
 - At capacity 4096, registrations use the ids 0 through 4095. A new registration then throws
   `std::runtime_error`. A file name, a source pointer or a nonzero content hash that is registered still gets its id
   when the loader is full. Memory registrations remain distinct. The loader does not use an id again.
-- A registration with a file name does not open the file. A file that is missing or cannot be read registers, and
-  the read fails later, when a launch requests the texture.
+- A registration with a file name does not open the file. A file that is missing or cannot be read registers.
+  When a launch requests the texture, that is a read that fails: see "A launch and its request pass".
 - A registration with an ImageSource opens the source. A source that does not open, and a source whose `open()` or
   `getHash()` throws a standard exception, gives `std::runtime_error`. Metadata that is not valid gives
   `std::invalid_argument`. The pixels are still read only on demand.
@@ -449,8 +449,18 @@ A launch and its request pass:
 - A pass loads two or more textures on the threads of the loader. An error there cannot reach the caller. It goes
   to the log of the loader one time for each texture. So the same HIP error throws when the pass has one texture,
   and goes to the log when it has more. A client must handle both.
-- A read that the image source failed does not throw. The loader logs it one time for the texture.
 - In each of these cases the texture is not resident, and the next launch requests it again.
+- A read that the image source failed does not throw, with each backend. What failed is resident and reads as
+  zero, and `Statistics::numFailedReads` counts it. The loader logs it one time for the texture, at the level
+  `Warn`. No launch requests it again, so the launches of a client come to their end.
+  - With `Backend::Vmm`, what failed is a tile or a mip tail.
+  - With `Backend::HardwareTextures`, it is the whole texture: the loader gives it one texel of zero in place of
+    the image. Each lookup then returns `(0, 0, 0, 0)` and `true`. A read fails when `readMipLevel()` returns
+    false, or when a call of the image source in the load throws an exception of each type. A read that fails
+    for one mip level makes the whole texture zero. `unloadTexture()`, `unloadAll()` and an eviction free such a
+    texture as each other one, and the next request reads the image again.
+  - A HIP error of the texture of zeros is a HIP error of the load: the rules above hold for it, and the failed
+    read has its count and its log line.
 
 `unloadTexture()` and `updateEvictionPriority()` ignore an id that no texture has. The call makes no HIP call, and
 the loader logs the first such id. A device lookup with such an id returns zero and `true`, and records no demand.
