@@ -1396,26 +1396,21 @@ void DemandTextureLoaderImpl::updateEvictionPriority(uint32_t texId, EvictionPri
 // Abort
 // -----------------------------------------------------------------------------
 
+// abort() is for a GPU that can keep a HIP call for ever. So it sets the abort flag, and it does no
+// more:
+//  - It makes no HIP call and frees nothing. A free is a HIP call.
+//  - It takes no lock of the loader. A thread holds mutex_ during HIP calls: in launchPrepare(), in
+//    an eviction of processRequests(), in unloadTexture() and unloadAll(), and in the test of the
+//    mip support of a load. abort() must not wait for such a thread.
+//  - It does not stop the thread pool. A thread of the pool can be inside a HIP call, and a join
+//    waits for it. The threads stay. A load that waits in the queue of the pool finds the flag at
+//    its start and does nothing.
+//  - It completes no ticket: the loader has none in work. The ticket of a pass is complete when
+//    processRequests() returns. Each ticket shares the flag, and it records nothing after abort().
 void DemandTextureLoaderImpl::abort() {
-    // Set aborted flag first to prevent new operations from starting
-    aborted_.store(true, std::memory_order_seq_cst);
-    
-    logMessage(LogLevel::Info, "abort: halting all operations");
-    
-    // Stop thread pool from accepting new work and wait for current tasks
-    if (threadPool_) {
-        threadPool_.reset();
-    }
-    
-    // Unload all textures to free GPU resources
-    {
-        std::lock_guard<std::mutex> lock(mutex_);
-        for (uint32_t i = 0; i < nextTextureId_; ++i) {
-            destroyTexture(i);
-        }
-    }
-    
-    logMessage(LogLevel::Info, "abort: completed gracefully");
+    if (aborted_.exchange(true, std::memory_order_seq_cst))
+        return;
+    logMessage(LogLevel::Warn, "hardware loader: aborted");
 }
 
 bool DemandTextureLoaderImpl::isAborted() const {

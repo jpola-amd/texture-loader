@@ -337,8 +337,8 @@ class DemandTextureLoader
     /// synchronize a stream: see "The end of a loader" above.
     /// After abort() the two backends differ.
     /// VMM: the destructor frees nothing, makes no HIP call and waits for no thread. See abort().
-    /// Hardware textures: abort() freed the textures, and the destructor frees the other
-    /// resources with HIP calls.
+    /// Hardware textures: the destructor frees each resource with HIP calls, and it waits for
+    /// the threads of the loader.
     ~DemandTextureLoader();
     DemandTextureLoader( const DemandTextureLoader& )            = delete;
     DemandTextureLoader& operator=( const DemandTextureLoader& ) = delete;
@@ -437,10 +437,11 @@ class DemandTextureLoader
     /// abort() does not wait for it. getStatistics() and createTexture() make no HIP call, but
     /// they wait for such a caller.
     ///
-    /// Hardware textures. abort() waits for the threads of the loader, and it frees the memory
-    /// of each texture with HIP calls. So it can wait for a HIP call that does not return.
+    /// Hardware textures. abort() makes no HIP call, waits for no thread and frees nothing.
     /// After it, launchPrepare() still fills the block, and unloadTexture() and unloadAll()
-    /// still make their HIP calls. The destructor frees the other resources of the loader.
+    /// still make their HIP calls. The destructor frees each resource of the loader, with HIP
+    /// calls. A load of a texture that a thread has in work when abort() comes goes on to its
+    /// end.
     void abort();
     /// True after abort().
     bool isAborted() const;

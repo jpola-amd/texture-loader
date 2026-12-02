@@ -115,11 +115,14 @@ public:
     /// unloadTexture() for each texture that is registered now.
     void unloadAll() override;
 
-    /// Stops the loader. The call waits for the threads of the loader, and it frees the device
-    /// memory of each texture with HIP calls. So it waits for a HIP call that a thread is inside.
-    /// After it, processRequests() returns a complete ticket with no request, and no texture
-    /// becomes resident. launchPrepare(), unloadTexture() and unloadAll() still do their work.
-    /// Safe to call from any thread. A second call does nothing more.
+    /// Stops the loader after a GPU fault, when a HIP call can never return. The call sets the
+    /// abort flag of the loader, which each ticket of the loader shares. It makes no HIP call, it
+    /// waits for no thread and for no lock that a thread holds during a HIP call, and it frees
+    /// nothing. The threads of the pool stay.
+    /// After it, processRequests() returns a complete ticket with no request, and no load of a
+    /// texture starts. launchPrepare(), unloadTexture() and unloadAll() still do their work.
+    /// A load that a thread has in work when abort() comes goes on to its end.
+    /// Safe to call from any thread. A second call does nothing.
     void abort() override;
     bool isAborted() const override;
 

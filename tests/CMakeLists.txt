@@ -29,6 +29,7 @@ add_executable(texture_loader_tests
     main.cpp
     TextureInfoTests.cpp
     DemandTextureLoaderTests.cpp
+    HardwareAbortTests.cpp
     LoaderClassTests.cpp
     LoaderContractTests.cpp
     LoaderHeaderAlone.cpp
