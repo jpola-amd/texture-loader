@@ -5,7 +5,7 @@ using namespace hip_demand;
 
 // Tile-aware sampling: each screen tile maps to the full 0..1 UV range of its texture.
 __device__ __forceinline__ void renderKernel(
-    DeviceContext ctx,
+    const DeviceContext& ctx,
     float4* output,
     int width, int height,
     const uint32_t* textureIds,
@@ -49,12 +49,13 @@ __device__ __forceinline__ void renderKernel(
 
 // C linkage wrapper for module API
 extern "C" __global__ void renderKernelWrapper(
-    DeviceContext ctx,
+    DeviceContextBlock block,
     float4* output,
     int width, int height,
     const uint32_t* textureIds,
     int numTextures,
     float time)
 {
-    renderKernel(ctx, output, width, height, textureIds, numTextures, time);
+    // The device context of the hardware backend, out of the block of the launch.
+    renderKernel(hip_demand::deviceContext(block), output, width, height, textureIds, numTextures, time);
 }
