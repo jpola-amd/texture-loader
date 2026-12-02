@@ -4,20 +4,29 @@
 #include <hip/hip_runtime.h>
 #include <DemandLoading/DemandTextureLoader.h>
 #include "DemandTextureLoaderImpl.h"
+#include "LoaderImpl.h"
 namespace hip_demand {
+
+namespace {
+// For the functions of the class that only the hardware backend has. The constructor makes the
+// implementation of that backend only.
+hardware::DemandTextureLoaderImpl& hardwareOf(internal::LoaderAccess::Impl& impl) {
+    return static_cast<hardware::DemandTextureLoaderImpl&>(impl);
+}
+}
 
 // -----------------------------------------------------------------------------
 // Public API - Forward to Impl
 // -----------------------------------------------------------------------------
 
 DemandTextureLoader::DemandTextureLoader(const Options& options)
-    : impl_(std::make_unique<Impl>(options)) {}
+    : impl_(std::make_unique<hardware::DemandTextureLoaderImpl>(options)) {}
 
 DemandTextureLoader::~DemandTextureLoader() = default;
 
 uint32_t DemandTextureLoader::createTexture(const std::string& filename,
                                             const TextureDescriptor& desc) {
-    return impl_->createTexture(filename, desc);
+    return hardwareOf(*impl_).createTexture(filename, desc);
 }
 
 uint32_t DemandTextureLoader::createTexture(std::shared_ptr<ImageSource> imageSource,
@@ -28,7 +37,7 @@ uint32_t DemandTextureLoader::createTexture(std::shared_ptr<ImageSource> imageSo
 uint32_t DemandTextureLoader::createTextureFromMemory(const void* data,
                                                       int width, int height, int channels,
                                                       const TextureDescriptor& desc) {
-    return impl_->createTextureFromMemory(data, width, height, channels, desc);
+    return hardwareOf(*impl_).createTextureFromMemory(data, width, height, channels, desc);
 }
 
 void DemandTextureLoader::launchPrepare(hipStream_t stream, DeviceContextBlock& block) {
@@ -44,19 +53,19 @@ Statistics DemandTextureLoader::getStatistics() const {
 }
 
 void DemandTextureLoader::enableEviction(bool enable) {
-    impl_->enableEviction(enable);
+    hardwareOf(*impl_).enableEviction(enable);
 }
 
 void DemandTextureLoader::setMaxTextureMemory(size_t bytes) {
-    impl_->setMaxTextureMemory(bytes);
+    hardwareOf(*impl_).setMaxTextureMemory(bytes);
 }
 
 size_t DemandTextureLoader::getMaxTextureMemory() const {
-    return impl_->getMaxTextureMemory();
+    return hardwareOf(*impl_).getMaxTextureMemory();
 }
 
 void DemandTextureLoader::updateEvictionPriority(uint32_t textureId, EvictionPriority priority) {
-    impl_->updateEvictionPriority(textureId, priority);
+    hardwareOf(*impl_).updateEvictionPriority(textureId, priority);
 }
 
 void DemandTextureLoader::unloadTexture(uint32_t textureId) {

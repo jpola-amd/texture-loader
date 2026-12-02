@@ -23,6 +23,9 @@ namespace hip_demand {
 
 class ImageSource;  // Forward declaration
 class TicketImpl;   // In the source tree.
+namespace internal {
+struct LoaderAccess;  // In the source tree. For the implementations and the tests of the loader.
+}
 
 // Forward declarations
 class TextureRegistry;
@@ -428,8 +431,9 @@ public:
     bool isAborted() const;
 
 private:
-    class Impl;
+    class Impl;  // The implementation of the backend, inside the library.
     std::unique_ptr<Impl> impl_;
+    friend struct internal::LoaderAccess;
 };
 
 } // namespace hip_demand

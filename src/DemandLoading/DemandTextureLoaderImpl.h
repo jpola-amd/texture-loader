@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-// Internal implementation header for DemandTextureLoader
+// The implementation of the hardware backend of DemandTextureLoader. This header is not installed.
 
 #pragma once
 
@@ -11,6 +11,7 @@
 #include "Internal/Utils.h"
 #include "Internal/ImageData.h"
 #include "Internal/HipCalls.h"
+#include "LoaderImpl.h"
 #include "TicketImpl.h"
 
 #include <hip/hip_runtime.h>
@@ -21,33 +22,38 @@
 #include <vector>
 
 namespace hip_demand {
+namespace hardware {
 
-/// Implementation class for DemandTextureLoader (PIMPL pattern)
-class DemandTextureLoader::Impl {
+/// The implementation of the hardware backend: whole textures in hardware texture objects.
+/// DemandTextureLoader holds it behind its hidden Impl (LoaderImpl.h).
+class DemandTextureLoaderImpl final : public internal::LoaderAccess::Impl {
 public:
-    explicit Impl(const Options& options);
-    ~Impl();
+    explicit DemandTextureLoaderImpl(const Options& options);
+    ~DemandTextureLoaderImpl() override;
 
     // Non-copyable
-    Impl(const Impl&) = delete;
-    Impl& operator=(const Impl&) = delete;
+    DemandTextureLoaderImpl(const DemandTextureLoaderImpl&) = delete;
+    DemandTextureLoaderImpl& operator=(const DemandTextureLoaderImpl&) = delete;
 
-    // Public API implementations
+    // The functions of the hidden Impl
+    Backend backend() const override { return Backend::HardwareTextures; }
+    uint32_t createTexture(std::shared_ptr<ImageSource> imageSource, const TextureDescriptor& desc) override;
+    void launchPrepare(hipStream_t stream, DeviceContextBlock& block) override;
+    Ticket processRequests(hipStream_t stream, const DeviceContextBlock& block) override;
+    Statistics getStatistics() const override;
+    void unloadTexture(uint32_t texId) override;
+    void unloadAll() override;
+    void abort() override;
+    bool isAborted() const override;
+
+    // The functions that only this backend has
     uint32_t createTexture(const std::string& filename, const TextureDescriptor& desc);
-    uint32_t createTexture(std::shared_ptr<ImageSource> imageSource, const TextureDescriptor& desc);
     uint32_t createTextureFromMemory(const void* data, int width, int height,
                                      int channels, const TextureDescriptor& desc);
-    void launchPrepare(hipStream_t stream, DeviceContextBlock& block);
-    Ticket processRequests(hipStream_t stream, const DeviceContextBlock& block);
-    Statistics getStatistics() const;
     void enableEviction(bool enable);
     void setMaxTextureMemory(size_t bytes);
     size_t getMaxTextureMemory() const;
     void updateEvictionPriority(uint32_t texId, EvictionPriority priority);
-    void unloadTexture(uint32_t texId);
-    void unloadAll();
-    void abort();
-    bool isAborted() const;
 
 private:
     void initialize();
@@ -146,4 +152,5 @@ private:
     bool mipmapsSupported_ = true;
 };
 
+} // namespace hardware
 } // namespace hip_demand

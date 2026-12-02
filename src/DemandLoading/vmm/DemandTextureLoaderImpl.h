@@ -3,6 +3,7 @@
 #include "../Internal/HipCalls.h"
 #include "../Internal/HipCheck.h"
 #include "../Internal/Utils.h"
+#include "../LoaderImpl.h"
 #include "Lru.h"
 #include "PageSystem.h"
 #include "PinnedUploadPool.h"
@@ -131,7 +132,9 @@ class DemandTextureImpl : NonCopyble
     UdimGrid                     udim{};
 };
 
-class DemandTextureLoaderImpl : public DemandTextureLoader, NonCopyble
+/// The implementation of the VMM backend: tiles in virtual memory. The one loader class holds it behind its hidden
+/// Impl (LoaderImpl.h).
+class DemandTextureLoaderImpl final : public internal::LoaderAccess::Impl, NonCopyble
 {
   public:
     /// The memory budget of the tiles, from Options::maxTextureBytes. "No limit" is the flag, and not a page count:
@@ -158,12 +161,14 @@ class DemandTextureLoaderImpl : public DemandTextureLoader, NonCopyble
 
     void init();
 
+    Backend  backend() const override { return Backend::Vmm; }
     uint32_t createTexture( std::shared_ptr<ImageSource> imageSource, const TextureDescriptor& textureDesc ) override;
+    // Only this backend has the function. Its comment is in DemandLoading/VmmDemandTextureLoader.h.
     uint32_t createUdimTexture( const std::vector<std::shared_ptr<ImageSource>>& imageSources,
                                 const std::vector<TextureDescriptor>&            textureDescs,
                                 uint32_t                                         udim,
                                 uint32_t                                         vdim,
-                                uint32_t                                         numChannels ) override;
+                                uint32_t                                         numChannels );
     void   launchPrepare( hipStream_t stream, DeviceContextBlock& block ) override;
     Ticket processRequests( hipStream_t stream, const DeviceContextBlock& block ) override;
     Statistics getStatistics() const override;
