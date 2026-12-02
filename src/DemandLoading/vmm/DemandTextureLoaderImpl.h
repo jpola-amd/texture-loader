@@ -384,9 +384,10 @@ class DemandTextureLoaderImpl final : public internal::LoaderAccess::Impl, NonCo
     /// nothing, and Ticket::wait() records no event. Nothing becomes resident any more and nothing is freed.
     ///
     /// What abort() cannot stop: a thread that is inside a HIP call or inside a read of an image source. A worker
-    /// ends that call and then leaves its request. A caller that is inside launchPrepare() or processRequests()
-    /// ends that function. getStatistics(), createTexture() and createUdimTexture() make no HIP call, but they
-    /// wait for such a caller.
+    /// ends that call and then leaves its request. A worker that waits for the open of an image by another worker
+    /// starts no call of the image source after abort(): it leaves its request when the other worker is back.
+    /// A caller that is inside launchPrepare() or processRequests() ends that function. getStatistics(),
+    /// createTexture() and createUdimTexture() make no HIP call, but they wait for such a caller.
     ///
     /// The destructor of the one loader class does not destroy an aborted implementation. So it makes no HIP call
     /// and waits for no thread either. It frees nothing: the memory and the mappings of the tiles, the reserved

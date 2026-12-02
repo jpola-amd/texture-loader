@@ -590,6 +590,7 @@ TEST_F( VmmSharedImageTest, TwoThreadsThatRegisterOneObjectGetOneImage )
         const auto                start = std::make_shared<Start>();
         const auto                ids   = std::make_shared<std::array<std::atomic<uint32_t>, threadCount>>();
         std::vector<DetachedCall> calls;
+        calls.reserve( threadCount );
         for( uint32_t i = 0; i < threadCount; ++i )
         {
             ( *ids )[i].store( INVALID_TEXTURE );
