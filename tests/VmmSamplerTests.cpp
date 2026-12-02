@@ -1767,6 +1767,62 @@ TEST_F( VmmSamplerTest, ALookupOfAPreloadedTextureWhoseImageDoesNotOpenIsZeroAnd
     }
 }
 
+// A cell of a UDIM grid whose image does not open is an empty cell: its record is loaded and empty, and it keeps the
+// grid. tex2DGradUdim() returns zero and says "resident" in that cell, and the texels of the other cell beside it.
+// The cell that does not open is the second cell, or the first one, which is the entry of the grid.
+TEST_F( VmmSamplerTest, AUdimCellWhoseImageDoesNotOpenIsAnEmptyCell )
+{
+    for( uint32_t brokenCell : { 1u, 0u } )
+    {
+        SCOPED_TRACE( testing::Message() << "the cell " << brokenCell << " does not open" );
+        createLoader( defaultOptions() );
+        loader_->createTexture( uniformImage( 7 ), TextureDescriptor{} );  // Texture 0, so the grid does not start at 0.
+        const auto image = std::make_shared<FailingOpenImage>( FailingOpenImage::Failure::Throws );
+        std::vector<std::shared_ptr<ImageSource>> cells{ uniformImage( 255 ), uniformImage( 255 ) };
+        cells[brokenCell]    = image;
+        const uint32_t entry = impl_->createUdimTexture( cells, std::vector<TextureDescriptor>( 2 ), 2, 1 );
+        ASSERT_EQ( entry, 1u );
+
+        // Two points in each cell of the grid of 2 x 1 cells.
+        const std::vector<SamplePoint> points{ pointAt( 0.25f, 0.5f ), pointAt( 0.75f, 0.25f ), pointAt( 1.25f, 0.5f ),
+                                               pointAt( 1.75f, 0.75f ) };
+        hip_demand::test::LoaderLogCapture log;
+        uint32_t                           passes = 0;
+        const std::vector<SampleResult>    vmm    = sampleVmm( vmmUdim_, entry, points, passes );
+        const std::string                  logged = log.stop();
+        EXPECT_LE( passes, 4u ) << "the entry, the records of the cells, then the pages of the cell that opens";
+        for( size_t i = 0; i < points.size(); ++i )
+        {
+            const bool inBrokenCell = ( i / 2 ) == brokenCell;
+            EXPECT_EQ( vmm[i].resident, 1u ) << "point " << i;
+            if( inBrokenCell )
+                EXPECT_EQ( maxChannelDifference( vmm[i].value, make_float4( 0.0f, 0.0f, 0.0f, 0.0f ) ), 0.0f )
+                    << "point " << i;
+            else
+                EXPECT_NEAR( vmm[i].value.x, 1.0f, 1.0f / 255.0f ) << "point " << i;
+        }
+
+        const DeviceTextureInfo info = readTextureInfo( entry + brokenCell );
+        EXPECT_TRUE( info.isLoaded() );
+        EXPECT_TRUE( info.isEmpty() );
+        EXPECT_TRUE( info.isUdim() ) << "the record of the cell keeps the grid";
+        EXPECT_EQ( info.udimStartTexture, entry );
+        EXPECT_EQ( info.udim(), 2u );
+        EXPECT_EQ( info.mipCount(), 0u );
+        EXPECT_FALSE( readTextureInfo( entry + 1 - brokenCell ).isEmpty() );
+
+        EXPECT_EQ( hip_demand::test::countLines( logged, "the image did not open" ), 1u ) << logged;
+        const Statistics stats = loader_->getStatistics();
+        EXPECT_EQ( stats.numFailedOpens, 1u );
+        EXPECT_EQ( stats.numFailedRequests, 0u );
+        EXPECT_EQ( stats.numTextures, 3u ) << "a cell whose image did not open has an image: it is a texture";
+        EXPECT_EQ( image->numOpens(), 1u );
+
+        // The end of this loader, before the loop makes the next one.
+        loader_.reset();
+    }
+}
+
 // --- sRGB textures ---
 
 TEST_F( VmmSamplerTest, SrgbTexelsAreDecodedToLinear )
