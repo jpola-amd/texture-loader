@@ -258,6 +258,7 @@ hip_demand::Ticket ticket = loader.processRequests(stream, block);
 | `processRequests(stream, block)` | Load the requests of the launch that used the block |
 | `unloadTexture(id)` / `unloadTextureTiles(id)` | Unload a texture immediately |
 | `getStatistics()` | The counters of the loader, as one `Statistics` struct |
+| `abort()` | Stop the loader after a GPU fault, when a HIP call can never return. The call makes no HIP call, waits for no thread and frees nothing. After it each function returns with no HIP call, and the destructor frees nothing: the memory of the loader is lost. To get the memory back, destroy the loader and do not call `abort()` |
 
 #### The device context block
 

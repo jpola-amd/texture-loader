@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: MIT
 // Tests of the one loader class: its constructor selects the backend, and it refuses a client that was compiled with
-// another header. The destructor keeps an aborted VMM implementation alive.
+// another header. The destructor keeps an aborted implementation of each backend alive.
 //
 // The suites LoaderClass and LoaderClassTest run with the tests of the hardware loader ("--gtest_filter=-Vmm*"). Their
 // tests make a loader of each backend, and they destroy each loader.
 // The suite VmmLoaderClassTest runs with the tests of the VMM loader ("--gtest_filter=Vmm*"). Its test leaves an
-// aborted VMM implementation alive, as the VMM lifecycle tests do. No test of that run resets the device.
+// aborted implementation of each backend alive, as the VMM lifecycle tests do. No test of that run resets the device.
 
 #include "TestUtils.h"
 #include <DemandLoading/DeviceContext.h>
@@ -119,7 +119,7 @@ std::string refusalOf( Call&& call )
 }
 
 // A device that can make a loader of each backend, and one stream. The fixture does not reset the device at its
-// end, as the fixture of the VMM tests: a test can leave an aborted VMM implementation alive.
+// end, as the fixture of the VMM tests: a test can leave an aborted implementation alive.
 class LoaderClassTest : public ::testing::Test
 {
   protected:
@@ -315,11 +315,10 @@ TEST_F( LoaderClassTest, AClientWithAnotherHeaderIsRefused )
 
 // The destructor of the class after abort(). The loader keeps each image source until it is destroyed, so a weak
 // pointer to an image source says whether the implementation was destroyed.
-// VMM: an aborted implementation stays alive, with all that it holds. A worker or the stream callback of a pass can
-// still come to it.
-// Hardware textures: abort() frees with HIP calls and stops the threads, and the destructor frees the rest. So the
-// implementation is destroyed. A later task makes the rule of the VMM backend that of both.
-TEST_F( VmmLoaderClassTest, TheDestructorKeepsOnlyAnAbortedVmmImplementationAlive )
+// An aborted implementation of each backend stays alive, with all that it holds: its destructor makes HIP calls and
+// joins the threads of the loader, and a thread of the loader or the stream callback of a pass can still come to it.
+// An implementation that is not aborted is destroyed.
+TEST_F( VmmLoaderClassTest, TheDestructorKeepsAnAbortedImplementationAlive )
 {
     for( Backend backend : { Backend::HardwareTextures, Backend::Vmm } )
     {
@@ -339,8 +338,7 @@ TEST_F( VmmLoaderClassTest, TheDestructorKeepsOnlyAnAbortedVmmImplementationAliv
                     EXPECT_TRUE( loader.isAborted() );
                 }
             }
-            const bool staysAlive = aborted && backend == Backend::Vmm;
-            EXPECT_EQ( !image.expired(), staysAlive );
+            EXPECT_EQ( !image.expired(), aborted );
         }
     }
 }

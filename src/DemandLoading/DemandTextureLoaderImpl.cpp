@@ -226,6 +226,8 @@ void DemandTextureLoaderImpl::initialize() {
 DemandTextureLoaderImpl::~DemandTextureLoaderImpl() {
     // The request pass does its work in the call of processRequests(), and its ticket is complete
     // when that call returns. So no pass is in work here: the destructor waits for none.
+    // The one loader class does not destroy an aborted implementation: this destructor joins the
+    // threads of the pool and makes HIP calls, and after a GPU fault neither can have an end.
     releaseResources();
 }
 
@@ -239,12 +241,16 @@ void DemandTextureLoaderImpl::releaseResources() noexcept {
     };
     try {
         if (deviceKnown_)
-            warn(hipSetDevice(device_), "hipSetDevice");
+            warn(hipCalls_.call(HipOperation::Teardown, [&] { return hipSetDevice(device_); }), "hipSetDevice");
 
         // Destroy thread pool first - ensures all loading tasks complete
         threadPool_.reset();
 
-        unloadAll();
+        // Not unloadAll(): that function does nothing for an aborted loader, and this function
+        // frees each texture in each state of the loader.
+        std::lock_guard<std::mutex> lock(mutex_);
+        for (uint32_t i = 0; i < nextTextureId_; ++i)
+            destroyTexture(i);
     } catch (const std::exception& e) {
         logMessage(LogLevel::Error, "Loader teardown: %s", e.what());
     } catch (...) {
@@ -252,7 +258,7 @@ void DemandTextureLoaderImpl::releaseResources() noexcept {
     }
 
     const auto freeHost = [&](void* pointer, const char* step) {
-        if (pointer) warn(hipHostFree(pointer), step);
+        if (pointer) warn(hipCalls_.call(HipOperation::Teardown, [&] { return hipHostFree(pointer); }), step);
     };
     freeHost(h_residentFlags_, "hipHostFree(residentFlags)");
     freeHost(h_textures_, "hipHostFree(textures)");
@@ -266,7 +272,7 @@ void DemandTextureLoaderImpl::releaseResources() noexcept {
     h_requestStats_ = nullptr;
 
     const auto freeDevice = [&](void* pointer, const char* step) {
-        if (pointer) warn(hipFree(pointer), step);
+        if (pointer) warn(hipCalls_.call(HipOperation::Teardown, [&] { return hipFree(pointer); }), step);
     };
     freeDevice(deviceContext_.residentFlags, "hipFree(residentFlags)");
     freeDevice(deviceContext_.textures, "hipFree(textures)");
@@ -601,6 +607,10 @@ DeviceContext DemandTextureLoaderImpl::launchContext() const {
 }
 
 void DemandTextureLoaderImpl::launchPrepare(hipStream_t stream, DeviceContextBlock& block) {
+    // An aborted loader makes no HIP call and leaves the block as it is. The read comes before the
+    // lock of the loader: a thread can hold that lock inside a HIP call that has no end.
+    if (aborted_.load(std::memory_order_acquire))
+        return;
     queueLaunchUploads(stream);
     // The one place that writes the number of registered textures for the device: the context in
     // the block has the number of this moment. A block of before does not follow a registration.
@@ -815,7 +825,7 @@ bool DemandTextureLoaderImpl::loadTexture(uint32_t texId) {
         return false;
     }
     const std::string where = "the load of texture " + std::to_string(texId);
-    const hipError_t deviceError = hipSetDevice(device_);
+    const hipError_t deviceError = hipCalls_.call(HipOperation::SetDevice, [&] { return hipSetDevice(device_); });
     if (deviceError != hipSuccess)
         throw std::runtime_error(hipFailureText(where.c_str(), "hipSetDevice", deviceError));
 
@@ -962,7 +972,9 @@ bool DemandTextureLoaderImpl::loadTexture(uint32_t texId) {
                 hipMipmappedArray_t testArray = nullptr;
                 hipChannelFormatDesc testChannelDesc = hipCreateChannelDesc<uchar4>();
                 hipExtent testExtent = make_hipExtent(1, 1, 0);
-                hipError_t testErr = hipMallocMipmappedArray(&testArray, &testChannelDesc, testExtent, 1);
+                hipError_t testErr = hipCalls_.call(HipOperation::MipmapSupport, [&] {
+                    return hipMallocMipmappedArray(&testArray, &testChannelDesc, testExtent, 1);
+                });
                 
                 if (testErr != hipSuccess) {
                     mipmapsSupported_ = false;
@@ -971,7 +983,8 @@ bool DemandTextureLoaderImpl::loadTexture(uint32_t texId) {
                               << "    Falling back to non-mipmapped textures for all loads.\n"
                               << "    This may result in aliasing artifacts at distance.\n" << std::endl;
                 } else {
-                    HIP_CHECK(hipFreeMipmappedArray(testArray)); // Ignore cleanup errors during capability test
+                    // An error of this free throws, as each HIP error of a load.
+                    HIP_CHECK(hipCalls_.call(HipOperation::MipmapSupport, [&] { return hipFreeMipmappedArray(testArray); }));
                     mipmapsSupported_ = true;
                 }
                 mipmapsSupportChecked_ = true;
@@ -996,7 +1009,9 @@ bool DemandTextureLoaderImpl::loadTexture(uint32_t texId) {
         hipArray_t level0Array = nullptr;
         if (err == hipSuccess) {
             step = "hipGetMipmappedArrayLevel";
-            err = hipGetMipmappedArrayLevel(&level0Array, info.mipmapArray, 0);
+            err = hipCalls_.call(HipOperation::MipLevel, [&] {
+                return hipGetMipmappedArrayLevel(&level0Array, info.mipmapArray, 0);
+            });
         }
         if (err == hipSuccess) {
             step = "hipMemcpy2DToArray";
@@ -1150,7 +1165,9 @@ bool DemandTextureLoaderImpl::uploadSourceMipLevels(hipMipmappedArray_t mipmapAr
             next.isFloat() != baseImage.isFloat())
             return false;
         hipArray_t levelArray;
-        error = hipGetMipmappedArrayLevel(&levelArray, mipmapArray, level);
+        error = hipCalls_.call(HipOperation::MipLevel, [&] {
+            return hipGetMipmappedArrayLevel(&levelArray, mipmapArray, level);
+        });
         if (error != hipSuccess)
             return false;
         error = hipCalls_.call(HipOperation::Upload, [&] {
@@ -1312,6 +1329,10 @@ void DemandTextureLoaderImpl::evictIfNeeded(size_t requiredMemory) {
 }
 
 void DemandTextureLoaderImpl::unloadTexture(uint32_t texId) {
+    // An aborted loader frees nothing and makes no HIP call. The read comes before the lock, as in
+    // launchPrepare().
+    if (aborted_.load(std::memory_order_acquire))
+        return;
     std::lock_guard<std::mutex> lock(mutex_);
     if (texId >= nextTextureId_) {
         // No texture has this id. The call does nothing and makes no HIP call. The loader logs
@@ -1325,6 +1346,9 @@ void DemandTextureLoaderImpl::unloadTexture(uint32_t texId) {
 }
 
 void DemandTextureLoaderImpl::unloadAll() {
+    // An aborted loader frees nothing and makes no HIP call.
+    if (aborted_.load(std::memory_order_acquire))
+        return;
     std::lock_guard<std::mutex> lock(mutex_);
     for (uint32_t i = 0; i < nextTextureId_; ++i) {
         destroyTexture(i);
@@ -1389,26 +1413,21 @@ void DemandTextureLoaderImpl::updateEvictionPriority(uint32_t texId, EvictionPri
 // Abort
 // -----------------------------------------------------------------------------
 
+// abort() is for a GPU that can keep a HIP call for ever. So it sets the abort flag, and it does no
+// more:
+//  - It makes no HIP call and frees nothing. A free is a HIP call.
+//  - It takes no lock of the loader. A thread holds mutex_ during HIP calls: in launchPrepare(), in
+//    an eviction of processRequests(), in unloadTexture() and unloadAll(), and in the test of the
+//    mip support of a load. abort() must not wait for such a thread.
+//  - It does not stop the thread pool. A thread of the pool can be inside a HIP call, and a join
+//    waits for it. The threads stay. A load that waits in the queue of the pool finds the flag at
+//    its start and does nothing.
+//  - It completes no ticket: the loader has none in work. The ticket of a pass is complete when
+//    processRequests() returns. Each ticket shares the flag, and it records nothing after abort().
 void DemandTextureLoaderImpl::abort() {
-    // Set aborted flag first to prevent new operations from starting
-    aborted_.store(true, std::memory_order_seq_cst);
-    
-    logMessage(LogLevel::Info, "abort: halting all operations");
-    
-    // Stop thread pool from accepting new work and wait for current tasks
-    if (threadPool_) {
-        threadPool_.reset();
-    }
-    
-    // Unload all textures to free GPU resources
-    {
-        std::lock_guard<std::mutex> lock(mutex_);
-        for (uint32_t i = 0; i < nextTextureId_; ++i) {
-            destroyTexture(i);
-        }
-    }
-    
-    logMessage(LogLevel::Info, "abort: completed gracefully");
+    if (aborted_.exchange(true, std::memory_order_seq_cst))
+        return;
+    logMessage(LogLevel::Warn, "hardware loader: aborted");
 }
 
 bool DemandTextureLoaderImpl::isAborted() const {

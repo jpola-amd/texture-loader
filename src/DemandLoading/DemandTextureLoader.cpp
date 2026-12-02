@@ -46,11 +46,10 @@ DemandTextureLoader::DemandTextureLoader( const Options& options, uint32_t inter
 
 DemandTextureLoader::~DemandTextureLoader()
 {
-    // An aborted VMM implementation stays alive, with all that it holds. Its destructor makes HIP calls and joins
-    // the workers, and a worker or the stream callback of a pass can still come to it after abort().
-    // The hardware implementation is destroyed also after abort(): its abort() freed the textures with HIP calls and
-    // stopped its threads, and its destructor frees the rest.
-    if( impl_ && impl_->backend() == Backend::Vmm && impl_->isAborted() )
+    // An aborted implementation of each backend stays alive, with all that it holds. Its destructor makes HIP
+    // calls and joins the threads of the loader, and after a GPU fault neither can have an end. A thread of the
+    // loader or the stream callback of a pass can also still come to the implementation after abort().
+    if( impl_ && impl_->isAborted() )
         (void)impl_.release();
 }
 

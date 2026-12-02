@@ -811,12 +811,19 @@ TEST_P(RegistrationInitialization, PartialFailureThrowsAndTheNextLoaderWorks) {
         faults.state->fail(operation, hipErrorOutOfMemory, invocation);
         const std::string text = thrownText<std::runtime_error>([] { DemandTextureLoader loader(smallOptions()); });
         EXPECT_TRUE(namesHipError(text, hipErrorOutOfMemory)) << text;
-        // The constructor stopped at the call that failed: that call is the last one of the hook.
-        const auto records = faults.state->records();
+        // The constructor stopped at the call that failed: that call is the last one of the hook
+        // before the calls of the cleanup. A constructor that throws frees what it made, and the
+        // hook has each of these calls too.
+        auto records = faults.state->records();
+        while (!records.empty() && records.back().operation == HipOperation::Teardown)
+            records.pop_back();
         ASSERT_FALSE(records.empty());
         EXPECT_EQ(records.back().operation, operation);
         EXPECT_EQ(records.back().error, hipErrorOutOfMemory);
         EXPECT_TRUE(records.back().injected);
+        // The cleanup made no call before the fault.
+        for (const auto& record : records)
+            EXPECT_NE(record.operation, HipOperation::Teardown);
     }
     // The constructor that threw left the device in a state that works: the next loader loads a texture.
     DemandTextureLoader loader(smallOptions());
@@ -1547,6 +1554,43 @@ TEST_F(HardwareStatisticsTest, GetStatisticsMakesNoHipCall) {
     // The hook still records: the next pass adds its calls.
     request(loader, {b}, 1);
     EXPECT_GT(faults.state->records().size(), before);
+}
+
+// Each HIP call of the hardware loader goes through the hook, also the calls that no test makes
+// fail: hipSetDevice() of a load, the test of the mip support, hipGetMipmappedArrayLevel(), and
+// the calls of the destructor. A test that says "no HIP call" counts the records, so it depends on
+// that. A place that makes no HIP call leaves a record that hipCallCount() does not count.
+TEST_F(RegistrationErrors, TheHookHasEachHipCallOfALoadAndOfTheDestructor) {
+    ScopedFaults faults;
+    const auto countOf = [&](HipOperation operation) {
+        size_t count = 0;
+        for (const auto& record : faults.state->records())
+            count += record.operation == operation ? 1 : 0;
+        return count;
+    };
+    {
+        DemandTextureLoader loader(smallOptions());
+        // A registration makes no HIP call. Its checkpoints leave records that are no HIP call.
+        const size_t hipCalls = faults.state->hipCallCount();
+        const size_t records = faults.state->records().size();
+        ASSERT_EQ(hipCalls, records) << "each record of the constructor is a HIP call";
+        const uint32_t id = loader.createTexture(sourceWithLevels(true), TextureDescriptor{});
+        EXPECT_EQ(faults.state->hipCallCount(), hipCalls);
+        EXPECT_GT(faults.state->records().size(), records);
+
+        // The load of a texture with two levels, on the thread of the caller.
+        request(loader, {id}, 1);
+        EXPECT_GT(faults.state->hipCallCount(), hipCalls);
+        EXPECT_EQ(countOf(HipOperation::SetDevice), 1u);
+        // The test of the mip support: an allocation and its free. A device with no mip support
+        // fails the allocation, and the load then asks for no level.
+        const size_t supportCalls = countOf(HipOperation::MipmapSupport);
+        EXPECT_TRUE(supportCalls == 1 || supportCalls == 2) << supportCalls;
+        EXPECT_EQ(countOf(HipOperation::MipLevel), supportCalls == 2 ? 2u : 0u) << "one for each level";
+        EXPECT_EQ(countOf(HipOperation::Teardown), 0u);
+    }
+    // The destructor: hipSetDevice(), and the free of five pinned buffers and of five device buffers.
+    EXPECT_EQ(countOf(HipOperation::Teardown), 11u);
 }
 } // namespace
 } // namespace test

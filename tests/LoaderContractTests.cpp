@@ -17,15 +17,17 @@
 // with the tests of the hardware loader ("--gtest_filter=-Vmm*"). The instantiation "Vmm" has the tests of the VMM
 // backend. It runs with the tests of the VMM loader ("--gtest_filter=Vmm*"). A test of both runs can make a loader of
 // the other backend too.
-// No test of this file calls abort(). An aborted loader can stay alive with device memory and a thread. A test that
-// aborts a loader must run in a suite whose full name starts with "Vmm", for each backend: no test of that run resets
-// the device.
+// No test of LoaderContractTest calls abort(). An aborted loader of each backend stays alive with its device memory
+// and its threads. A test that aborts a loader must run in a suite whose full name starts with "Vmm", for each
+// backend: no test of that run resets the device. The tests of abort() are in LoaderAbortContractTest. Its
+// instantiation "VmmRun" has both backends, and it runs with the tests of the VMM loader.
 
 #include <gtest/gtest.h>
 #include <hip/hip_runtime.h>
 
 #include "LoaderContractTestData.h"
 #include "TestUtils.h"
+#include "TicketTestUtils.h"
 #include <DemandLoading/DemandTextureLoader.h>
 #include <DemandLoading/Internal/HipCalls.h>
 #include <ImageSource/ImageSource.h>
@@ -448,6 +450,21 @@ class LoaderContractTest : public ::testing::TestWithParam<Backend>
     // the stream of the loader. It ends when the samples are on the host.
     void launch( Client& client, const std::vector<ContractLookup>& lookups, Launch& result )
     {
+        DeviceContextBlock block;
+        ASSERT_NO_FATAL_FAILURE( launchWithNoPass( client, lookups, result, block ) );
+
+        // The pass of the launch. The test waits for its ticket before the next launchPrepare().
+        ASSERT_NO_THROW( result.ticket = client.loader->processRequests( client.stream, block ) );
+        result.ticket.wait();
+        EXPECT_EQ( result.ticket.numTasksRemaining(), 0 ) << "a ticket is complete after wait()";
+        EXPECT_GE( result.ticket.numTasksTotal(), 0 );
+        client.tickets.push_back( result.ticket );
+    }
+
+    // The first part of launch(): launchPrepare(), the comparison of the block, and the launch. The block is that of
+    // the launch: the device has the requests of the launch, and no pass took them.
+    void launchWithNoPass( Client& client, const std::vector<ContractLookup>& lookups, Launch& result, DeviceContextBlock& block )
+    {
         ASSERT_NE( client.loader, nullptr );
         ASSERT_FALSE( lookups.empty() );
         ASSERT_LE( lookups.size(), MaxLookups );
@@ -456,7 +473,6 @@ class LoaderContractTest : public ::testing::TestWithParam<Backend>
         const size_t sampleBytes = count * sizeof( ContractSample );
         std::memcpy( hostLookups_, lookups.data(), lookupBytes );
 
-        DeviceContextBlock block;
         ASSERT_NO_THROW( client.loader->launchPrepare( client.stream, block ) );
         ASSERT_TRUE( matches( block, client.backend ) ) << "the block has the tag " << static_cast<uint32_t>( block.backend );
 
@@ -476,13 +492,6 @@ class LoaderContractTest : public ::testing::TestWithParam<Backend>
                 return sample.sampler == static_cast<uint32_t>( client.backend ) && sample.resident <= 1;
             } ) );
         ASSERT_EQ( sampled, count ) << "each lookup of the launch goes through the sampler of " << nameOf( client.backend );
-
-        // The pass of the launch. The test waits for its ticket before the next launchPrepare().
-        ASSERT_NO_THROW( result.ticket = client.loader->processRequests( client.stream, block ) );
-        result.ticket.wait();
-        EXPECT_EQ( result.ticket.numTasksRemaining(), 0 ) << "a ticket is complete after wait()";
-        EXPECT_GE( result.ticket.numTasksTotal(), 0 );
-        client.tickets.push_back( result.ticket );
     }
 
     // Launches until each lookup is resident. `last` is the last launch.
@@ -541,6 +550,25 @@ class LoaderContractTest : public ::testing::TestWithParam<Backend>
 #define SKIP_WITHOUT_BOTH_BACKENDS()                                                                                   \
     if( !vmmSupported_ )                                                                                               \
     GTEST_SKIP() << "No virtual memory management: the device cannot make a loader of each backend"
+
+// The same fixture, for the tests that abort a loader. An aborted loader of each backend stays alive with its device
+// memory and its threads. So the instantiation of this suite has a name that starts with "Vmm" for both backends,
+// and its tests run with the tests of the VMM loader: no test of that run resets the device.
+// A test of this suite does not end an aborted loader with endOf(): that function is for a loader that is not
+// aborted. It destroys the loader, and the destructor frees nothing.
+class LoaderAbortContractTest : public LoaderContractTest
+{
+  protected:
+    // The options of a loader that the test aborts. An aborted loader keeps the addresses that it reserved. So the
+    // VMM loader reserves 4096 pages, which are 256 MiB of addresses, and not the 256 GiB of the default: many runs
+    // of a test in one process then leave room.
+    static Options abortOptionsOf( Backend backend )
+    {
+        Options options             = optionsOf( backend );
+        options.vmm.maxVirtualPages = 4096;
+        return options;
+    }
+};
 
 }  // namespace
 
@@ -1156,6 +1184,178 @@ TEST_P( LoaderContractTest, TheEndOfALoader )
 
 INSTANTIATE_TEST_SUITE_P( HardwareTextures, LoaderContractTest, ::testing::Values( Backend::HardwareTextures ) );
 INSTANTIATE_TEST_SUITE_P( Vmm, LoaderContractTest, ::testing::Values( Backend::Vmm ) );
+
+// "Stops the loader after a GPU fault": what a client sees after abort(), the same for both backends.
+//  - isAborted() is true, and a second abort() does nothing.
+//  - launchPrepare() leaves the block as it is.
+//  - processRequests() returns a complete ticket with no request. The loader does not read the block, and nothing
+//    loads: the launch before abort() asked for a texture, and the loader reads no texel of its image.
+//  - unloadTexture() and unloadAll() do nothing: nothing is freed.
+//  - createTexture() still registers.
+//  - The destructor frees nothing: the loader keeps its image sources and its device memory.
+// The count of the hook of the library is exact for the hardware backend only: see LoaderHipRecords.
+TEST_P( LoaderAbortContractTest, AfterAbortTheLoaderDoesNothing )
+{
+    const Backend    backend     = GetParam();
+    const size_t     freeAtStart = freeDeviceMemory();
+    LoaderHipRecords records;
+    Client&          client = makeClient( abortOptionsOf( backend ) );
+    ASSERT_NE( client.loader, nullptr );
+    DemandTextureLoader& loader = *client.loader;
+
+    // A texture that is resident: its image has 4 MiB at level 0, so the free memory of the device shows it. And a
+    // texture that no pass loaded.
+    auto                       first  = std::make_shared<ContractImage>( 1024, 1024, 131 );
+    const auto                 second = std::make_shared<ContractImage>( 256, 256, 132 );
+    std::weak_ptr<ImageSource> kept   = first;
+    ASSERT_NO_FATAL_FAILURE( registerAndLoad( client, first, 0 ) );
+    uint32_t secondId = InvalidTextureId;
+    ASSERT_NO_THROW( secondId = loader.createTexture( second, pointDescriptor() ) );
+    ASSERT_EQ( secondId, 1u );
+
+    // The last launch before abort(). It asks for the second texture, and no pass takes its requests.
+    const std::vector<ContractLookup> lookups = texelCenters( secondId, *second );
+    Launch                            lastLaunch;
+    DeviceContextBlock                block;
+    ASSERT_NO_FATAL_FAILURE( launchWithNoPass( client, lookups, lastLaunch, block ) );
+    ASSERT_EQ( residentCount( lastLaunch.samples, { 0, lookups.size() } ), 0u ) << "the control: the launch asked for "
+                                                                                   "the second texture";
+    ASSERT_EQ( second->wholeLevelZeroReads() + second->tileReads(), 0u );
+    const Statistics before     = loader.getStatistics();
+    const size_t     freeBefore = freeDeviceMemory();
+    ASSERT_LT( freeBefore, freeAtStart ) << "the control: the free memory of the device shows the texture of the "
+                                            "loader";
+    const size_t hipCalls = records.state->hipCallCount();
+
+    EXPECT_FALSE( loader.isAborted() );
+    loader.abort();
+    EXPECT_TRUE( loader.isAborted() );
+    loader.abort();
+    EXPECT_TRUE( loader.isAborted() );
+
+    // launchPrepare() leaves the block as it is: a block with bytes of before, and the block of the last launch.
+    DeviceContextBlock used;
+    std::memset( static_cast<void*>( &used ), 0xA5, sizeof( used ) );
+    const DeviceContextBlock usedBefore  = used;
+    const DeviceContextBlock blockBefore = block;
+    EXPECT_NO_THROW( loader.launchPrepare( client.stream, used ) );
+    EXPECT_NO_THROW( loader.launchPrepare( client.stream, block ) );
+    EXPECT_EQ( std::memcmp( &used, &usedBefore, sizeof( used ) ), 0 );
+    EXPECT_FALSE( matches( used, backend ) );
+    EXPECT_EQ( std::memcmp( &block, &blockBefore, sizeof( block ) ), 0 );
+
+    // processRequests() returns a complete ticket with no request, also for an empty block. Nothing loads.
+    Ticket afterAbort, ofEmptyBlock;
+    ASSERT_NO_THROW( afterAbort = loader.processRequests( client.stream, block ) );
+    ASSERT_NO_THROW( ofEmptyBlock = loader.processRequests( client.stream, DeviceContextBlock{} ) );
+    afterAbort.wait();
+    ofEmptyBlock.wait();
+    EXPECT_EQ( afterAbort.numTasksTotal(), 0 );
+    EXPECT_EQ( afterAbort.numTasksRemaining(), 0 );
+    EXPECT_EQ( ofEmptyBlock.numTasksTotal(), 0 );
+    EXPECT_EQ( ofEmptyBlock.numTasksRemaining(), 0 );
+    // The stream of a device that works runs what it has. No work of the loader comes after it.
+    ASSERT_EQ( hipStreamSynchronize( client.stream ), hipSuccess );
+    EXPECT_EQ( second->wholeLevelZeroReads() + second->tileReads(), 0u ) << "the loader read the image of the "
+                                                                            "texture that the launch asked for";
+
+    // unloadTexture() and unloadAll() do nothing, also for an id that no texture has. Each counter is as before.
+    EXPECT_NO_THROW( loader.unloadTexture( 0 ) );
+    EXPECT_NO_THROW( loader.unloadTexture( 77 ) );
+    EXPECT_NO_THROW( loader.unloadAll() );
+    EXPECT_TRUE( countersOf( loader.getStatistics() ) == countersOf( before ) );
+    EXPECT_EQ( freeDeviceMemory(), freeBefore ) << "a function of an aborted loader changed the free memory of the "
+                                                   "device";
+    EXPECT_EQ( records.state->hipCallCount(), hipCalls ) << "a function of an aborted loader made a HIP call that "
+                                                            "the hook counts";
+
+    // createTexture() still registers, and the texture gets the next id.
+    uint32_t later = InvalidTextureId;
+    EXPECT_NO_THROW( later = loader.createTexture( std::make_shared<ContractImage>( 256, 256, 133 ), pointDescriptor() ) );
+    EXPECT_EQ( later, 2u );
+    EXPECT_EQ( loader.getStatistics().numTextures, 3u );
+
+    // The destructor of an aborted loader frees nothing. The stream of the client is still valid.
+    first.reset();
+    client.loader.reset();
+    EXPECT_FALSE( kept.expired() ) << "the destructor of an aborted loader released an image source";
+    EXPECT_EQ( freeDeviceMemory(), freeBefore ) << "the destructor of an aborted loader freed device memory";
+    EXPECT_EQ( records.state->hipCallCount(), hipCalls );
+    EXPECT_EQ( hipStreamSynchronize( client.stream ), hipSuccess );
+}
+
+// "After abort() of the loader it records nothing and makes no HIP call. That holds for each ticket of the loader
+// and for each copy, also for a ticket that was complete before abort()." RecordDetector says whether a record came
+// to an event: the record of a ticket is a direct HIP call, which the hook of the library does not have.
+TEST_P( LoaderAbortContractTest, AfterAbortACompleteTicketAndItsCopyRecordNothing )
+{
+    Client& client = makeClient( abortOptionsOf( GetParam() ) );
+    ASSERT_NE( client.loader, nullptr );
+    DemandTextureLoader& loader = *client.loader;
+    ASSERT_NO_FATAL_FAILURE( registerAndLoad( client, std::make_shared<ContractImage>( 256, 256, 141 ), 0 ) );
+
+    // The ticket of the first pass and the ticket of the last pass. Both are complete. The loader made passes after
+    // the first one, so it does not hold that ticket any more: abort() cannot reach it through a list of the loader.
+    ASSERT_GE( client.tickets.size(), 2u );
+    Ticket    first      = client.tickets.front();
+    Ticket    last       = client.tickets.back();
+    Ticket    copy       = first;
+    const int firstTotal = first.numTasksTotal();
+    const int lastTotal  = last.numTasksTotal();
+    ASSERT_GT( firstTotal, 0 ) << "the first pass loaded the texture";
+    ASSERT_EQ( first.numTasksRemaining(), 0 );
+    ASSERT_EQ( last.numTasksRemaining(), 0 );
+
+    // The control: before abort(), a wait with an event on the complete ticket records the event.
+    {
+        RecordDetector control;
+        first.wait( control.event() );
+        EXPECT_TRUE( control.recorded() ) << "the control: before abort() a wait with an event records";
+        ASSERT_EQ( hipStreamSynchronize( client.stream ), hipSuccess );
+        EXPECT_TRUE( control.ran() );
+    }
+
+    loader.abort();
+    ASSERT_TRUE( loader.isAborted() );
+
+    RecordDetector ofFirst, ofCopy, ofLaterCopy, ofLast, ofTicketAfterAbort;
+    first.wait( ofFirst.event() );
+    copy.wait( ofCopy.event() );
+    Ticket laterCopy = first;
+    laterCopy.wait( ofLaterCopy.event() );
+    last.wait( ofLast.event() );
+    Ticket afterAbort;
+    ASSERT_NO_THROW( afterAbort = loader.processRequests( client.stream, DeviceContextBlock{} ) );
+    afterAbort.wait( ofTicketAfterAbort.event() );
+    first.wait();
+    afterAbort.wait();
+    EXPECT_FALSE( ofFirst.recorded() ) << "the ticket was complete before abort()";
+    EXPECT_FALSE( ofCopy.recorded() ) << "a copy of before abort()";
+    EXPECT_FALSE( ofLaterCopy.recorded() ) << "a copy of after abort()";
+    EXPECT_FALSE( ofLast.recorded() ) << "the ticket of the last pass before abort()";
+    EXPECT_FALSE( ofTicketAfterAbort.recorded() ) << "the ticket of a processRequests() of after abort()";
+    // abort() does not change the counts of a complete ticket.
+    EXPECT_EQ( first.numTasksTotal(), firstTotal );
+    EXPECT_EQ( first.numTasksRemaining(), 0 );
+    EXPECT_EQ( last.numTasksTotal(), lastTotal );
+    EXPECT_EQ( last.numTasksRemaining(), 0 );
+
+    // A ticket lives longer than its aborted loader, and it still records nothing.
+    client.loader.reset();
+    RecordDetector ofFirstAfterTheLoader;
+    first.wait( ofFirstAfterTheLoader.event() );
+    EXPECT_FALSE( ofFirstAfterTheLoader.recorded() );
+    EXPECT_EQ( first.numTasksTotal(), firstTotal );
+    EXPECT_EQ( hipStreamSynchronize( client.stream ), hipSuccess );
+}
+
+// Both backends in one instantiation with a name of the VMM run: see LoaderAbortContractTest.
+INSTANTIATE_TEST_SUITE_P( VmmRun,
+                          LoaderAbortContractTest,
+                          ::testing::Values( Backend::HardwareTextures, Backend::Vmm ),
+                          []( const ::testing::TestParamInfo<Backend>& info ) {
+                              return std::string( info.param == Backend::Vmm ? "Vmm" : "HardwareTextures" );
+                          } );
 
 }  // namespace test
 }  // namespace hip_demand

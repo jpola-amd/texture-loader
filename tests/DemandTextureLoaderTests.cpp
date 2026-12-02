@@ -481,7 +481,10 @@ TEST_F(LoaderTestFixture, UnloadAll) {
 // Abort Tests
 // ============================================================================
 
-TEST_F(LoaderTestFixture, AbortLoader) {
+// The fixture of the tests above, for the tests that abort the loader: see NoDeviceReset.
+class VmmRunLoaderTestFixture : public NoDeviceReset<LoaderTestFixture> {};
+
+TEST_F(VmmRunLoaderTestFixture, AbortLoader) {
     EXPECT_FALSE(loader_->isAborted());
     
     loader_->abort();
@@ -489,7 +492,7 @@ TEST_F(LoaderTestFixture, AbortLoader) {
     EXPECT_TRUE(loader_->isAborted());
 }
 
-TEST_F(LoaderTestFixture, AbortPreventsNewRequests) {
+TEST_F(VmmRunLoaderTestFixture, AbortPreventsNewRequests) {
     auto imageData = generateTestImage(64, 64, 4);
     uint32_t handle = hardware_->createTextureFromMemory(
         imageData.data(), 64, 64, 4);
@@ -757,8 +760,11 @@ TEST_F(HardwareBlockTest, LaunchPrepareThatThrowsLeavesTheBlock) {
         ASSERT_EQ(block.context[i], 0) << "byte " << i << " after the context";
 }
 
+// The fixture of the block tests, for the test that aborts the loader: see NoDeviceReset.
+class VmmRunHardwareBlockTest : public NoDeviceReset<HardwareBlockTest> {};
+
 // After abort() the loader returns 0 and does not examine the block: an empty block is no error.
-TEST_F(HardwareBlockTest, AfterAbortProcessRequestsDoesNotExamineTheBlock) {
+TEST_F(VmmRunHardwareBlockTest, AfterAbortProcessRequestsDoesNotExamineTheBlock) {
     const uint32_t handle = createTexture();
     DeviceContextBlock block;
     ASSERT_NO_FATAL_FAILURE(prepare(*loader_, block));
