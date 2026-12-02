@@ -352,17 +352,24 @@ class DemandTextureLoaderImpl final : public internal::LoaderAccess::Impl, NonCo
     /// one after the other.
     Statistics getStatistics() const override;
 
-    /// Schedules the tiles and the mip tail of a texture to be unloaded by the next launchPrepare(), which clears
-    /// their residence on the device and frees their memory. The call itself makes no HIP call. The texture stays
-    /// registered and its metadata stays loaded: a launch that samples the texture afterwards requests its tiles
-    /// again. In a UDIM grid only the texture with this id is unloaded.
+    /// Schedules the tiles and the mip tail of the image of a texture to be unloaded by the next launchPrepare(),
+    /// which clears their residence on the device and frees their memory. The call itself makes no HIP call. The
+    /// texture stays registered and its metadata stays loaded: a launch that samples the texture afterwards
+    /// requests its tiles again.
+    /// The pages belong to the image, and no id owns them. So with two ids of one image source, the memory that
+    /// goes is that of both ids: the other id requests its tiles again too. The record of each id stays loaded.
+    /// The call does the same for each id of the image, and two ids of one image in one launchPrepare() free each
+    /// page one time. The memory of each other image stays. In a UDIM grid only the image of the cell with this id
+    /// is unloaded: another cell with the same image source loses its tiles too.
     /// An id that no texture has is ignored. The first one is logged.
     ///
     /// Before that launchPrepare() the caller completes the ticket of the last processRequests(), and no launch that
     /// samples the textures of this loader may be running. launchPrepare() then waits for its stream, where the last
     /// pass may have left copies to the pages. While a ticket is not complete, the unloads wait for a later
     /// launchPrepare().
-    /// The texture keeps its page addresses, its id and its image source.
+    /// The texture keeps its id. The image keeps its page addresses, its image source, the result of its open and
+    /// its cascade level, also after each id of the image was unloaded: an id that is registered later with the
+    /// same image source shares that image, and the loader does not open the image again.
     void unloadTexture( uint32_t textureId ) override;
     /// unloadTexture() for every texture that is registered now.
     void unloadAll() override;
