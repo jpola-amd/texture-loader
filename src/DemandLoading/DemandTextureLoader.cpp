@@ -35,7 +35,7 @@ void DemandTextureLoader::launchPrepare(hipStream_t stream, DeviceContextBlock& 
     impl_->launchPrepare(stream, block);
 }
 
-size_t DemandTextureLoader::processRequests(hipStream_t stream, const DeviceContextBlock& block) {
+Ticket DemandTextureLoader::processRequests(hipStream_t stream, const DeviceContextBlock& block) {
     return impl_->processRequests(stream, block);
 }
 

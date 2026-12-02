@@ -609,9 +609,13 @@ void DemandTextureLoader::Impl::launchPrepare(hipStream_t stream, DeviceContextB
 // Request Processing
 // -----------------------------------------------------------------------------
 
-size_t DemandTextureLoader::Impl::processRequests(hipStream_t stream, const DeviceContextBlock& block) {
+// The pass does its work in this call, on the thread of the caller and on the threads of the pool,
+// and the call waits for the pool. So the ticket that it returns is complete: the loader starts no
+// thread for a ticket, and it keeps no ticket.
+Ticket DemandTextureLoader::Impl::processRequests(hipStream_t stream, const DeviceContextBlock& block) {
     if (aborted_.load(std::memory_order_acquire)) {
-        return 0;
+        // A complete ticket with no request. It records no event.
+        return TicketImpl::createCancelled(stream);
     }
     // Refuse a block that is not of this loader before a pointer of it is read: its context
     // bytes can be those of the other backend, or of no backend.
@@ -662,19 +666,20 @@ size_t DemandTextureLoader::Impl::processRequests(hipStream_t stream, const Devi
     }
     logMessage(LogLevel::Debug, "processRequests: requestCount=%u", requestCount);
 
-    if (requestCount == 0) {
-        return 0;
-    }
-
+    // The number of requests that the pass takes: the entries of the request list that it read.
+    // 0 says that the launch asked for nothing.
     requestCount = std::min(requestCount, copyCount);
-    return processRequestsHost(requestCount, h_requests_);
+    if (requestCount != 0) {
+        processRequestsHost(requestCount, h_requests_);
+    }
+    return TicketImpl::createComplete(stream, requestCount);
 }
 
 // Loads the textures of the requests, on the thread of the client or on the threads of the pool.
 // The thread of this call is that of the client: an error of a load on that thread throws. A load
 // on a thread of the loader cannot reach the client: its error goes to the log, one time for each
 // texture, and the pass goes on.
-size_t DemandTextureLoader::Impl::processRequestsHost(uint32_t requestCount, const uint32_t* requests) {
+void DemandTextureLoader::Impl::processRequestsHost(uint32_t requestCount, const uint32_t* requests) {
     // Deduplicate requests and gather texture info under lock
     std::unordered_set<uint32_t> uniqueRequests;
     std::vector<uint32_t> toLoad;
@@ -764,7 +769,7 @@ size_t DemandTextureLoader::Impl::processRequestsHost(uint32_t requestCount, con
         threadPool_->waitAll();
     }
 
-    return loaded.load(std::memory_order_relaxed);
+    logMessage(LogLevel::Debug, "processRequests: loaded=%zu of %zu", loaded.load(std::memory_order_relaxed), toLoad.size());
 }
 
 // Logs a load that failed, the first time for its texture. A texture that fails is requested again

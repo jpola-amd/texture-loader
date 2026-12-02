@@ -198,7 +198,7 @@ TEST_F(SharedContractDevice, LegacyEntryPointAndTextureZeroAreUnchanged) {
     const uint32_t count = 1;
     ASSERT_EQ(hipMemcpy(context.requests, &id, sizeof(id), hipMemcpyHostToDevice), hipSuccess);
     ASSERT_EQ(hipMemcpy(context.requestCount, &count, sizeof(count), hipMemcpyHostToDevice), hipSuccess);
-    ASSERT_EQ(loader.processRequests(nullptr, block), 1);
+    ASSERT_EQ(hip_demand::test::loadedByPass(loader, nullptr, block), 1u);
     loader.launchPrepare(nullptr, block);
     ASSERT_TRUE(hip_demand::matches(block, hip_demand::Backend::HardwareTextures));
     hipFunction_t sampler = nullptr;

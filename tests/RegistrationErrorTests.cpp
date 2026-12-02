@@ -111,7 +111,7 @@ void recordRequests(DemandTextureLoader& loader, const std::vector<uint32_t>& id
 // then that of the next launch.
 void request(DemandTextureLoader& loader, const std::vector<uint32_t>& ids, size_t expected, DeviceContextBlock& block) {
     ASSERT_NO_FATAL_FAILURE(recordRequests(loader, ids, block));
-    ASSERT_EQ(loader.processRequests(nullptr, block), expected);
+    ASSERT_EQ(loadedByPass(loader, nullptr, block), expected);
     loader.launchPrepare(nullptr, block);
     ASSERT_EQ(hipDeviceSynchronize(), hipSuccess);
 }
@@ -119,6 +119,22 @@ void request(DemandTextureLoader& loader, const std::vector<uint32_t>& ids, size
 void request(DemandTextureLoader& loader, const std::vector<uint32_t>& ids, size_t expected) {
     DeviceContextBlock block;
     request(loader, ids, expected, block);
+}
+
+hipTextureObject_t textureObject(const DeviceContextBlock& block, uint32_t id);
+
+// request() for a pass that can evict. The resident count does not grow by the number of the loads then. So
+// the function examines each texture of the requests: the pass loaded it when the device has its texture
+// object after the next launchPrepare(). The block is then that of the next launch.
+void requestWithEviction(DemandTextureLoader& loader, const std::vector<uint32_t>& ids, DeviceContextBlock& block) {
+    ASSERT_NO_FATAL_FAILURE(recordRequests(loader, ids, block));
+    const Ticket ticket = loader.processRequests(nullptr, block);
+    ASSERT_EQ(ticket.numTasksTotal(), static_cast<int>(ids.size()));
+    ASSERT_EQ(ticket.numTasksRemaining(), 0);
+    loader.launchPrepare(nullptr, block);
+    ASSERT_EQ(hipDeviceSynchronize(), hipSuccess);
+    for (const uint32_t id : ids)
+        ASSERT_NE(textureObject(block, id), hipTextureObject_t{}) << "the pass did not load the texture " << id;
 }
 
 // A request pass that must throw std::runtime_error. Gives the text of the exception, and the block of the
@@ -267,7 +283,8 @@ TEST_F(RegistrationErrors, ABudgetOfZeroBytesIsNoLimit) {
         EXPECT_EQ(loader.getMaxTextureMemory(), expected.budget);
         for (int i = 0; i < 3; ++i) {
             const uint32_t id = loader.createTexture(std::make_shared<RegistrationSource>(), singleLevel());
-            request(loader, {id}, 1);
+            DeviceContextBlock block;
+            ASSERT_NO_FATAL_FAILURE(requestWithEviction(loader, {id}, block));
         }
         EXPECT_EQ(loader.getResidentTextureCount(), expected.resident);
         EXPECT_EQ(loader.getTotalTextureMemory(), 16u * expected.resident);
@@ -300,8 +317,8 @@ TEST_F(RegistrationErrors, TheHardwareLoaderIgnoresTheVmmOptions) {
         // No lookup before the first launch finds a resident texture: nothing was preloaded.
         EXPECT_EQ(loader.getResidentTextureCount(), 0u);
         DeviceContextBlock block;
-        request(loader, {a}, 1, block);
-        request(loader, {b}, 1, block);
+        ASSERT_NO_FATAL_FAILURE(requestWithEviction(loader, {a}, block));
+        ASSERT_NO_FATAL_FAILURE(requestWithEviction(loader, {b}, block));
         // The load of b evicted a.
         EXPECT_EQ(loader.getResidentTextureCount(), 1u);
         EXPECT_EQ(loader.getTotalTextureMemory(), 16u);
@@ -1075,7 +1092,7 @@ TEST_F(RegistrationErrors, LaunchPrepareThrowsTheHipErrorOfItsUploads) {
         DeviceContextBlock block;
         ASSERT_NO_FATAL_FAILURE(recordRequests(loader, {id}, block));
         const DeviceContext& context = deviceContext(block);
-        ASSERT_EQ(loader.processRequests(nullptr, block), 1u);
+        ASSERT_EQ(loadedByPass(loader, nullptr, block), 1u);
         // The texture is resident on the host. The device does not have it yet.
         ASSERT_EQ(textureObject(block, id), hipTextureObject_t{});
 
@@ -1135,7 +1152,7 @@ TEST_F(RegistrationErrors, ProcessRequestsThrowsTheHipErrorOfItsReadback) {
         EXPECT_EQ(loader.getRequestCount(), 0u);
 
         // The requests are still on the device. With no fault the pass loads the texture.
-        EXPECT_EQ(loader.processRequests(nullptr, block), 1u);
+        EXPECT_EQ(loadedByPass(loader, nullptr, block), 1u);
         EXPECT_EQ(loader.getRequestCount(), 1u);
         EXPECT_EQ(loader.getResidentTextureCount(), 1u);
     }

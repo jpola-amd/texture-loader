@@ -18,6 +18,13 @@ class TicketImpl
 {
   public:
     static Ticket create( hipStream_t stream ) { return Ticket( std::make_shared<TicketImpl>( stream ) ); }
+    // The ticket of a pass that is at its end: it took numTasks requests, and none of them remains.
+    static Ticket createComplete( hipStream_t stream, unsigned int numTasks )
+    {
+        Ticket ticket = create( stream );
+        ticket.impl_->finish( numTasks );
+        return ticket;
+    }
     // A ticket that is complete and has no task, for a loader that is aborted.
     static Ticket createCancelled( hipStream_t stream )
     {
@@ -43,6 +50,20 @@ class TicketImpl
         }
         if( numTasks == 0 )
             isDone_.notify_all();
+    }
+
+    // Ends the pass with numTasks requests as its total and with none that remains: wait() returns. For a pass that
+    // did its work already, and for a pass that failed before its requests went to a worker.
+    void finish( unsigned int numTasks )
+    {
+        {
+            std::lock_guard lock( mutex_ );
+            if( cancelled_ )
+                return;
+            numTasksTotal_     = numTasks;
+            numTasksRemaining_ = 0;
+        }
+        isDone_.notify_all();
     }
 
     // Completes the ticket in whatever state it is, for a loader that is aborted: wait() returns, with no HIP call.

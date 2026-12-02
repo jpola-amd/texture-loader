@@ -197,7 +197,7 @@ static TextureSampler loadedSampler(DemandTextureLoader& loader, uint32_t id) {
     const uint32_t count = 1;
     EXPECT_EQ(hipMemcpy(context.requests, &id, sizeof(id), hipMemcpyHostToDevice), hipSuccess);
     EXPECT_EQ(hipMemcpy(context.requestCount, &count, sizeof(count), hipMemcpyHostToDevice), hipSuccess);
-    EXPECT_EQ(loader.processRequests(nullptr, block), 1u);
+    EXPECT_EQ(loadedByPass(loader, nullptr, block), 1u);
     loader.launchPrepare(nullptr, block);
     EXPECT_EQ(hipDeviceSynchronize(), hipSuccess);
     EXPECT_EQ(hipMemcpy(&sampler, context.samplers + id, sizeof(sampler), hipMemcpyDeviceToHost), hipSuccess);
@@ -412,7 +412,11 @@ TEST_F(HipTestFixture, EvictionPriorityStartsNormalAndUpdateDecidesTheEviction) 
             const uint32_t count = 1;
             ASSERT_EQ(hipMemcpy(context.requests, &id, sizeof(id), hipMemcpyHostToDevice), hipSuccess);
             ASSERT_EQ(hipMemcpy(context.requestCount, &count, sizeof(count), hipMemcpyHostToDevice), hipSuccess);
-            ASSERT_EQ(loader.processRequests(nullptr, block), 1u);
+            // The pass for C evicts, so the resident count does not grow there. The test examines
+            // below what is resident.
+            const Ticket ticket = loader.processRequests(nullptr, block);
+            ASSERT_EQ(ticket.numTasksTotal(), 1);
+            ASSERT_EQ(ticket.numTasksRemaining(), 0);
         };
         const auto resident = [&](uint32_t id) {
             DeviceContextBlock block;
@@ -507,9 +511,11 @@ TEST_F(LoaderTestFixture, AbortPreventsNewRequests) {
 
     loader_->abort();
 
-    // processRequests should return 0 after abort
-    size_t loaded = loader_->processRequests(stream, block);
-    EXPECT_EQ(loaded, 0u);
+    // After abort() the pass has a complete ticket with no request, and it loads nothing.
+    Ticket ticket = loader_->processRequests(stream, block);
+    EXPECT_EQ(ticket.numTasksTotal(), 0);
+    EXPECT_EQ(ticket.numTasksRemaining(), 0);
+    ticket.wait();
     EXPECT_EQ(loader_->getResidentTextureCount(), 0u);
     
     ASSERT_EQ(hipStreamDestroy(stream), hipSuccess) << "Failed to destroy stream";
@@ -641,7 +647,7 @@ TEST_F(HardwareBlockTest, ProcessRequestsLoadsTheRequestsOfTheBlock) {
     ASSERT_NO_FATAL_FAILURE(prepare(*loader_, block));
     ASSERT_NO_FATAL_FAILURE(writeRequests(block, {first, second}));
 
-    EXPECT_EQ(loader_->processRequests(nullptr, block), 2u);
+    EXPECT_EQ(loadedByPass(*loader_, nullptr, block), 2u);
     EXPECT_EQ(loader_->getRequestCount(), 2u);
     EXPECT_EQ(loader_->getResidentTextureCount(), 2u);
 
@@ -667,7 +673,7 @@ TEST_F(HardwareBlockTest, ProcessRequestsRefusesAnEmptyBlock) {
     // The loader works after it refused a block: the block of the loader loads both textures.
     ASSERT_NO_FATAL_FAILURE(prepare(*loader_, own));
     ASSERT_NO_FATAL_FAILURE(writeRequests(own, {0, 1}));
-    EXPECT_EQ(loader_->processRequests(nullptr, own), 2u);
+    EXPECT_EQ(loadedByPass(*loader_, nullptr, own), 2u);
     EXPECT_EQ(loader_->getResidentTextureCount(), 2u);
 }
 
@@ -720,7 +726,7 @@ TEST_F(HardwareBlockTest, ProcessRequestsDoesNotReadTheReservedField) {
     ASSERT_NO_FATAL_FAILURE(prepare(*loader_, block));
     ASSERT_NO_FATAL_FAILURE(writeRequests(block, {handle}));
     block.reserved = 0xFFFFFFFFu;
-    EXPECT_EQ(loader_->processRequests(nullptr, block), 1u);
+    EXPECT_EQ(loadedByPass(*loader_, nullptr, block), 1u);
 }
 
 // A launchPrepare( stream, block ) that throws leaves the block as the caller gave it. The next call
@@ -759,12 +765,14 @@ TEST_F(HardwareBlockTest, AfterAbortProcessRequestsDoesNotExamineTheBlock) {
     ASSERT_NO_FATAL_FAILURE(writeRequests(block, {handle}));
 
     loader_->abort();
-    size_t loaded = 1;
-    EXPECT_NO_THROW(loaded = loader_->processRequests(nullptr, block));
-    EXPECT_EQ(loaded, 0u);
-    loaded = 1;
-    EXPECT_NO_THROW(loaded = loader_->processRequests(nullptr, DeviceContextBlock{}));
-    EXPECT_EQ(loaded, 0u);
+    Ticket ticket;
+    EXPECT_NO_THROW(ticket = loader_->processRequests(nullptr, block));
+    EXPECT_EQ(ticket.numTasksTotal(), 0);
+    EXPECT_EQ(ticket.numTasksRemaining(), 0);
+    Ticket ofEmptyBlock;
+    EXPECT_NO_THROW(ofEmptyBlock = loader_->processRequests(nullptr, DeviceContextBlock{}));
+    EXPECT_EQ(ofEmptyBlock.numTasksTotal(), 0);
+    EXPECT_EQ(ofEmptyBlock.numTasksRemaining(), 0);
     EXPECT_EQ(loader_->getRequestCount(), 0u);
     EXPECT_EQ(loader_->getResidentTextureCount(), 0u);
 }

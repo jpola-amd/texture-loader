@@ -11,6 +11,7 @@
 #include "Internal/Utils.h"
 #include "Internal/ImageData.h"
 #include "Internal/HipCalls.h"
+#include "TicketImpl.h"
 
 #include <hip/hip_runtime.h>
 
@@ -37,7 +38,7 @@ public:
     uint32_t createTextureFromMemory(const void* data, int width, int height,
                                      int channels, const TextureDescriptor& desc);
     void launchPrepare(hipStream_t stream, DeviceContextBlock& block);
-    size_t processRequests(hipStream_t stream, const DeviceContextBlock& block);
+    Ticket processRequests(hipStream_t stream, const DeviceContextBlock& block);
     size_t getResidentTextureCount() const;
     size_t getTotalTextureMemory() const;
     size_t getRequestCount() const;
@@ -79,7 +80,7 @@ private:
     DeviceContext launchContext() const;
 
     // Request processing
-    size_t processRequestsHost(uint32_t requestCount, const uint32_t* requests);
+    void processRequestsHost(uint32_t requestCount, const uint32_t* requests);
 
     // The mip levels of the image source
     bool uploadSourceMipLevels(hipMipmappedArray_t mipmapArray, const internal::ImageData& baseImage,

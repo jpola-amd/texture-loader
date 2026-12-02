@@ -270,8 +270,12 @@ public:
     /// and the next call queues the uploads again.
     void launchPrepare(hipStream_t stream, DeviceContextBlock& block);
 
-    /// Processes the texture requests of the launch that used this block. The pass does its work
-    /// in the call. Returns the number of textures that the pass loaded.
+    /// Processes the texture requests of the launch that used this block, and returns the ticket
+    /// of the pass. The pass does its work in the call: the ticket is complete when the call
+    /// returns, and the loader starts no thread for it. Its numTasksTotal() is the number of
+    /// requests that the pass took from the launch: 0 says that the launch asked for nothing.
+    /// A request is one entry of the request list of the launch, and two entries can name one
+    /// texture. The number is not the number of textures that the pass loaded.
     /// Throws std::invalid_argument for a block that is empty, that has another layout version or
     /// that the other backend filled. The loader then reads no pointer of the block.
     /// Throws std::runtime_error for a HIP error on the thread of the caller. The pass evicts on
@@ -284,8 +288,9 @@ public:
     ///  - An error on a thread of the loader. The pass loads two or more textures on these
     ///    threads. The error goes to the log of the loader one time for each texture. The texture
     ///    is not resident, and the next launch requests it again.
-    /// After abort() the call returns 0, and the loader does not examine the block.
-    size_t processRequests(hipStream_t stream, const DeviceContextBlock& block);
+    /// After abort() the call returns a complete ticket with no request, and the loader does not
+    /// examine the block.
+    Ticket processRequests(hipStream_t stream, const DeviceContextBlock& block);
 
     // Statistics
     size_t getResidentTextureCount() const;
