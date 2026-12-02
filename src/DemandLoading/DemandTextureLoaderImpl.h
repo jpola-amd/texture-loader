@@ -138,8 +138,8 @@ public:
     /// What abort() cannot stop: a thread that is inside a function of the loader when abort()
     /// comes. The thread ends that function, and it makes each HIP call that the function has
     /// left. A load of a texture goes on to its end: the texture becomes resident in the host
-    /// state of the loader, with its device memory. No launchPrepare() comes after abort(), so
-    /// the device does not get it. A pool thread reads the flag before its next load.
+    /// state of the loader, with its device memory. launchPrepare() does nothing after abort(),
+    /// so the device does not get it. A pool thread reads the flag before its next load.
     ///
     /// The destructor of the one loader class does not destroy an aborted implementation. So it
     /// makes no HIP call and waits for no thread. It frees nothing: the textures, the device
