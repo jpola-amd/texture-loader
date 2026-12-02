@@ -124,15 +124,17 @@ void DemandTextureLoader::Impl::initialize() {
             "hip_demand: Options::backend must be Backend::HardwareTextures for the hardware loader, got " +
             std::to_string(static_cast<uint32_t>(options_.backend)));
     }
-    // The fields have 32 bits, so UINT32_MAX is the largest value. The other limits hold where
-    // size_t has 32 bits.
-    if (options_.maxTextures == 0 ||
-        options_.maxTextures > SIZE_MAX / sizeof(TextureObject) ||
-        options_.maxTextures > SIZE_MAX / sizeof(TextureSampler) ||
-        options_.maxTextures > textures_.max_size()) {
+    // The fields have 32 bits, so UINT32_MAX is the largest value. The limits of the byte counts
+    // refuse a value only where size_t has 32 bits.
+    const size_t maxTextures = options_.maxTextures;
+    const size_t maxRequests = options_.maxRequests;
+    if (maxTextures == 0 ||
+        maxTextures > SIZE_MAX / sizeof(TextureObject) ||
+        maxTextures > SIZE_MAX / sizeof(TextureSampler) ||
+        maxTextures > textures_.max_size()) {
         throw std::invalid_argument("hip_demand: Options::maxTextures must be 1 to UINT32_MAX");
     }
-    if (options_.maxRequests == 0 || options_.maxRequests > SIZE_MAX / sizeof(uint32_t)) {
+    if (maxRequests == 0 || maxRequests > SIZE_MAX / sizeof(uint32_t)) {
         throw std::invalid_argument("hip_demand: Options::maxRequests must be 1 to UINT32_MAX");
     }
 

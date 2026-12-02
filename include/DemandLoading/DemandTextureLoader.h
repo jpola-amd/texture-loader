@@ -131,7 +131,9 @@ struct Options
     /// The loader evicts to stay in maxTextureBytes: whole textures (hardware textures), or tiles
     /// that the last launch did not read (VMM).
     /// VMM: the flag also turns on the tracking of the least recently used tiles on the device.
-    /// The metadata of a texture is not evicted.
+    /// The metadata of a texture is not evicted. With the flag false the loader evicts nothing: it
+    /// maps the tiles that do not fit beyond the budget, or refuses them with
+    /// VmmOptions::strictPhysicalLimit.
     bool enableEviction = true;
 
     /// The number of threads that load textures. 0: the backend selects the number.
