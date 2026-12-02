@@ -311,6 +311,7 @@ TEST_F(LoaderTestFixture, CreateTextureWithDescriptor) {
 TEST_F(LoaderTestFixture, ContextOfTheFirstLaunch) {
     DeviceContextBlock block;
     loader_->launchPrepare(nullptr, block);
+    ASSERT_EQ(hipDeviceSynchronize(), hipSuccess);
     ASSERT_TRUE(matches(block, Backend::HardwareTextures));
     const DeviceContext& ctx = hip_demand::deviceContext(block);
 
