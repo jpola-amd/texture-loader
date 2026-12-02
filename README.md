@@ -1,6 +1,6 @@
 # HIP Demand Texture Loader
 
-**Efficient on-demand texture streaming for AMD GPUs using HIP/ROCm.** Inspired by NVIDIA OptiX Demand Loading but simplified for whole-texture loading. Features multi-pass rendering, LRU eviction, automatic mipmap generation, and Visual Studio 2022 support via HIP Module API.
+**Efficient on-demand texture streaming for AMD GPUs using HIP/ROCm.** Inspired by NVIDIA OptiX Demand Loading but simplified for whole-texture loading. Features multi-pass rendering, LRU eviction, the mip levels of the image source, and Visual Studio 2022 support via HIP Module API.
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![ROCm](https://img.shields.io/badge/ROCm-6.4+-green.svg)](https://rocmdocs.amd.com/)
@@ -10,7 +10,7 @@
 
 - ✅ **On-Demand Loading**: Stream textures only when needed by shaders
 - ✅ **Memory Management**: LRU eviction keeps memory usage under control
-- ✅ **Mipmap Generation**: Automatic mipmap creation with box filter
+- ✅ **Mip Levels**: A texture has the mip levels of its image source. `createMipMapImageSource()` builds a chain with a box filter for an image with one level
 - ✅ **Multi-Pass Rendering**: Automatically handles missing textures across passes
 - ✅ **Thread-Safe**: Concurrent texture loading and rendering
 - ✅ **Visual Studio 2022**: Full support via HIP Module API
@@ -291,15 +291,23 @@ struct LoaderOptions {
     bool enableEviction = true;
 };
 
-struct TextureDesc {
-    hipTextureAddressMode addressMode = hipAddressModeWrap;
+// One descriptor for the hardware loader and for the VMM loader.
+struct TextureDescriptor {
+    hipTextureAddressMode addressMode[2] = {hipAddressModeWrap, hipAddressModeWrap};
     hipTextureFilterMode filterMode = hipFilterModeLinear;
+    hipTextureFilterMode mipmapFilterMode = hipFilterModeLinear;
     bool normalizedCoords = true;
     bool sRGB = false;
-    bool generateMipmaps = true;
-    unsigned int maxMipLevel = 0;  // 0 = auto
+    unsigned int maxAnisotropy = 1;  // 1 to 16
 };
 ```
+
+- The descriptor has no field for the mip levels. A texture has the mip levels of its image source, and no loader
+  builds a level. See "Mip Levels".
+- The descriptor has no field for the eviction priority. Each texture of the hardware loader starts with
+  `EvictionPriority::Normal`, and `updateEvictionPriority()` changes it.
+- A function that takes a descriptor examines it first. An address mode or a filter mode that HIP does not name, and
+  a `maxAnisotropy` outside 1 to 16, give `std::invalid_argument`. The call registers nothing and uses no id.
 
 ### Device-Side API
 
@@ -353,8 +361,10 @@ These deliberate differences apply:
   has. A lookup with such an id returns zero in each channel and says
   "resident", and records no request. The VMM sampler has the same rule. The
   OptiX Toolkit does not compare the id with a limit.
-- The hardware sampler has no anisotropy, so `desc.maxAnisotropy` is 1.
-  There is no software cubic filtering (`tex2DCubic`).
+- The hardware texture object has no anisotropic filter. `desc.maxAnisotropy` of the sampler record is the
+  `maxAnisotropy` of the `TextureDescriptor`, which is 1 by default. No lookup reads it from the record: a client
+  reads it and gives it to `tex2DGradLinearMip()`, which takes the anisotropic samples in software.
+  `tex2DCubic()` filters in software too.
 - `unloadTextureTiles` unloads immediately. The OptiX Toolkit defers the unload to the next `launchPrepare`.
 
 ### Error Handling
@@ -446,15 +456,28 @@ options.maxRequestsPerLaunch = 1920 * 1080;  // ~8 MB GPU memory
 - Disable eviction if working set fits in memory (faster)
 - Monitor with `getTotalTextureMemory()` and `getResidentTextureCount()`
 
-### Mipmap Strategy
+### Mip Levels
+
+A texture has the mip levels of its image source. The loader builds no level.
+
+- An image source with the full chain gives a texture with that chain.
+- An image source with one level gives a texture with one level. Such a texture aliases when it is minified.
+- An image source with a part of the chain gives a texture with that part. A lookup beyond the last level reads
+  the last level.
+- `createTexture(filename)` gives one level. In a build with OpenImageIO it gives the levels of the file.
+- `createTextureFromMemory()` gives one level.
+
+For an image with one level and a full chain, give the image in a `MipMapImageSource`. It builds the chain with a
+box filter at the first read:
 
 ```cpp
-desc.generateMipmaps = true;   // Better quality, more memory
-desc.generateMipmaps = false;  // Less memory, aliasing artifacts
-desc.maxMipLevel = 4;          // Limit mip levels to save memory
+#include "ImageSource/MipMapImageSource.h"
+
+auto image = hip_demand::createMipMapImageSource(source);
+uint32_t id = loader.createTexture(image, desc);
 ```
 
-Mipmaps increase memory by ~33% but significantly improve rendering quality.
+A full chain increases the memory of a texture by about 33%.
 
 ## Implementation Notes
 
@@ -556,7 +579,7 @@ No memory leaks even on error paths.
 - ✅ Core demand loading system
 - ✅ Multi-pass rendering with request recording
 - ✅ LRU eviction with accurate memory tracking
-- ✅ Automatic mipmap generation (box filter)
+- ✅ Mip levels of the image source, and `MipMapImageSource` for an image with one level (box filter)
 - ✅ Thread-safe texture loading
 - ✅ Comprehensive HIP error checking
 - ✅ Request buffer overflow detection

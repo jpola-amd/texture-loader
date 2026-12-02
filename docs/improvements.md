@@ -21,7 +21,7 @@
 - ✅ **HIP event pooling**: Added `Internal/HipEventPool.h` to reuse HIP events for async operations. Reduces ~5µs overhead per event create/destroy cycle.
 
 ### Eviction Policy (Medium Priority)
-- ✅ **Priority hints**: Added `EvictionPriority` enum (`Low`, `Normal`, `High`, `KeepResident`) to `TextureDesc`. Low-priority textures are evicted first, `KeepResident` textures are never evicted.
+- ✅ **Priority hints**: Added `EvictionPriority` enum (`Low`, `Normal`, `High`, `KeepResident`) to `TextureDesc`. Low-priority textures are evicted first, `KeepResident` textures are never evicted. The one `TextureDescriptor` has no priority field: `updateEvictionPriority()` sets the priority.
 - ✅ **Thrashing prevention**: Added `minResidentFrames` option (default: 3). Textures must be resident for this many frames before becoming eviction candidates, preventing rapid load-evict-reload cycles.
 - ✅ **Improved eviction scoring**: Eviction now considers both priority and age (LRU within same priority tier).
 

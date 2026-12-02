@@ -420,12 +420,19 @@ for exact half-up semantics, sRGB/float preservation, runtime identity, and
 independent-platform qualification requirements. Base-only capability fallback
 does not pass the new multilevel preservation tests.
 
+The loader builds no mip level now: a texture has the mip levels of its image
+source. The device tests of this command give an image that needs a chain in a
+`MipMapImageSource`. The half-up rounding of item 03 is that of
+`internal::downsampleImage()`. The host tests of `image_data_tests` still hold
+it, and no code of the loader calls that function.
+
 The test suite covers:
 
 | Test Suite | Description |
 |------------|-------------|
 | `TextureInfoTests` | `TextureInfo` struct, `getBytesPerChannel()`, `getTextureSizeInBytes()` |
 | `DemandTextureLoaderTests` | Loader creation, texture creation, device context, statistics, abort |
+| `TextureLevelsTests` | The mip levels of a texture of the hardware loader: one level, the full chain, a part of the chain, and an image in a `MipMapImageSource` |
 | `ThreadPoolTests` | Thread pool construction, task execution, concurrency, shutdown |
 | `MemoryPoolTests` | `PinnedMemoryPool` and `HipEventPool` allocation and reuse |
 | `TicketTests` | Async ticket construction and wait behavior |
@@ -523,11 +530,8 @@ options.maxRequestsPerLaunch = renderWidth * renderHeight;
 
 ### Slow Loading
 
-**Optimize**:
-```cpp
-desc.generateMipmaps = false;  // Disable if not needed
-desc.maxMipLevel = 4;          // Limit mip levels
-```
+**Optimize**: The loader reads each mip level of the image source of a texture. An image source with fewer levels
+loads faster. A `MipMapImageSource` builds its chain at the first read of a texture.
 
 ## Build Options
 
