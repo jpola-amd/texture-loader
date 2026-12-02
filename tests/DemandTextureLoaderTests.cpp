@@ -129,7 +129,7 @@ private:
 
 TEST_F(HipTestFixture, DefaultConstruction) {
     std::unique_ptr<DemandTextureLoader> created;
-    ASSERT_NO_THROW(created = std::make_unique<DemandTextureLoader>());
+    ASSERT_NO_THROW(created = std::make_unique<DemandTextureLoader>(Options{}));
     DemandTextureLoader& loader = *created;
     const DeviceContext context = preparedContext(loader);
     EXPECT_NE(context.samplers, nullptr);
@@ -734,7 +734,7 @@ TEST_F(HardwareBlockTest, ProcessRequestsDoesNotReadTheReservedField) {
 TEST_F(HardwareBlockTest, LaunchPrepareThatThrowsLeavesTheBlock) {
     const auto faults = std::make_shared<internal::HipFaultState>();
     internal::setHipFaultState(faults);
-    DemandTextureLoader loader;
+    DemandTextureLoader loader(Options{});
     internal::setHipFaultState(nullptr);
 
     DeviceContextBlock block = usedBlock();

@@ -245,28 +245,33 @@ TEST_F(RegistrationErrors, InvalidOptionsThrowBeforeHip) {
     EXPECT_TRUE(faults.state->records().empty());
 }
 
-// The hardware loader takes options with the tag of the hardware backend only. It refuses the tag
-// of the VMM backend, no backend, and a value that names no backend, before its first HIP call.
+// The hardware implementation takes options with the tag of the hardware backend only. It refuses
+// the tag of the VMM backend, no backend, and a value that names no backend, before its first HIP
+// call. The one class selects the implementation by the tag, so it gives this implementation no
+// other tag: the test makes the implementation alone. LoaderClassTest has the tags of the class.
 TEST_F(RegistrationErrors, OptionsOfAnotherBackendThrowBeforeHip) {
     ScopedFaults faults;
     for (Backend backend : {Backend::Vmm, Backend::None, static_cast<Backend>(7)}) {
         SCOPED_TRACE(testing::Message() << "backend " << static_cast<uint32_t>(backend));
         auto options = smallOptions();
         options.backend = backend;
-        const std::string text = thrownText<std::invalid_argument>([&] { DemandTextureLoader loader(options); });
+        const std::string text =
+            thrownText<std::invalid_argument>([&] { hardware::DemandTextureLoaderImpl loader(options); });
         EXPECT_NE(text.find("Options::backend"), std::string::npos) << text;
+        EXPECT_NE(text.find("Backend::HardwareTextures"), std::string::npos) << text;
 
         // The tag comes first: the text names the tag also when another field is wrong.
         options.maxTextures = 0;
-        const std::string first = thrownText<std::invalid_argument>([&] { DemandTextureLoader loader(options); });
+        const std::string first =
+            thrownText<std::invalid_argument>([&] { hardware::DemandTextureLoaderImpl loader(options); });
         EXPECT_NE(first.find("Options::backend"), std::string::npos) << first;
     }
     EXPECT_TRUE(faults.state->records().empty());
 
-    // The control: the same options with the tag of the hardware backend make a loader.
+    // The control: the same options with the tag of the hardware backend make the implementation.
     auto options = smallOptions();
     ASSERT_EQ(options.backend, Backend::HardwareTextures);
-    EXPECT_NO_THROW(DemandTextureLoader loader(options));
+    EXPECT_NO_THROW(hardware::DemandTextureLoaderImpl loader(options));
     EXPECT_FALSE(faults.state->records().empty());
 }
 

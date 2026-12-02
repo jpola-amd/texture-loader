@@ -86,10 +86,9 @@ struct VmmOptions
 /// ignores that group.
 struct Options
 {
-    /// The backend of the loader. A loader refuses options with the tag of another backend and
-    /// with Backend::None: its creation throws std::invalid_argument before it calls HIP.
-    /// DemandTextureLoader of this header takes Backend::HardwareTextures.
-    /// vmm::createDemandTextureLoader() of VmmDemandTextureLoader.h takes Backend::Vmm.
+    /// The backend of the loader: the constructor of DemandTextureLoader makes the loader of
+    /// this backend. Backend::None is an error, and so is a value that names no backend: the
+    /// constructor throws std::invalid_argument before it calls HIP.
     Backend backend = Backend::HardwareTextures;
 
     /// The most textures that the loader can register. 1 or more.
@@ -170,6 +169,10 @@ inline bool operator!=( const TextureDescriptor& a, const TextureDescriptor& b )
 
 /// The loader gives this id to no texture. createTexture() never returns it.
 inline constexpr uint32_t InvalidTextureId = UINT32_MAX;
+
+/// The version of the structs and of the defaults of this header. The constructor of the loader
+/// refuses a client that was compiled with another version.
+inline constexpr uint32_t InterfaceVersion = 1;
 
 /// The counters of one loader, from getStatistics(). Each loader returns this struct. A field
 /// that a backend does not count is 0 or false for that backend.
@@ -286,16 +289,25 @@ class Ticket
     }
 };
 
+/// Loads textures on demand for the shaders of a client. Options::backend selects hardware
+/// textures or the VMM backend.
 class DemandTextureLoader {
 public:
-    /// Creates the loader on the HIP device that is current.
-    /// Throws std::invalid_argument for an Options::backend that is not Backend::HardwareTextures,
-    /// and for a maxTextures or a maxRequests of 0. It throws them before its first HIP call.
-    /// The loader does not examine Options::vmm.
-    /// Options::maxTextureBytes is the budget of the textures: 0 is no limit.
-    /// Throws std::runtime_error for a HIP error. A constructor that throws leaves no HIP resource
-    /// and no thread.
-    explicit DemandTextureLoader(const Options& options = Options());
+    /// Creates the loader of options.backend, on the HIP device that is current.
+    /// Throws std::invalid_argument for Backend::None, for maxTextures or maxRequests of 0, for a
+    /// field of the selected backend outside its range, and for a client that was compiled with
+    /// another InterfaceVersion. It throws each of them before its first HIP call. The loader
+    /// does not examine the group of the other backend: Options::hardware or Options::vmm.
+    /// Throws std::runtime_error for a HIP error, and for a device with no virtual memory
+    /// management when the backend is Backend::Vmm. A constructor that throws leaves no HIP
+    /// resource and no thread.
+    explicit DemandTextureLoader(const Options& options)
+        : DemandTextureLoader(options, InterfaceVersion, sizeof(Options))
+    {
+    }
+    /// Frees each resource of the loader, and waits for the threads of the loader.
+    /// VMM: after abort() it frees nothing, makes no HIP call and waits for no thread. The
+    /// implementation stays alive, with all that it holds: see abort().
     ~DemandTextureLoader();
 
     // Disable copy
@@ -381,7 +393,12 @@ public:
     bool isAborted() const;
 
 private:
-    class Impl;  // The implementation of the backend, inside the library.
+    /// The constructor inside the library. The inline constructor gives it the InterfaceVersion
+    /// and the sizeof( Options ) of the header of the client, and it refuses other values than
+    /// its own with std::invalid_argument.
+    DemandTextureLoader(const Options& options, uint32_t interfaceVersion, size_t optionsBytes);
+
+    class Impl;  // The hardware implementation or the VMM implementation, inside the library.
     std::unique_ptr<Impl> impl_;
     friend struct internal::LoaderAccess;
 };

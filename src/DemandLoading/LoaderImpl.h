@@ -40,6 +40,12 @@ struct LoaderAccess
     using Impl = DemandTextureLoader::Impl;
     // The implementation behind a loader.
     static Impl& impl( DemandTextureLoader& loader ) { return *loader.impl_; }
+    // The private constructor, for the test of the guard: a client with another header gives another version or
+    // another size of Options.
+    static std::unique_ptr<DemandTextureLoader> create( const Options& options, uint32_t interfaceVersion, size_t optionsBytes )
+    {
+        return std::unique_ptr<DemandTextureLoader>( new DemandTextureLoader( options, interfaceVersion, optionsBytes ) );
+    }
 };
 
 }  // namespace internal
