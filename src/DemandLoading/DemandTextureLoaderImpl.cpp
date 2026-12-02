@@ -49,7 +49,6 @@ void swapSampleBytes16(void* samples, size_t count) {
         std::swap(bytes[2 * i], bytes[2 * i + 1]);
 }
 
-
 // The number of mip levels of a texture: that of its image source. The loader builds no level.
 // A source that names more levels than the full chain of the size gives the full chain. Pixels in
 // memory, and a file that the loader reads with no image source, have one level.
