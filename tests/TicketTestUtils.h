@@ -47,15 +47,59 @@ public:
 
     /// True when a record came to the event.
     bool recorded() const {
+        const hipError_t error = state();
+        return error == hipSuccess || error == hipErrorNotReady;
+    }
+
+    /// True when a record came to the event and its stream ran it.
+    bool ran() const { return state() == hipSuccess; }
+
+private:
+    hipError_t state() const {
         float milliseconds = 0.0f;
         const hipError_t error = hipEventElapsedTime(&milliseconds, event_, event_);
         EXPECT_TRUE(error == hipSuccess || error == hipErrorNotReady || error == hipErrorInvalidHandle)
             << "hipEventElapsedTime() returned " << hipGetErrorString(error);
-        return error == hipSuccess || error == hipErrorNotReady;
+        return error;
     }
 
-private:
     hipEvent_t event_ = nullptr;
+};
+
+/// A host function on a stream that waits until the test lets it go: what follows it on the stream
+/// does not run.
+class StreamBlocker {
+public:
+    void block(hipStream_t stream) {
+        auto* state = new std::shared_ptr<State>(state_);
+        ASSERT_EQ(hipLaunchHostFunc(stream, &StreamBlocker::wait, state), hipSuccess);
+    }
+
+    void release() {
+        {
+            std::lock_guard<std::mutex> lock(state_->mutex);
+            state_->released = true;
+        }
+        state_->changed.notify_all();
+    }
+
+    ~StreamBlocker() { release(); }
+
+private:
+    // Shared with the host function, which can still wait when a test ends early.
+    struct State {
+        std::mutex mutex;
+        std::condition_variable changed;
+        bool released = false;
+    };
+
+    static void wait(void* argument) {
+        const std::unique_ptr<std::shared_ptr<State>> state(static_cast<std::shared_ptr<State>*>(argument));
+        std::unique_lock<std::mutex> lock((*state)->mutex);
+        (*state)->changed.wait(lock, [&] { return (*state)->released; });
+    }
+
+    std::shared_ptr<State> state_ = std::make_shared<State>();
 };
 
 /// A place where a thread waits until the test lets it go. A test hook calls hold() on the thread
@@ -65,6 +109,15 @@ class HoldPoint {
 public:
     ~HoldPoint() { release(); }
 
+    /// For a thread that the test only wants to see at this place: it does not wait.
+    void pass() {
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            ++holding_;
+        }
+        changed_.notify_all();
+    }
+
     /// For the thread that the test stops: waits until release().
     void hold() {
         std::unique_lock<std::mutex> lock(mutex_);
@@ -73,7 +126,7 @@ public:
         changed_.wait(lock, [this] { return released_; });
     }
 
-    /// Waits until a thread is in hold(). False after the time limit.
+    /// Waits until a thread is in hold() or came to pass(). False after the time limit.
     bool reached(std::chrono::seconds limit = std::chrono::seconds(20)) {
         std::unique_lock<std::mutex> lock(mutex_);
         return changed_.wait_for(lock, limit, [this] { return holding_ > 0; });

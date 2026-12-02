@@ -232,9 +232,12 @@ class DemandTextureLoaderImpl : public DemandTextureLoader, NonCopyble
     Budget             budget_{};
     PageSystem         pageSystem_;
 
+    // The abort state of the loader. Each ticket of the loader shares it: a ticket that was complete before abort()
+    // then records no event either. aborted_ is its flag, and the loader has no other one.
     // Set by abort(), for good. Every function that makes HIP calls reads it before it takes a lock: after a GPU
     // fault a thread can hold any of the loader's locks inside a HIP call that does not return.
-    std::atomic<bool> aborted_{ false };
+    const std::shared_ptr<AbortState> abortState_ = std::make_shared<AbortState>();
+    std::atomic<bool>&                aborted_    = abortState_->aborted;
 
     std::vector<std::unique_ptr<DemandTextureImpl>> textures_{};
     // Textures before this one have been through preloadTextures() (VmmOptions::preloadTextures).

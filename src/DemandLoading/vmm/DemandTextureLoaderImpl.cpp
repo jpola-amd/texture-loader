@@ -353,17 +353,17 @@ void DemandTextureLoaderImpl::launchPrepare( hipStream_t stream, DeviceContextBl
 Ticket DemandTextureLoaderImpl::processRequests( hipStream_t stream, const DeviceContextBlock& block )
 {
     if( aborted_.load() )
-        return TicketImpl::createCancelled( stream );
+        return TicketImpl::createCancelled( stream, abortState_ );
 
     std::lock_guard lock( mutex_ );
 
-    Ticket ticket = TicketImpl::create( stream );
+    Ticket ticket = TicketImpl::create( stream, abortState_ );
     {
         std::lock_guard ticketsLock( tickets_.mutex );
         // abort() sets its flag before it takes the tickets under this lock: a ticket that it does not find here
         // finds the flag set.
         if( aborted_.load() )
-            return TicketImpl::createCancelled( stream );
+            return TicketImpl::createCancelled( stream, abortState_ );
         removeCompleteTickets( tickets_.inWork );
         tickets_.inWork.push_back( TicketImpl::getImpl( ticket ) );
     }

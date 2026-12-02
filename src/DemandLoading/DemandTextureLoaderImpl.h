@@ -128,8 +128,10 @@ private:
     std::atomic<size_t> lastRequestCount_{0};
     std::atomic<bool> lastRequestOverflow_{false};
 
-    // Set by abort()
-    std::atomic<bool> aborted_{false};
+    // The abort state of the loader. Each ticket of the loader shares it. abort() sets aborted_
+    // first, for good, and isAborted() reads it: the loader has no other abort flag.
+    const std::shared_ptr<AbortState> abortState_ = std::make_shared<AbortState>();
+    std::atomic<bool>& aborted_ = abortState_->aborted;
 
     // Thread pool for parallel texture loading
     std::unique_ptr<internal::ThreadPool> threadPool_;

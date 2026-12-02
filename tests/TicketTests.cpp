@@ -5,6 +5,7 @@
 #include "TestUtils.h"
 #include "TicketTestUtils.h"
 
+#include <DemandLoading/TicketImpl.h>
 #include <ImageSource/ImageSource.h>
 
 #include <array>
@@ -120,8 +121,9 @@ protected:
     }
 
     // The launchPrepare() of a launch, and the requests that the launch records.
-    void launchWithRequests(DemandTextureLoader& loader, DeviceContextBlock& block, const std::vector<uint32_t>& ids) {
-        loader.launchPrepare(nullptr, block);
+    void launchWithRequests(DemandTextureLoader& loader, DeviceContextBlock& block, const std::vector<uint32_t>& ids,
+                            hipStream_t stream = nullptr) {
+        loader.launchPrepare(stream, block);
         ASSERT_EQ(hipDeviceSynchronize(), hipSuccess);
         ASSERT_TRUE(matches(block, Backend::HardwareTextures));
         const DeviceContext& context = deviceContext(block);
@@ -131,6 +133,17 @@ protected:
             ASSERT_EQ(hipMemcpy(context.requests, ids.data(), ids.size() * sizeof(uint32_t), hipMemcpyHostToDevice),
                       hipSuccess);
         ASSERT_EQ(hipMemcpy(context.requestCount, &count, sizeof(count), hipMemcpyHostToDevice), hipSuccess);
+    }
+
+    // One pass that loads one new texture. Its ticket is complete.
+    Ticket completePass(hipStream_t stream = nullptr) {
+        const uint32_t id = createTexture();
+        DeviceContextBlock block;
+        launchWithRequests(*loader_, block, {id}, stream);
+        Ticket ticket = loader_->processRequests(stream, block);
+        EXPECT_EQ(ticket.numTasksTotal(), 1);
+        EXPECT_EQ(ticket.numTasksRemaining(), 0);
+        return ticket;
     }
 };
 
@@ -256,6 +269,146 @@ TEST_F(HardwareTicketTest, APassStartsNoThread) {
     EXPECT_EQ(afterOne, before) << "the pass with one texture";
     EXPECT_EQ(afterTwo, beforeTwo) << "the pass with two textures";
     EXPECT_EQ(afterWaits, afterTwo) << "the waits";
+}
+
+// ============================================================================
+// The ticket and abort()
+// ============================================================================
+//
+// Each ticket shares the abort state of its loader. After abort(), wait( &event ) records nothing
+// and makes no HIP call, also for a ticket that was complete before abort(), and for each copy.
+// Each ticket of the hardware loader is complete when processRequests() returns.
+// RecordDetector says whether a record came to an event.
+
+TEST_F(HardwareTicketTest, TheRecordDetectorSeesARecord) {
+    hipStream_t stream = nullptr;
+    ASSERT_EQ(hipStreamCreate(&stream), hipSuccess);
+    {
+        RecordDetector detector;
+        EXPECT_FALSE(detector.recorded());
+        EXPECT_FALSE(detector.ran());
+
+        // The record waits behind a host function on its stream.
+        StreamBlocker blocker;
+        ASSERT_NO_FATAL_FAILURE(blocker.block(stream));
+        ASSERT_EQ(hipEventRecord(*detector.event(), stream), hipSuccess);
+        EXPECT_TRUE(detector.recorded());
+        EXPECT_FALSE(detector.ran());
+
+        blocker.release();
+        ASSERT_EQ(hipStreamSynchronize(stream), hipSuccess);
+        EXPECT_TRUE(detector.recorded());
+        EXPECT_TRUE(detector.ran());
+    }
+    EXPECT_EQ(hipStreamDestroy(stream), hipSuccess);
+}
+
+// The control of the tests below: with no abort(), a wait with an event on a complete ticket
+// records the event, on the stream of the pass.
+TEST_F(HardwareTicketTest, AWaitWithAnEventRecordsOnTheStreamOfThePass) {
+    hipStream_t stream = nullptr;
+    ASSERT_EQ(hipStreamCreate(&stream), hipSuccess);
+    {
+        Ticket ticket = completePass(stream);
+        Ticket copy = ticket;
+
+        StreamBlocker blocker;
+        ASSERT_NO_FATAL_FAILURE(blocker.block(stream));
+        RecordDetector ofTicket, ofCopy;
+        ticket.wait(ofTicket.event());
+        copy.wait(ofCopy.event());
+        EXPECT_TRUE(ofTicket.recorded());
+        EXPECT_TRUE(ofCopy.recorded());
+        EXPECT_FALSE(ofTicket.ran()) << "the record is behind the host function, so it is on the stream of the pass";
+        EXPECT_FALSE(ofCopy.ran());
+
+        blocker.release();
+        ASSERT_EQ(hipStreamSynchronize(stream), hipSuccess);
+        EXPECT_TRUE(ofTicket.ran());
+        EXPECT_TRUE(ofCopy.ran());
+    }
+    loader_.reset();
+    EXPECT_EQ(hipStreamDestroy(stream), hipSuccess);
+}
+
+TEST_F(HardwareTicketTest, AfterAbortACompleteTicketAndItsCopyRecordNothing) {
+    Ticket ticket = completePass();
+    ticket.wait();
+    Ticket copy = ticket;
+
+    loader_->abort();
+    ASSERT_TRUE(loader_->isAborted());
+
+    RecordDetector ofTicket, ofCopy, ofLaterCopy, ofTicketAfterAbort;
+    ticket.wait(ofTicket.event());
+    copy.wait(ofCopy.event());
+    Ticket laterCopy = ticket;
+    laterCopy.wait(ofLaterCopy.event());
+    EXPECT_FALSE(ofTicket.recorded()) << "the ticket was complete before abort()";
+    EXPECT_FALSE(ofCopy.recorded()) << "a copy of before abort()";
+    EXPECT_FALSE(ofLaterCopy.recorded()) << "a copy of after abort()";
+    EXPECT_EQ(ticket.numTasksTotal(), 1) << "abort() does not change the counts of a complete ticket";
+    EXPECT_EQ(ticket.numTasksRemaining(), 0);
+
+    // The ticket that processRequests() returns after abort() records nothing either.
+    Ticket afterAbort = loader_->processRequests(nullptr, DeviceContextBlock{});
+    EXPECT_EQ(afterAbort.numTasksTotal(), 0);
+    EXPECT_EQ(afterAbort.numTasksRemaining(), 0);
+    afterAbort.wait(ofTicketAfterAbort.event());
+    EXPECT_FALSE(ofTicketAfterAbort.recorded());
+}
+
+// Thread A calls abort(). Then thread B waits with an event, on a complete ticket and on its copy.
+TEST_F(HardwareTicketTest, AfterAbortAWaitOnAnotherThreadRecordsNothing) {
+    Ticket ticket = completePass();
+    Ticket copy = ticket;
+
+    DetachedCall aborter([loader = loader_.get()] { loader->abort(); });
+    ASSERT_TRUE(aborter.finished());
+    ASSERT_TRUE(loader_->isAborted());
+
+    const auto ofTicket = std::make_shared<RecordDetector>();
+    const auto ofCopy = std::make_shared<RecordDetector>();
+    DetachedCall waiter([ticket, copy, ofTicket, ofCopy]() mutable {
+        ticket.wait(ofTicket->event());
+        copy.wait(ofCopy->event());
+    });
+    ASSERT_TRUE(waiter.finished());
+    EXPECT_FALSE(ofTicket->recorded());
+    EXPECT_FALSE(ofCopy->recorded());
+}
+
+// The one exception (the answer A to Q3 of the design): a wait( event ) that another thread has in
+// work when abort() comes can record its event. abort() does not wait for that thread. A hook holds
+// thread A between its read of the abort state and its record. abort() returns while thread A is
+// held: wait() holds no lock there that abort() takes.
+TEST_F(HardwareTicketTest, AbortReturnsWhileAWaiterIsHeldBeforeItsRecord) {
+    Ticket ticket = completePass();
+
+    const auto hold = std::make_shared<HoldPoint>();
+    const auto hooks = std::make_shared<TicketTestHooks>();
+    hooks->beforeRecord = [hold] { hold->hold(); };
+    TicketImpl::getImpl(ticket)->setTestHooks(hooks);
+
+    const auto detector = std::make_shared<RecordDetector>();
+    DetachedCall waiter([ticket, detector]() mutable { ticket.wait(detector->event()); });
+    ASSERT_TRUE(hold->reached()) << "thread A read the abort state, which was not set, and is before its record";
+
+    DetachedCall aborter([loader = loader_.get()] { loader->abort(); });
+    ASSERT_TRUE(aborter.finished()) << "abort() does not wait for the waiter";
+    EXPECT_TRUE(loader_->isAborted());
+    EXPECT_FALSE(waiter.isDone());
+
+    hold->release();
+    ASSERT_TRUE(waiter.finished());
+    // The record of thread A is permitted. The test does not examine it.
+    ASSERT_EQ(hipDeviceSynchronize(), hipSuccess);
+
+    // A wait that starts after abort() returned records nothing.
+    TicketImpl::getImpl(ticket)->setTestHooks(nullptr);
+    RecordDetector later;
+    ticket.wait(later.event());
+    EXPECT_FALSE(later.recorded());
 }
 
 }  // namespace test

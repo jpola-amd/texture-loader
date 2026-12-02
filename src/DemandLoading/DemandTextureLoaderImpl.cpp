@@ -615,7 +615,7 @@ void DemandTextureLoader::Impl::launchPrepare(hipStream_t stream, DeviceContextB
 Ticket DemandTextureLoader::Impl::processRequests(hipStream_t stream, const DeviceContextBlock& block) {
     if (aborted_.load(std::memory_order_acquire)) {
         // A complete ticket with no request. It records no event.
-        return TicketImpl::createCancelled(stream);
+        return TicketImpl::createCancelled(stream, abortState_);
     }
     // Refuse a block that is not of this loader before a pointer of it is read: its context
     // bytes can be those of the other backend, or of no backend.
@@ -672,7 +672,7 @@ Ticket DemandTextureLoader::Impl::processRequests(hipStream_t stream, const Devi
     if (requestCount != 0) {
         processRequestsHost(requestCount, h_requests_);
     }
-    return TicketImpl::createComplete(stream, requestCount);
+    return TicketImpl::createComplete(stream, abortState_, requestCount);
 }
 
 // Loads the textures of the requests, on the thread of the client or on the threads of the pool.
