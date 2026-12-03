@@ -20,6 +20,8 @@ enum class HipOperation {
     GetDevice, DeviceAllocation, HostAllocation, Initialize,
     AllocateArray, AllocateMipmapped, Upload, CreateSampler,
     FreeArray, FreeMipmapped, DestroySampler,
+    // ContentMap has no caller: the hardware loader has no map of the hashes any more. The value
+    // stays, so that the numbers of the values after it stay.
     CacheData, FilenameMap, SourceMap, ContentMap,
     // The HIP calls of launchPrepare(), and those of processRequests() that read the requests
     // of a launch. New values come last: a log line has the number of the operation.

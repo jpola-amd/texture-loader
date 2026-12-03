@@ -426,26 +426,30 @@ A registration:
 - `createTexture()` returns the id as `uint32_t`. Texture zero is valid. The loader gives
   `InvalidTextureId` (`UINT32_MAX`) to no texture, and `createTexture()` never returns it.
 - A call that throws registers nothing: it uses no id and leaves no lookup alias.
-- At capacity 4096, registrations use the ids 0 through 4095. A new registration then throws
-  `std::runtime_error`. A file name, a source pointer or a nonzero content hash that is registered still gets its id
-  when the loader is full. Memory registrations remain distinct. The loader does not use an id again.
+- At capacity 4096, registrations use the ids 0 through 4095. Each call after them throws `std::runtime_error`,
+  also for an image source that is registered: each call needs a new id. The loader does not use an id again.
 - A registration with a file name does not open the file. A file that is missing or cannot be read registers.
   When a launch requests the texture, that is a read that fails: see "A launch and its request pass".
-- A registration with an ImageSource opens the source. A source that does not open, and a source whose `open()` or
-  `getHash()` throws a standard exception, gives `std::runtime_error`. Metadata that is not valid gives
-  `std::invalid_argument`. The pixels are still read only on demand.
+- With `Backend::HardwareTextures` the first registration with an ImageSource opens the source. A source that does
+  not open, and a source whose `open()` throws a standard exception, gives `std::runtime_error`. Metadata that is
+  not valid gives `std::invalid_argument`. The pixels are still read only on demand. A later registration with the
+  same source makes no call of the source.
 - With `Backend::Vmm` a registration does not open the source. The loader opens it when a launch first samples the
   texture, or in `launchPrepare()` with `VmmOptions::preloadTextures`. A source that does not open then makes the
   texture empty: a device lookup returns zero and `true`, and no launch requests the texture again. The loader logs
   the failure one time for the texture, and `Statistics::numFailedOpens` counts the texture.
-- With `Backend::Vmm` each call of `createTexture()` returns a new id, also for the same image source. The ids of
-  one image source share the image: the loader opens the image one time, and it reads, copies and maps each tile
-  and the mip tail one time. A tile that one id loaded is resident for the other. Each id samples with its own
-  descriptor. The same image source is the same `ImageSource` object: `getHash()` has no part, and a wrapper
-  around a source is another image source. `unloadTexture()` of one id frees the memory of both ids, and the
-  other id requests it again.
-- With `Backend::HardwareTextures` the same source object, or a source with the same nonzero `getHash()`, gets
-  the id of the first call, and that texture keeps its descriptor.
+- Each call of `createTexture()` returns a new id, also for the same image source. The ids of one image source
+  share the image: the loader opens the image one time, and it reads it and holds it on the device one time. Each
+  id samples with its own descriptor. The same image source is the same `ImageSource` object: `getHash()` has no
+  part, the loader does not call it, and a wrapper around a source is another image source. `unloadTexture()` of
+  one id frees the memory of both ids, and the other id requests it again.
+- With `Backend::Vmm` the loader reads, copies and maps each tile and the mip tail one time. A tile that one id
+  loaded is resident for the other.
+- With `Backend::HardwareTextures` each id has a texture object of its own on the pixels of the image. When the
+  pixels load, each id of the image that is registered then becomes resident. An id that is registered later is
+  requested when a launch first samples it, and the loader then reads nothing. For an image that is not of
+  `HIP_AD_FORMAT_UNSIGNED_INT8` the loader converts the pixels from sRGB itself. So the ids of such an image with
+  `TextureDescriptor::sRGB` and its ids without it have pixels of their own, where the VMM backend lets them share.
 - `std::bad_alloc` leaves each function as it is.
 
 A launch and its request pass:
