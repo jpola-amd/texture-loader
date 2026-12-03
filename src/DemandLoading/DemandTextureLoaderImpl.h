@@ -52,12 +52,28 @@ public:
     // The functions of the hidden Impl
     Backend backend() const override { return Backend::HardwareTextures; }
 
-    /// Registers an image source. The call opens the image, and it throws std::runtime_error
-    /// when the image does not open or when getHash() of the source throws.
+    /// Registers an image source. Each call returns a new id, also for a source that the loader
+    /// has: such a call throws std::runtime_error too when Options::maxTextures textures exist.
+    /// The first call with a source opens the image, and it throws std::runtime_error when the
+    /// image does not open. It registers nothing then, and the next call with the source opens
+    /// the image again. A later call with a source that the loader has makes no call of the
+    /// source: no open(), no getInfo() and no getHash(). The loader does not call getHash().
     /// Throws std::invalid_argument for no image source, for metadata that is not valid and for
-    /// a wrong descriptor, and std::runtime_error when Options::maxTextures textures exist.
-    /// The same source object, or a source with the same nonzero getHash(), gets the id of the
-    /// first call.
+    /// a wrong descriptor.
+    /// The ids of one image source object share one pixel memory, with one read of the image.
+    /// Each id has a texture object of its own on it, with the address modes, the filters and
+    /// the kind of coordinates of its descriptor. The kind of the source is the format of its
+    /// first open:
+    ///  - HIP_AD_FORMAT_UNSIGNED_INT8: one pixel memory for the ids with sRGB and without it. The
+    ///    texture object of an id with sRGB has the sRGB flag. A read of such a source that gives
+    ///    another format is a read that failed.
+    ///  - Each other format: the loader converts the pixels from sRGB on the host. The ids with
+    ///    sRGB share one pixel memory, and the ids without it share another one.
+    /// When the pixels of an image load, each id of the image that is registered at that moment
+    /// gets its object and becomes resident. An id that is registered later is requested by the
+    /// launch that first samples it: the pass makes its object and reads nothing.
+    /// HIP refuses a texture object with coordinates that are not normalized on an image with
+    /// mip levels. Such an id is not resident, and a request for it is a HIP error of the pass.
     /// The texture has the mip levels of the image source, and the loader builds no other level.
     /// A source with one level gives a texture with one level. A source with a part of the chain
     /// gives a texture with that part. A source that names more levels than the full chain of its
@@ -91,6 +107,11 @@ public:
     /// that thread, and it loads one texture on that thread: a HIP error of the eviction or of
     /// that load throws too. The texture of that load is then not resident, and the next launch
     /// requests it again.
+    /// The work of a pass is on images: two ids of one image in one pass give one read and one
+    /// copy. A pass with one id to load does its work on the thread of the caller. A pass with
+    /// two ids or more gives each image to a thread of the loader.
+    /// A HIP error of the texture object of an id that the pass did not request does nothing:
+    /// that id stays not resident, and the other ids of its image are resident.
     /// Two failures do not make the call throw:
     ///  - A read that the image source failed: readMipLevel() returns false, or a call of the
     ///    image source in the load throws an exception of each type, also std::bad_alloc. The
@@ -118,16 +139,23 @@ public:
     /// support in the first load of a texture with mip levels. That holds after abort() too.
     /// This loader fills the fields of both backends and the fields of the hardware backend. It
     /// gives 0 and false for the fields of the VMM backend, and 0 for numFailedOpens.
-    /// numFailedReads counts 1 for each load of a texture whose read of the image failed. A
-    /// texture that is unloaded or evicted and loaded again counts again when its read fails
-    /// again. A texture of zeros counts in numResidentTextures, and its one texel has 4 bytes in
-    /// residentTextureBytes.
+    /// numTextures counts ids, and numImageSources counts the images that they come from: the
+    /// image source objects, the file names, and the images of pixels in memory.
+    /// numResidentTextures counts resident ids, and residentTextureBytes counts each pixel
+    /// memory one time. An image source of a format that the loader converts on the host, with
+    /// ids of both sRGB values, counts 1 in numImageSources, and its bytes count for each of its
+    /// two pixel memories.
+    /// numFailedReads counts 1 for each load of the pixels of an image whose read failed. An
+    /// image that is unloaded or evicted and loaded again counts again when its read fails
+    /// again. Each id on a texel of zero counts in numResidentTextures, and the one texel has 4
+    /// bytes in residentTextureBytes.
     /// The fields are not one moment of the loader when another thread has a request pass in
     /// work: the loader reads them one after the other.
     Statistics getStatistics() const override;
 
-    /// Frees the device memory of one texture, in the call. The texture stays registered and
-    /// keeps its id. A launch that samples it requests it again.
+    /// Frees the device memory of the image of one texture, in the call: the pixels of each id
+    /// of that image. Each of these ids stays registered and keeps its id. A launch that
+    /// samples one of them requests it again, and the pass reads the image one time.
     /// While another thread loads the texture in a request pass, the call frees nothing and makes
     /// no HIP call: that thread frees the memory at the end of its load, before its
     /// processRequests() returns.
@@ -184,11 +212,14 @@ public:
     /// zero: see processRequests().
     /// The texture has one mip level. In a build with OpenImageIO it has the mip levels of the file.
     /// Throws std::invalid_argument for a file name that is empty or has a NUL character.
-    /// The same file name gets the id of the first call.
+    /// Each call returns a new id. The ids of one file name with one sRGB value share one pixel
+    /// memory. The ids of one file name with sRGB and without it have pixels of their own, for
+    /// each format: the format of a file is not known at each registration.
     uint32_t createTexture(const std::string& filename,
                            const TextureDescriptor& desc = TextureDescriptor());
 
     /// Registers pixels in memory: 8 bits for each channel, 1 to 4 channels. The loader copies them.
+    /// Each call is an image of its own, with its copy of the pixels.
     /// The texture has one mip level.
     /// Throws std::invalid_argument for no data and for a width, a height or a channel count
     /// that is not valid.
@@ -205,6 +236,10 @@ public:
     /// Changes the eviction priority of a texture.
     /// Use this to adjust priorities based on camera distance, LOD importance, etc.
     /// The descriptor has no field for the priority: this function is the one way to set it.
+    /// The priority is a value of the id. The eviction takes whole images, and the priority of
+    /// an image is the strongest priority of its ids: KeepResident, then High, then Normal, then
+    /// Low. A new id starts with Normal, so an image whose one id has Low is Normal again when
+    /// a second id is registered.
     /// An id that no texture has is ignored. The loader logs the first one.
     void updateEvictionPriority(uint32_t texId, EvictionPriority priority);
 
@@ -214,9 +249,15 @@ private:
     void requireFreeId() const;
 
     // The entry of an image source object, or of a file name, in its map: the image records of
-    // its ids. records[1] is for the ids with TextureDescriptor::sRGB, and records[0] for the
-    // others. A place is null until an id needs it.
+    // its ids. An image source has one pixel memory or two, and never more:
+    //  - An image source whose first open gave HIP_AD_FORMAT_UNSIGNED_INT8 has one image record,
+    //    records[0], for the ids of both sRGB values.
+    //  - An image source of each other format, and a file name, have records[1] for the ids with
+    //    TextureDescriptor::sRGB and records[0] for the others.
+    // A place is null until an id needs it.
     struct ImageEntry {
+        // The info of the first open of an image source. Not for a file name.
+        TextureInfo info{};
         internal::ImageRecord* records[2] = {nullptr, nullptr};
     };
     // The guard of one registration: see its destructor.
@@ -232,13 +273,13 @@ private:
         // The keys of the entries that the call put into the maps.
         ImageSource* source = nullptr;
         const std::string* filename = nullptr;
-        bool content = false;
-        unsigned long long hash = 0;
+        // The place of an entry of before that the call gave a new image record.
+        internal::ImageRecord** place = nullptr;
         // The texture has its id. The guard takes nothing back.
         bool committed = false;
     };
     // The steps of a registration, in the order of their calls (require mutex_).
-    uint32_t firstIdOf(const ImageEntry& entry) const;
+    std::unique_ptr<internal::ImageRecord> makeFileImage(const std::string& filename, const TextureDescriptor& desc);
     internal::ImageRecord& listImage(std::unique_ptr<internal::ImageRecord> image, Registration& registration);
     uint32_t registerTexture(internal::ImageRecord& image, const TextureDescriptor& desc, Registration& registration);
 
@@ -336,10 +377,11 @@ private:
     size_t totalMemoryUsage_ = 0;
 
     // The maps that find the image of a registration (requires mutex_): from an image source
-    // object and from a file name to its entry, and from a hash to the id of its first call.
+    // object and from a file name to its entry. Pixels in memory have no map: each call is an
+    // image of its own, and memoryImages_ counts them.
     std::unordered_map<ImageSource*, ImageEntry> sources_;
     std::unordered_map<std::string, ImageEntry> files_;
-    std::unordered_map<unsigned long long, uint32_t> contentHashToTextureId_;
+    size_t memoryImages_ = 0;
 
     // Statistics. The first two are of the last request pass that read the counters of the device.
     std::atomic<size_t> lastRequestCount_{0};

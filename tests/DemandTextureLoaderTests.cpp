@@ -784,42 +784,45 @@ TEST_F(VmmRunHardwareBlockTest, AfterAbortProcessRequestsDoesNotExamineTheBlock)
 }
 
 // ============================================================================
-// Texture Deduplication Tests
+// Two calls with one image source, and two image sources with one hash
 // ============================================================================
+// Each call of createTexture() returns a new id. The same image source is the same ImageSource
+// object: its ids share one image. getHash() has no part: two objects are two images.
 
-TEST_F(LoaderTestFixture, DeduplicateSameImageSourcePointer) {
-    // Same ImageSource pointer should return the same texture ID
+TEST_F(LoaderTestFixture, EachCallWithOneImageSourceReturnsANewId) {
     auto imgSource = std::make_shared<MockImageSource>(64, 64, 4);
-    
+
     uint32_t handle1 = loader_->createTexture(imgSource, TextureDescriptor{});
     uint32_t handle2 = loader_->createTexture(imgSource, TextureDescriptor{});
-    
-    EXPECT_NE(handle1, InvalidTextureId);
-    EXPECT_NE(handle2, InvalidTextureId);
-    EXPECT_EQ(handle1, handle2);  // Same texture ID
+
+    EXPECT_EQ(handle1, 0u);
+    EXPECT_EQ(handle2, 1u);
+    const Statistics stats = loader_->getStatistics();
+    EXPECT_EQ(stats.numTextures, 2u);
+    EXPECT_EQ(stats.numImageSources, 1u);
 }
 
-TEST_F(LoaderTestFixture, DeduplicateSameContentHash) {
-    // Different ImageSource objects with same content hash should return same texture ID
+TEST_F(LoaderTestFixture, TwoObjectsWithOneHashAreTwoImages) {
     const unsigned long long sharedHash = 0xDEADBEEF12345678ULL;
-    
+
     auto imgSource1 = std::make_shared<MockImageSource>(64, 64, 4, sharedHash);
     auto imgSource2 = std::make_shared<MockImageSource>(64, 64, 4, sharedHash);
-    
+
     // Verify they are different objects
     EXPECT_NE(imgSource1.get(), imgSource2.get());
-    
+
     // But same hash
     EXPECT_EQ(imgSource1->getHash(), imgSource2->getHash());
-    
+
     uint32_t handle1 = loader_->createTexture(imgSource1, TextureDescriptor{});
     uint32_t handle2 = loader_->createTexture(imgSource2, TextureDescriptor{});
-    
-    EXPECT_NE(handle1, InvalidTextureId);
-    EXPECT_NE(handle2, InvalidTextureId);
-    EXPECT_EQ(handle1, handle2);  // Same texture ID due to content hash match
-}
 
+    EXPECT_EQ(handle1, 0u);
+    EXPECT_EQ(handle2, 1u);
+    const Statistics stats = loader_->getStatistics();
+    EXPECT_EQ(stats.numTextures, 2u);
+    EXPECT_EQ(stats.numImageSources, 2u) << "two objects with one hash are two image sources";
+}
 TEST_F(LoaderTestFixture, NoDuplicateForDifferentContentHash) {
     // Different content hashes should create different textures
     auto imgSource1 = std::make_shared<MockImageSource>(64, 64, 4, 0x1111111111111111ULL);
@@ -847,71 +850,52 @@ TEST_F(LoaderTestFixture, NoDuplicateForZeroHash) {
 }
 
 TEST_F(LoaderTestFixture, DeduplicateAfterPointerCheckFails) {
-    // Test that content hash check works even after pointer check fails
+    // An object with the hash of a registered object is another image. The same object again
+    // is one more id of its image.
     const unsigned long long sharedHash = 0xCAFEBABE00000001ULL;
-    
+
     auto imgSource1 = std::make_shared<MockImageSource>(128, 128, 4, sharedHash);
     uint32_t handle1 = loader_->createTexture(imgSource1, TextureDescriptor{});
-    EXPECT_NE(handle1, InvalidTextureId);
     EXPECT_EQ(handle1, 0u);
-    
+
     // Create a different ImageSource with the same hash
     auto imgSource2 = std::make_shared<MockImageSource>(128, 128, 4, sharedHash);
     uint32_t handle2 = loader_->createTexture(imgSource2, TextureDescriptor{});
-    
-    // Should reuse the first texture via content hash
-    EXPECT_NE(handle2, InvalidTextureId);
-    EXPECT_EQ(handle2, handle1);
-    
-    // Now use the same pointer again - should also work (via pointer check)
+    EXPECT_EQ(handle2, 1u);
+    EXPECT_EQ(loader_->getStatistics().numImageSources, 2u);
+
+    // Now use the same pointer again
     uint32_t handle3 = loader_->createTexture(imgSource2, TextureDescriptor{});
-    EXPECT_NE(handle3, InvalidTextureId);
-    EXPECT_EQ(handle3, handle1);
+    EXPECT_EQ(handle3, 2u);
+    const Statistics stats = loader_->getStatistics();
+    EXPECT_EQ(stats.numTextures, 3u);
+    EXPECT_EQ(stats.numImageSources, 2u);
 }
 
 TEST_F(LoaderTestFixture, DeduplicateMixedImageSources) {
-    // Mix of ImageSource objects with different deduplication scenarios
+    // Objects with equal hashes, with different hashes and with the hash 0: each object is an
+    // image of its own, and each call returns the next id.
     const unsigned long long hash1 = 0xAAAAAAAAAAAAAAAAULL;
     const unsigned long long hash2 = 0xBBBBBBBBBBBBBBBBULL;
-    
+
     auto srcA1 = std::make_shared<MockImageSource>(32, 32, 4, hash1);
     auto srcA2 = std::make_shared<MockImageSource>(32, 32, 4, hash1);  // Same hash as A1
     auto srcB1 = std::make_shared<MockImageSource>(32, 32, 4, hash2);
     auto srcB2 = std::make_shared<MockImageSource>(32, 32, 4, hash2);  // Same hash as B1
     auto srcC = std::make_shared<MockImageSource>(32, 32, 4, 0);       // Zero hash
     auto srcD = std::make_shared<MockImageSource>(32, 32, 4, 0);       // Zero hash (different)
-    
+
     uint32_t hA1 = loader_->createTexture(srcA1, TextureDescriptor{});
     uint32_t hB1 = loader_->createTexture(srcB1, TextureDescriptor{});
     uint32_t hC = loader_->createTexture(srcC, TextureDescriptor{});
     uint32_t hD = loader_->createTexture(srcD, TextureDescriptor{});
-    uint32_t hA2 = loader_->createTexture(srcA2, TextureDescriptor{});  // Should match A1
-    uint32_t hB2 = loader_->createTexture(srcB2, TextureDescriptor{});  // Should match B1
-    
-    // All valid
-    EXPECT_NE(hA1, InvalidTextureId);
-    EXPECT_NE(hA2, InvalidTextureId);
-    EXPECT_NE(hB1, InvalidTextureId);
-    EXPECT_NE(hB2, InvalidTextureId);
-    EXPECT_NE(hC, InvalidTextureId);
-    EXPECT_NE(hD, InvalidTextureId);
-    
-    // A1 and A2 should match (same hash)
-    EXPECT_EQ(hA1, hA2);
-    
-    // B1 and B2 should match (same hash)
-    EXPECT_EQ(hB1, hB2);
-    
-    // A and B should be different
-    EXPECT_NE(hA1, hB1);
-    
-    // C and D should be different (zero hash = no content dedup)
-    EXPECT_NE(hC, hD);
-    
-    // We should have 4 unique texture IDs: A, B, C, D
-    std::set<uint32_t> uniqueIds = {hA1, hB1, hC, hD};
-    EXPECT_EQ(uniqueIds.size(), 4u);
-}
+    uint32_t hA2 = loader_->createTexture(srcA2, TextureDescriptor{});
+    uint32_t hB2 = loader_->createTexture(srcB2, TextureDescriptor{});
 
+    EXPECT_EQ((std::vector<uint32_t>{hA1, hB1, hC, hD, hA2, hB2}), (std::vector<uint32_t>{0, 1, 2, 3, 4, 5}));
+    const Statistics stats = loader_->getStatistics();
+    EXPECT_EQ(stats.numTextures, 6u);
+    EXPECT_EQ(stats.numImageSources, 6u);
+}
 }  // namespace test
 }  // namespace hip_demand

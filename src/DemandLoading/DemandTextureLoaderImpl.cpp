@@ -325,18 +325,40 @@ void DemandTextureLoaderImpl::markResidentWordDirtyLocked(uint32_t wordIdx) {
 // Texture Creation
 // -----------------------------------------------------------------------------
 
+// Each call returns a new id. The ids of one file name with one sRGB value share one image
+// record, for each format: the format of a file is not known at each registration, so an id with
+// sRGB and an id without it have pixels of their own, also for an 8-bit file.
 uint32_t DemandTextureLoaderImpl::createTexture(const std::string& filename, const TextureDescriptor& desc) {
     internal::requireValidDescriptor(desc, "createTexture");
     std::lock_guard<std::mutex> lock(mutex_);
     if (filename.empty() || filename.find('\0') != std::string::npos)
         throw std::invalid_argument("hip_demand: createTexture: the file name is empty or has a NUL character");
-
-    auto it = files_.find(filename);
-    if (it != files_.end())
-        return firstIdOf(it->second);
     requireFreeId();
 
     Registration registration(*this);
+    const size_t place = desc.sRGB ? 1 : 0;
+    const auto found = files_.find(filename);
+    ImageRecord* record = found != files_.end() ? found->second.records[place] : nullptr;
+    if (!record) {
+        record = &listImage(makeFileImage(filename, desc), registration);
+        if (found != files_.end()) {
+            found->second.records[place] = record;
+            registration.place = &found->second.records[place];
+        } else {
+            ImageEntry entry;
+            entry.records[place] = record;
+            hipCalls_.registrationCheckpoint(HipOperation::FilenameMap);
+            files_.emplace(filename, entry);
+            registration.filename = &filename;
+        }
+    }
+    return registerTexture(*record, desc, registration);
+}
+
+// A new image record for a file name. The function does not open the file, but in a build with
+// OpenImageIO: a file that cannot be read is a read that fails in the load.
+std::unique_ptr<ImageRecord> DemandTextureLoaderImpl::makeFileImage(const std::string& filename,
+                                                                    const TextureDescriptor& desc) {
     hipCalls_.registrationCheckpoint(HipOperation::HardwareRegistration);
     auto image = std::make_unique<ImageRecord>();
     image->filename = filename;
@@ -374,96 +396,79 @@ uint32_t DemandTextureLoaderImpl::createTexture(const std::string& filename, con
             logMessage(LogLevel::Warn, "createTexture: deferred file read for '%s'", filename.c_str());
         }
     }
-    ImageRecord& record = listImage(std::move(image), registration);
-    ImageEntry entry;
-    entry.records[desc.sRGB ? 1 : 0] = &record;
-    hipCalls_.registrationCheckpoint(HipOperation::FilenameMap);
-    files_.emplace(filename, entry);
-    registration.filename = &filename;
-    if (record.imageSource) {
-        hipCalls_.registrationCheckpoint(HipOperation::SourceMap);
-        sources_.emplace(record.imageSource.get(), entry);
-        registration.source = record.imageSource.get();
-    }
-    return registerTexture(record, desc, registration);
+    return image;
 }
 
+// Each call returns a new id, also for an image source that the loader has. The same image source
+// is the same ImageSource object: the call finds it by its address. The loader keeps each
+// registered source until the loader is destroyed, so no other object can get that address.
+// getHash() has no part, and the loader does not call it.
 uint32_t DemandTextureLoaderImpl::createTexture(std::shared_ptr<ImageSource> imageSource, const TextureDescriptor& desc) {
     internal::requireValidDescriptor(desc, "createTexture");
     std::lock_guard<std::mutex> lock(mutex_);
     if (!imageSource)
         throw std::invalid_argument("hip_demand: createTexture: no image source");
+    requireFreeId();
 
-    // First check: same ImageSource pointer already registered
+    Registration registration(*this);
     ImageSource* rawPtr = imageSource.get();
-    auto ptrIt = sources_.find(rawPtr);
-    if (ptrIt != sources_.end()) {
-        uint32_t existingId = firstIdOf(ptrIt->second);
-        logMessage(LogLevel::Debug, "createTexture: reusing existing texture id=%u for ImageSource %p", existingId, rawPtr);
-        return existingId;
-    }
-
-    // A source that throws std::exception gives std::runtime_error with its text. std::bad_alloc
-    // and an exception of another type leave the call as they are.
-    unsigned long long contentHash;
+    auto found = sources_.find(rawPtr);
+    // The size and the format of the image: those of the first open of the source. A call with a
+    // source that the loader has makes no call of the source.
     TextureInfo texInfo;
-    try {
-        contentHash = imageSource->getHash(0);
-    } catch (const std::bad_alloc&) {
-        throw;
-    } catch (const std::exception& e) {
-        throw std::runtime_error(std::string("hip_demand: createTexture: getHash() of the image source failed: ") + e.what());
-    }
-    if (contentHash != 0) {
-        auto hashIt = contentHashToTextureId_.find(contentHash);
-        if (hashIt != contentHashToTextureId_.end()) {
-            uint32_t existingId = hashIt->second;
-            // Do not cache an unretained incoming pointer as an identity alias.
-            logMessage(LogLevel::Debug, "createTexture: reusing existing texture id=%u via content hash", existingId);
-            return existingId;
+    if (found != sources_.end()) {
+        texInfo = found->second.info;
+    } else {
+        // A source that throws std::exception gives std::runtime_error with its text.
+        // std::bad_alloc and an exception of another type leave the call as they are.
+        try {
+            imageSource->open(&texInfo);
+        } catch (const std::bad_alloc&) {
+            throw;
+        } catch (const std::exception& e) {
+            throw std::runtime_error(std::string("hip_demand: createTexture: the image did not open: ") + e.what());
+        }
+        if (!imageSource->isOpen())
+            throw std::runtime_error("hip_demand: createTexture: the image did not open");
+        try {
+            validateRegistrationImage(texInfo);
+        } catch (const std::invalid_argument& e) {
+            throw std::invalid_argument(std::string("hip_demand: createTexture: ") + e.what());
+        } catch (const std::overflow_error& e) {
+            throw std::invalid_argument(std::string("hip_demand: createTexture: ") + e.what());
         }
     }
-
-    requireFreeId();
-    try {
-        imageSource->open(&texInfo);
-    } catch (const std::bad_alloc&) {
-        throw;
-    } catch (const std::exception& e) {
-        throw std::runtime_error(std::string("hip_demand: createTexture: the image did not open: ") + e.what());
+    // An image with 8 unsigned bits for each channel has one image record for the ids of both
+    // sRGB values: the texture object of each id has the sRGB flag. The loader converts each
+    // other format on the host, so the ids with sRGB and the ids without it have a record each.
+    const bool byteImage = texInfo.format == HIP_AD_FORMAT_UNSIGNED_INT8;
+    const size_t place = !byteImage && desc.sRGB ? 1 : 0;
+    ImageRecord* record = found != sources_.end() ? found->second.records[place] : nullptr;
+    if (!record) {
+        hipCalls_.registrationCheckpoint(HipOperation::HardwareRegistration);
+        auto image = std::make_unique<ImageRecord>();
+        image->imageSource = std::move(imageSource);
+        image->byteImage = byteImage;
+        image->hostSrgb = !byteImage && desc.sRGB;
+        image->width = static_cast<int>(texInfo.width);
+        image->height = static_cast<int>(texInfo.height);
+        image->channels = static_cast<int>(texInfo.numChannels);
+        image->uploadBytesPerPixel = byteImage ? 4 : 16;
+        record = &listImage(std::move(image), registration);
+        if (found != sources_.end()) {
+            found->second.records[place] = record;
+            registration.place = &found->second.records[place];
+        } else {
+            ImageEntry entry;
+            entry.info = texInfo;
+            entry.records[place] = record;
+            hipCalls_.registrationCheckpoint(HipOperation::SourceMap);
+            sources_.emplace(rawPtr, entry);
+            registration.source = rawPtr;
+        }
     }
-    if (!imageSource->isOpen())
-        throw std::runtime_error("hip_demand: createTexture: the image did not open");
-    try {
-        validateRegistrationImage(texInfo);
-    } catch (const std::invalid_argument& e) {
-        throw std::invalid_argument(std::string("hip_demand: createTexture: ") + e.what());
-    } catch (const std::overflow_error& e) {
-        throw std::invalid_argument(std::string("hip_demand: createTexture: ") + e.what());
-    }
-    Registration registration(*this);
-    hipCalls_.registrationCheckpoint(HipOperation::HardwareRegistration);
-    auto image = std::make_unique<ImageRecord>();
-    image->imageSource = std::move(imageSource);
-    image->hostSrgb = desc.sRGB;
-    image->width = static_cast<int>(texInfo.width);
-    image->height = static_cast<int>(texInfo.height);
-    image->channels = static_cast<int>(texInfo.numChannels);
-    image->uploadBytesPerPixel = texInfo.format == HIP_AD_FORMAT_UNSIGNED_INT8 ? 4 : 16;
-    ImageRecord& record = listImage(std::move(image), registration);
-    ImageEntry entry;
-    entry.records[desc.sRGB ? 1 : 0] = &record;
-    hipCalls_.registrationCheckpoint(HipOperation::SourceMap);
-    sources_.emplace(rawPtr, entry);
-    registration.source = rawPtr;
-    if (contentHash) {
-        hipCalls_.registrationCheckpoint(HipOperation::ContentMap);
-        registration.content = contentHashToTextureId_.emplace(contentHash, nextTextureId_).second;
-        registration.hash = contentHash;
-    }
-    return registerTexture(record, desc, registration);
+    return registerTexture(*record, desc, registration);
 }
-
 uint32_t DemandTextureLoaderImpl::createTextureFromMemory(const void* data, int width, int height,
                                                              int channels, const TextureDescriptor& desc) {
     internal::requireValidDescriptor(desc, "createTextureFromMemory");
@@ -501,7 +506,9 @@ uint32_t DemandTextureLoaderImpl::createTextureFromMemory(const void* data, int 
     image->cachedData = std::make_unique<uint8_t[]>(dataSize);
     std::memcpy(image->cachedData.get(), data, dataSize);
     ImageRecord& record = listImage(std::move(image), registration);
-    return registerTexture(record, desc, registration);
+    const uint32_t id = registerTexture(record, desc, registration);
+    ++memoryImages_;
+    return id;
 }
 
 // Throws when each id of the loader is in use.
@@ -511,11 +518,6 @@ void DemandTextureLoaderImpl::requireFreeId() const {
                                  std::to_string(options_.maxTextures) + ")");
 }
 
-// The id of the first call of an entry of a map.
-uint32_t DemandTextureLoaderImpl::firstIdOf(const ImageEntry& entry) const {
-    const ImageRecord* record = entry.records[0] ? entry.records[0] : entry.records[1];
-    return record->ids.front();
-}
 
 // The guard of one registration. Until the registration is committed, the end of the guard takes
 // back what the call put into the list of the images and into the maps. So a call that throws
@@ -524,12 +526,12 @@ uint32_t DemandTextureLoaderImpl::firstIdOf(const ImageEntry& entry) const {
 DemandTextureLoaderImpl::Registration::~Registration() {
     if (committed)
         return;
-    if (content)
-        self.contentHashToTextureId_.erase(hash);
     if (source)
         self.sources_.erase(source);
     if (filename)
         self.files_.erase(*filename);
+    if (place)
+        *place = nullptr;
     // The record goes last. It gives its reference to the image source back.
     if (listed)
         self.images_.pop_back();
@@ -1120,6 +1122,7 @@ DemandTextureLoaderImpl::PixelLoad DemandTextureLoaderImpl::loadPixels(ImageReco
     // Gather data under lock
     std::unique_lock<std::mutex> lock(mutex_);
     const bool hostSrgb = info.hostSrgb;
+    const bool byteImage = info.byteImage;
     std::string filename = info.filename;
     std::shared_ptr<ImageSource> imageSource = info.imageSource;
     int initWidth = info.width;
@@ -1206,6 +1209,12 @@ DemandTextureLoaderImpl::PixelLoad DemandTextureLoaderImpl::loadPixels(ImageReco
             readFailure = "the read of the image failed";
             if (!sourceFailure.empty())
                 readFailure += ": " + sourceFailure;
+        } else if (byteImage && image.isFloat()) {
+            // The image had 8-bit pixels at its registration, and its ids of both sRGB values are
+            // on this one pixel memory. Float pixels cannot serve both: the hardware decodes
+            // 8-bit texels only. So a read that gives another format is a read that failed.
+            readFailed = true;
+            readFailure = "the format of the image is not the 8-bit format of its registration";
         }
     } catch (const std::bad_alloc&) {
         // An allocation of the loader failed. That is no failed read: the exception leaves the
@@ -1701,9 +1710,9 @@ Statistics DemandTextureLoaderImpl::getStatistics() const {
     {
         std::lock_guard<std::mutex> lock(mutex_);
         stats.numTextures = nextTextureId_;
-        // Each id has an image of its own. A file name or an image source that is registered
-        // gets the id of its first call, and no new id.
-        stats.numImageSources = nextTextureId_;
+        // The images that the ids come from: the image source objects, the file names, and the
+        // images of pixels in memory. Two ids of one of them count 1.
+        stats.numImageSources = sources_.size() + files_.size() + memoryImages_;
         for (uint32_t i = 0; i < nextTextureId_; ++i) {
             if (textures_[i].resident.load(std::memory_order_relaxed)) stats.numResidentTextures++;
         }

@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: MIT
 #include "TestUtils.h"
+#include "ImageDataTestUtils.h"
 #include "TextureSamplingHarness.h"
 #include "TicketTestUtils.h"
 #include <DemandLoading/Internal/HipCalls.h>
 #include <ImageSource/ImageSource.h>
+#include <ImageSource/MipMapImageSource.h>
 #include <ImageSource/TextureInfo.h>
 #include <array>
 #include <atomic>
@@ -32,6 +34,7 @@ public:
         pixels.fill(63);
     }
     void open(TextureInfo* output) override {
+        ++opens;
         if (throwOpen) throw std::runtime_error("Injected source open failure");
         if (throwAllocation) throw std::bad_alloc();
         if (throwNonstandard) throw 7;
@@ -41,6 +44,7 @@ public:
     void close() override { opened = false; }
     bool isOpen() const override { return opened; }
     const TextureInfo& getInfo() const override {
+        ++infoCalls;
         if (throwInfoAfterRead && reads > 0) throw std::runtime_error("Injected source info failure");
         return info;
     }
@@ -67,6 +71,7 @@ public:
     unsigned long long getNumBytesRead() const override { return reads * pixels.size(); }
     double getTotalReadTime() const override { return 0; }
     unsigned long long getHash(hipStream_t = nullptr) const override {
+        ++hashCalls;
         if (throwHash) throw std::runtime_error("Injected source hash failure");
         return hash;
     }
@@ -82,6 +87,10 @@ public:
     // getInfo() throws after the first read: the load asks for the number of the levels then.
     bool throwInfoAfterRead = false;
     unsigned int reads = 0;
+    // The calls of open(), of getInfo() and of getHash().
+    unsigned int opens = 0;
+    mutable unsigned int infoCalls = 0;
+    mutable unsigned int hashCalls = 0;
 };
 
 struct ScopedFaults {
@@ -203,7 +212,7 @@ TEST(RegistrationResult, FaultRulesValidateAndCountEveryInvocation) {
 class RegistrationCapacity : public HipTestFixture,
                              public testing::WithParamInterface<std::tuple<int, size_t>> {};
 
-TEST_P(RegistrationCapacity, ExhaustionAndDeduplicationPreserveZero) {
+TEST_P(RegistrationCapacity, AFullLoaderThrowsAndHasNoIdForAKnownImage) {
     const auto [kind, capacity] = GetParam();
     DemandTextureLoader loader(smallOptions(capacity));
     std::vector<std::shared_ptr<RegistrationSource>> sources;
@@ -230,13 +239,11 @@ TEST_P(RegistrationCapacity, ExhaustionAndDeduplicationPreserveZero) {
         else
             EXPECT_THROW(hardwareImpl(loader)->createTextureFromMemory(pixel.data(), 1, 1, 4), std::runtime_error);
     }
-    // A full loader still gives the id of a file name or of a source that it has.
-    if (kind != 2) {
-        uint32_t reused = InvalidTextureId;
-        EXPECT_NO_THROW(reused = kind == 0 ? hardwareImpl(loader)->createTexture("registration-missing-0", singleLevel()) :
-                                             loader.createTexture(sources.front(), singleLevel()));
-        EXPECT_EQ(reused, 0u);
-    }
+    // A full loader throws for a file name and for a source that it has too: each call needs a new id.
+    if (kind == 0)
+        EXPECT_THROW(hardwareImpl(loader)->createTexture("registration-missing-0", singleLevel()), std::runtime_error);
+    else if (kind == 1)
+        EXPECT_THROW(loader.createTexture(sources.front(), singleLevel()), std::runtime_error);
     EXPECT_EQ(preparedContext(loader).maxTextures, capacity);
     EXPECT_EQ(loader.getStatistics().numResidentTextures, 0u);
     EXPECT_EQ(loader.getStatistics().residentTextureBytes, 0u);
@@ -511,13 +518,8 @@ TEST_F(RegistrationErrors, EachValidDescriptorValueIsAccepted) {
 TEST_F(RegistrationErrors, SourceExceptionsAndClosedSourcesRollBack) {
     DemandTextureLoader loader(smallOptions(1));
     auto source = std::make_shared<RegistrationSource>();
-    source->hash = 123;
-    source->throwHash = true;
-    std::string text = thrownText<std::runtime_error>([&] { loader.createTexture(source, TextureDescriptor{}); });
-    EXPECT_NE(text.find("Injected source hash failure"), std::string::npos) << text;
-    source->throwHash = false;
     source->throwOpen = true;
-    text = thrownText<std::runtime_error>([&] { loader.createTexture(source, TextureDescriptor{}); });
+    std::string text = thrownText<std::runtime_error>([&] { loader.createTexture(source, TextureDescriptor{}); });
     EXPECT_NE(text.find("Injected source open failure"), std::string::npos) << text;
     source->throwOpen = false;
     source->throwAllocation = true;
@@ -529,14 +531,16 @@ TEST_F(RegistrationErrors, SourceExceptionsAndClosedSourcesRollBack) {
     source->failOpen = true;
     EXPECT_THROW(loader.createTexture(source, TextureDescriptor{}), std::runtime_error);
     source->failOpen = false;
-    // No call above used the one id of this loader, and none left the source or its hash in a map.
+    // No call above used the one id of this loader, and none left the source in a map.
     EXPECT_EQ(preparedContext(loader).maxTextures, 0u);
     EXPECT_EQ(loader.createTexture(source, TextureDescriptor{}), 0u);
     EXPECT_EQ(source->reads, 0u);
 }
 
+void expectTextureOfZeros(const DeviceContextBlock& block, uint32_t id);
+
 TEST_F(RegistrationErrors, LazyFilenameFailureIsNotRegistrationFailure) {
-    DemandTextureLoader loader(smallOptions(1));
+    DemandTextureLoader loader(smallOptions(2));
     uint32_t id = InvalidTextureId;
     ASSERT_NO_THROW(id = hardwareImpl(loader)->createTexture("registration-deliberately-missing-file.exr"));
     EXPECT_EQ(id, 0u);
@@ -554,7 +558,20 @@ TEST_F(RegistrationErrors, LazyFilenameFailureIsNotRegistrationFailure) {
     EXPECT_EQ(stats.residentTextureBytes, 4u);
     EXPECT_EQ(stats.numFailedReads, 1u);
     EXPECT_EQ(stats.numFailedRequests, 0u);
-    EXPECT_EQ(hardwareImpl(loader)->createTexture("registration-deliberately-missing-file.exr"), id);
+    // The same file name again is one more id of the image. Its request makes it resident on the
+    // same texel of zero: the loader reads nothing, and the failed read does not count again.
+    const uint32_t second = hardwareImpl(loader)->createTexture("registration-deliberately-missing-file.exr");
+    EXPECT_EQ(second, 1u);
+    DeviceContextBlock block;
+    request(loader, {second}, 1, block);
+    ASSERT_NO_FATAL_FAILURE(expectTextureOfZeros(block, id));
+    ASSERT_NO_FATAL_FAILURE(expectTextureOfZeros(block, second));
+    const Statistics after = loader.getStatistics();
+    EXPECT_EQ(after.numTextures, 2u);
+    EXPECT_EQ(after.numImageSources, 1u);
+    EXPECT_EQ(after.numResidentTextures, 2u);
+    EXPECT_EQ(after.residentTextureBytes, 4u);
+    EXPECT_EQ(after.numFailedReads, 1u);
 }
 
 TEST_F(RegistrationErrors, LaterSourceReadFailurePreservesRegistrationAndRetry) {
@@ -576,10 +593,9 @@ TEST_F(RegistrationErrors, LaterSourceReadFailurePreservesRegistrationAndRetry) 
     EXPECT_EQ(loader.getStatistics().numResidentTextures, 1u);
     EXPECT_EQ(loader.getStatistics().residentTextureBytes, 4u);
     EXPECT_EQ(loader.getStatistics().numFailedReads, 1u);
-    // The registration stays: the source keeps its id. After an unload, with a read that passes,
+    // The registration stays: the texture keeps its id. After an unload, with a read that passes,
     // the next pass loads the texture with its 2 x 2 texels.
     source->failRead = false;
-    EXPECT_EQ(loader.createTexture(source, singleLevel()), id);
     loader.unloadTexture(id);
     EXPECT_EQ(loader.getStatistics().numResidentTextures, 0u);
     request(loader, {id}, 1);
@@ -588,38 +604,49 @@ TEST_F(RegistrationErrors, LaterSourceReadFailurePreservesRegistrationAndRetry) 
     EXPECT_EQ(loader.getStatistics().numFailedReads, 1u) << "a read that passes adds no count";
 }
 
-TEST_F(RegistrationErrors, PointerAndContentNamespacesAndUnretainedAliases) {
+// A file name and an image source object are two keys of the loader: a source is another image than a
+// file name, also with the hash of that name. Two objects with one hash are two images. The loader keeps an
+// object that it registered. It keeps no object of a call that threw: a new object at the address of that one
+// is a new image source.
+TEST_F(RegistrationErrors, ObjectsAndFileNamesAreTwoKeysAndACallThatThrowsKeepsNoObject) {
     alignas(RegistrationSource) unsigned char storage[sizeof(RegistrationSource)];
-    DemandTextureLoader loader(smallOptions(4));
+    DemandTextureLoader loader(smallOptions(8));
     const std::string filename = "registration-hash-namespace";
     const uint32_t file = hardwareImpl(loader)->createTexture(filename);
     auto source = std::make_shared<RegistrationSource>();
     source->hash = std::hash<std::string>{}(filename);
     const uint32_t image = loader.createTexture(source, TextureDescriptor{});
-    EXPECT_NE(image, file);
+    EXPECT_EQ(file, 0u);
+    EXPECT_EQ(image, 1u);
+    EXPECT_EQ(loader.getStatistics().numImageSources, 2u);
     auto alias = std::make_shared<RegistrationSource>();
     alias->hash = source->hash;
-    EXPECT_EQ(loader.createTexture(alias, TextureDescriptor{}), image);
+    EXPECT_EQ(loader.createTexture(alias, TextureDescriptor{}), 2u);
+    EXPECT_EQ(loader.getStatistics().numImageSources, 3u) << "two objects with one hash are two image sources";
     std::weak_ptr<RegistrationSource> weak = alias;
     alias.reset();
-    EXPECT_TRUE(weak.expired());
-    EXPECT_EQ(hardwareImpl(loader)->createTexture(filename), file);
-    EXPECT_EQ(loader.createTexture(source, TextureDescriptor{}), image);
+    EXPECT_FALSE(weak.expired()) << "the loader keeps an image source that it registered";
+    // The same name and the same object again: one more id of their image.
+    EXPECT_EQ(hardwareImpl(loader)->createTexture(filename), 3u);
+    EXPECT_EQ(loader.createTexture(source, TextureDescriptor{}), 4u);
+    EXPECT_EQ(loader.getStatistics().numTextures, 5u);
+    EXPECT_EQ(loader.getStatistics().numImageSources, 3u);
 
     const auto recycleSource = [&] {
         return std::shared_ptr<RegistrationSource>(new (storage) RegistrationSource,
             [](RegistrationSource* p) { p->~RegistrationSource(); });
     };
     auto reusedAddress = recycleSource();
-    reusedAddress->hash = source->hash;
-    EXPECT_EQ(loader.createTexture(reusedAddress, TextureDescriptor{}), image);
+    reusedAddress->throwOpen = true;
+    EXPECT_THROW(loader.createTexture(reusedAddress, TextureDescriptor{}), std::runtime_error);
+    EXPECT_EQ(reusedAddress.use_count(), 1) << "the loader kept the object of a call that threw";
     reusedAddress.reset();
     reusedAddress = recycleSource();
-    const uint32_t distinct = loader.createTexture(reusedAddress, TextureDescriptor{});
-    EXPECT_NE(distinct, image);
-    EXPECT_NE(distinct, file);
+    EXPECT_EQ(loader.createTexture(reusedAddress, TextureDescriptor{}), 5u);
+    EXPECT_EQ(reusedAddress.use_count(), 2);
+    EXPECT_EQ(loader.getStatistics().numTextures, 6u);
+    EXPECT_EQ(loader.getStatistics().numImageSources, 4u);
 }
-
 // unloadTexture() and updateEvictionPriority() with an id that no texture has: the call does nothing
 // and makes no HIP call, and the loader logs the first such id of each function.
 TEST_F(RegistrationErrors, InvalidIdOperationsPreserveResidentAndColdZero) {
@@ -761,7 +788,7 @@ TEST_F(RegistrationErrors, FailedRegistrationsNeverSampleOrRequestTextureZeroOnD
 // The limit of the ids in the context of a block is the number of registered textures at the launchPrepare()
 // that filled the block.
 TEST_F(RegistrationErrors, DeviceContextLimitIsTheNumberOfRegisteredTextures) {
-    DemandTextureLoader loader(smallOptions(3));
+    DemandTextureLoader loader(smallOptions(4));
     DeviceContextBlock first;
     loader.launchPrepare(nullptr, first);
     ASSERT_TRUE(matches(first, Backend::HardwareTextures));
@@ -777,28 +804,32 @@ TEST_F(RegistrationErrors, DeviceContextLimitIsTheNumberOfRegisteredTextures) {
     EXPECT_EQ(preparedContext(loader).maxTextures, 2u);
     EXPECT_EQ(deviceContext(first).maxTextures, 0u);
 
-    // A registration that failed, and a registration that returns an id of before, add no id.
+    // A registration that failed adds no id. A second call with the source is a new id: it adds 1 to the limit.
     EXPECT_THROW(hardwareImpl(loader)->createTextureFromMemory(pixel.data(), 0, 1, 4), std::invalid_argument);
-    EXPECT_EQ(loader.createTexture(source, singleLevel()), 1u);
     EXPECT_EQ(preparedContext(loader).maxTextures, 2u);
+    EXPECT_EQ(loader.createTexture(source, singleLevel()), 2u);
+    EXPECT_EQ(preparedContext(loader).maxTextures, 3u);
 
     // The loader does not use an id again, so an unload does not move the limit.
     request(loader, {0u}, 1);
     loader.unloadTexture(0);
-    EXPECT_EQ(preparedContext(loader).maxTextures, 2u);
+    EXPECT_EQ(preparedContext(loader).maxTextures, 3u);
     loader.unloadAll();
-    EXPECT_EQ(preparedContext(loader).maxTextures, 2u);
+    EXPECT_EQ(preparedContext(loader).maxTextures, 3u);
 
     // With each id of the capacity registered, the limit is the capacity.
-    ASSERT_EQ(hardwareImpl(loader)->createTextureFromMemory(pixel.data(), 1, 1, 4, singleLevel()), 2u);
+    ASSERT_EQ(hardwareImpl(loader)->createTextureFromMemory(pixel.data(), 1, 1, 4, singleLevel()), 3u);
     EXPECT_THROW(hardwareImpl(loader)->createTextureFromMemory(pixel.data(), 1, 1, 4), std::runtime_error);
     const DeviceContext full = preparedContext(loader);
-    EXPECT_EQ(full.maxTextures, 3u);
+    EXPECT_EQ(full.maxTextures, 4u);
     EXPECT_EQ(full.maxRequests, 8u);
 }
 
-TEST_F(RegistrationErrors, ConcurrentRegistrationDeduplicatesAndExhaustsExactly) {
-    DemandTextureLoader loader(smallOptions(7));
+// 16 threads register one image source at one time. Each call gets an id of its own: the ids 0 to 15, each
+// one time. The source is one image with one open, and the loader holds one reference to it. Then 16 threads
+// register pixels in memory with 6 ids left: 6 calls get the 6 ids, and each other call throws.
+TEST_F(RegistrationErrors, ConcurrentRegistrationOfOneSourceGivesEachCallItsId) {
+    DemandTextureLoader loader(smallOptions(22));
     auto source = std::make_shared<RegistrationSource>();
     // The id of each call, or InvalidTextureId for a call that threw std::runtime_error.
     std::array<uint32_t, 16> results;
@@ -807,9 +838,17 @@ TEST_F(RegistrationErrors, ConcurrentRegistrationDeduplicatesAndExhaustsExactly)
     for (size_t i = 0; i < results.size(); ++i)
         workers.emplace_back([&, i] { results[i] = loader.createTexture(source, singleLevel()); });
     for (auto& worker : workers) worker.join();
-    for (uint32_t id : results)
-        EXPECT_EQ(id, 0u);
-    workers.clear();
+    {
+        const std::set<uint32_t> ofTheSource(results.begin(), results.end());
+        EXPECT_EQ(ofTheSource.size(), results.size()) << "two calls got one id";
+        EXPECT_EQ(*ofTheSource.begin(), 0u);
+        EXPECT_EQ(*ofTheSource.rbegin(), 15u);
+        const Statistics stats = loader.getStatistics();
+        EXPECT_EQ(stats.numTextures, 16u);
+        EXPECT_EQ(stats.numImageSources, 1u);
+        EXPECT_EQ(source->opens, 1u);
+        EXPECT_EQ(source.use_count(), 2) << "the loader holds one reference for the 16 ids";
+    }    workers.clear();
     results.fill(InvalidTextureId);
     const unsigned char pixel = 7;
     std::atomic<size_t> otherExceptions{0};
@@ -832,10 +871,11 @@ TEST_F(RegistrationErrors, ConcurrentRegistrationDeduplicatesAndExhaustsExactly)
     }
     EXPECT_EQ(successes, 6u);
     EXPECT_EQ(ids.size(), 6u);
-    // The six ids are the six that were free: 1 to 6.
+    // The six ids are the six that were free: 16 to 21.
     ASSERT_FALSE(ids.empty());
-    EXPECT_EQ(*ids.begin(), 1u);
-    EXPECT_EQ(*ids.rbegin(), 6u);
+    EXPECT_EQ(*ids.begin(), 16u);
+    EXPECT_EQ(*ids.rbegin(), 21u);
+    EXPECT_EQ(loader.getStatistics().numImageSources, 7u);
 }
 
 class RegistrationInitialization : public HipTestFixture,
@@ -928,8 +968,8 @@ TEST_F(RegistrationErrors, AConstructorThatThrowsLeavesNoDeviceMemory) {
 }
 
 TEST_F(RegistrationErrors, RegistrationAllocationFailuresLeaveMapsAndIdsUnchanged) {
-    for (auto operation : {HipOperation::CacheData, HipOperation::FilenameMap,
-                           HipOperation::SourceMap, HipOperation::ContentMap}) {
+    // The loader has no map of the hashes any more, so no step has the place ContentMap.
+    for (auto operation : {HipOperation::CacheData, HipOperation::FilenameMap, HipOperation::SourceMap}) {
         ScopedFaults faults;
         DemandTextureLoader loader(smallOptions(1));
         faults.state->fail(operation, hipErrorOutOfMemory);
@@ -947,23 +987,29 @@ TEST_F(RegistrationErrors, RegistrationAllocationFailuresLeaveMapsAndIdsUnchange
         EXPECT_THROW(create(), std::bad_alloc);
         EXPECT_EQ(preparedContext(loader).maxTextures, 0u);
         EXPECT_EQ(loader.getStatistics().numResidentTextures, 0u);
-        // The call that threw left no name, no source and no hash in a map: the same call registers id 0.
+        // The call that threw left no name and no source in a map: the same call registers id 0.
         EXPECT_EQ(create(), 0u);
         EXPECT_EQ(preparedContext(loader).maxTextures, 1u);
     }
 }
 
 #ifdef USE_OIIO
-TEST_F(RegistrationErrors, FilenameMapRollsBackWhenSourceMapAllocationFails) {
+// A file whose registration opens an image source of the loader (a build with OpenImageIO). The last step
+// that allocates fails: the room for the id, after the entry of the file name is in its map. The guard takes
+// the entry back, with the image record and its source. The same path then registers, and the same path
+// again is one more id of that image.
+TEST_F(RegistrationErrors, TheEntryOfAFileNameGoesWhenALaterStepOfItsRegistrationFails) {
     ScopedFaults faults;
-    DemandTextureLoader loader(smallOptions(1));
-    faults.state->fail(HipOperation::SourceMap, hipErrorOutOfMemory);
+    DemandTextureLoader loader(smallOptions(2));
+    faults.state->fail(HipOperation::HardwareRegistration, hipErrorOutOfMemory, 3);
     const auto path = (std::filesystem::path(getTestImagesPath()) / "checker.exr").string();
     ASSERT_TRUE(std::filesystem::exists(path));
     EXPECT_THROW(hardwareImpl(loader)->createTexture(path), std::bad_alloc);
+    EXPECT_EQ(loader.getStatistics().numImageSources, 0u);
     const uint32_t success = hardwareImpl(loader)->createTexture(path);
     EXPECT_EQ(success, 0u);
-    EXPECT_EQ(hardwareImpl(loader)->createTexture(path), success);
+    EXPECT_EQ(hardwareImpl(loader)->createTexture(path), 1u);
+    EXPECT_EQ(loader.getStatistics().numImageSources, 1u);
 }
 #endif
 
@@ -1421,22 +1467,22 @@ TEST_F(HardwareStatisticsTest, AFreshLoaderHasEachFieldAtZero) {
     expectNoVmmCount(stats);
 }
 
-// numTextures is the number of ids. Each id has an image of its own, so numImageSources is the
-// same number: an image source that is registered gets the id of its first call.
-TEST_F(HardwareStatisticsTest, TexturesAndImageSourcesAreTheRegisteredIds) {
+// numTextures is the number of ids: each call of createTexture() gives one. numImageSources is the number
+// of the images that the ids come from: two ids of one image source count 1.
+TEST_F(HardwareStatisticsTest, TexturesAreTheIdsAndImageSourcesAreTheSources) {
     DemandTextureLoader loader(smallOptions());
     const auto source = std::make_shared<RegistrationSource>();
     const uint32_t first = loader.createTexture(source, singleLevel());
-    EXPECT_EQ(loader.createTexture(source, singleLevel()), first);
+    EXPECT_EQ(loader.createTexture(source, singleLevel()), first + 1);
     Statistics stats = loader.getStatistics();
-    EXPECT_EQ(stats.numTextures, 1u);
+    EXPECT_EQ(stats.numTextures, 2u);
     EXPECT_EQ(stats.numImageSources, 1u);
 
     loader.createTexture(std::make_shared<RegistrationSource>(), singleLevel());
     const std::array<unsigned char, 16> pixels{};
     hardwareImpl(loader)->createTextureFromMemory(pixels.data(), 2, 2, 4, singleLevel());
     stats = loader.getStatistics();
-    EXPECT_EQ(stats.numTextures, 3u);
+    EXPECT_EQ(stats.numTextures, 4u);
     EXPECT_EQ(stats.numImageSources, 3u);
     // A texture is registered before it is resident.
     EXPECT_EQ(stats.numResidentTextures, 0u);
@@ -2430,9 +2476,10 @@ size_t registrationThrowsAtEachStep(RegistrationKind kind, HipOperation place) {
         const RegisteredState after = registeredState(loader, source);
         EXPECT_EQ(after.numTextures, before.numTextures + 1);
         EXPECT_EQ(after.idLimit, before.idLimit + 1);
-        // The texture loads with the texels of its image.
+        // The texture loads with the texels of its image. The pass makes each id of the image resident: the
+        // new id, and for a source that has an id that id too.
         DeviceContextBlock block;
-        request(loader, {id}, 1, block);
+        request(loader, {id}, kind == RegistrationKind::KnownObject ? 2 : 1, block);
         if (testing::Test::HasFatalFailure())
             return thrown;
         EXPECT_EQ(loader.getStatistics().numFailedReads, 0u);
@@ -2557,6 +2604,883 @@ TEST_F(RegistrationErrors, AnUnloadDuringALoadIsDoneAtTheEndOfTheLoad) {
     ASSERT_NO_FATAL_FAILURE(expectTexelsOfTheSource(block, id));
     EXPECT_EQ(source->reads, 2u);
     EXPECT_EQ(loader->getStatistics().residentTextureBytes, 16u);
+}
+
+// The array, or the mipmapped array, that the texture object of an id is on. Null for an id with no object on
+// the device.
+const void* arrayOf(const DeviceContextBlock& block, uint32_t id) {
+    const hipTextureObject_t object = textureObject(block, id);
+    if (!object)
+        return nullptr;
+    hipResourceDesc resource{};
+    EXPECT_EQ(hipGetTextureObjectResourceDesc(&resource, object), hipSuccess);
+    return resource.resType == hipResourceTypeMipmappedArray ? static_cast<const void*>(resource.res.mipmap.mipmap)
+                                                              : static_cast<const void*>(resource.res.array.array);
+}
+
+// The HIP descriptor of the texture object of an id.
+hipTextureDesc objectDescOf(const DeviceContextBlock& block, uint32_t id) {
+    hipTextureDesc desc{};
+    EXPECT_EQ(hipGetTextureObjectTextureDesc(&desc, textureObject(block, id)), hipSuccess);
+    return desc;
+}
+
+// Options with the eviction on and a budget in bytes. An image of RegistrationSource has 16 bytes.
+Options budgetOptions(size_t capacity, size_t bytes, uint32_t minResidentFrames = 0) {
+    Options options = smallOptions(capacity);
+    options.enableEviction = true;
+    options.maxTextureBytes = bytes;
+    options.hardware.minResidentFrames = minResidentFrames;
+    return options;
+}
+
+// One request pass for these ids with no launchPrepare() after it: the block is that of the launch.
+void pass(DemandTextureLoader& loader, const std::vector<uint32_t>& ids, DeviceContextBlock& block) {
+    ASSERT_NO_FATAL_FAILURE(recordRequests(loader, ids, block));
+    const Ticket ticket = loader.processRequests(nullptr, block);
+    EXPECT_EQ(ticket.numTasksTotal(), static_cast<int>(ids.size()));
+    EXPECT_EQ(ticket.numTasksRemaining(), 0);
+}
+
+// Each call of createTexture() returns a new id, also for the same image source. The same image source is the
+// same object: the loader opens it one time, and a later call with it makes no call of the source. getHash()
+// has no part: the loader does not call it. A wrapper around a source is another image source. The same holds
+// for a file name. Pixels in memory are an image of their own for each call.
+TEST_F(RegistrationErrors, EachCallReturnsANewIdAndSharesByTheObject) {
+    DemandTextureLoader loader(smallOptions(16));
+    auto source = std::make_shared<RegistrationSource>();
+    // A getHash() that throws: a call of it makes createTexture() fail.
+    source->hash = 4711;
+    source->throwHash = true;
+    const auto counts = [&](size_t textures, size_t sources) {
+        const Statistics stats = loader.getStatistics();
+        EXPECT_EQ(stats.numTextures, textures);
+        EXPECT_EQ(stats.numImageSources, sources);
+    };
+    TextureDescriptor other = singleLevel();
+    other.addressMode[0] = hipAddressModeMirror;
+    EXPECT_EQ(loader.createTexture(source, singleLevel()), 0u);
+    counts(1, 1);
+    const unsigned int infoCalls = source->infoCalls;
+    EXPECT_EQ(loader.createTexture(source, other), 1u);
+    counts(2, 1);
+    EXPECT_EQ(loader.createTexture(source, singleLevel()), 2u) << "equal descriptors give two ids too";
+    counts(3, 1);
+    EXPECT_EQ(source->opens, 1u);
+    EXPECT_EQ(source->infoCalls, infoCalls) << "a later call with the source made a call of the source";
+    EXPECT_EQ(source->hashCalls, 0u) << "the loader called getHash()";
+    EXPECT_EQ(source.use_count(), 2) << "the loader holds one reference for the three ids";
+
+    // A wrapper around the source is another object: another image source.
+    EXPECT_EQ(loader.createTexture(std::make_shared<MipMapImageSource>(source), singleLevel()), 3u);
+    counts(4, 2);
+
+    // A file name two times.
+    EXPECT_EQ(hardwareImpl(loader)->createTexture(smallImageFile(), singleLevel()), 4u);
+    counts(5, 3);
+    EXPECT_EQ(hardwareImpl(loader)->createTexture(smallImageFile(), other), 5u);
+    counts(6, 3);
+
+    // Pixels in memory two times: two images.
+    const std::array<unsigned char, 4> pixel{63, 127, 191, 255};
+    EXPECT_EQ(hardwareImpl(loader)->createTextureFromMemory(pixel.data(), 1, 1, 4, singleLevel()), 6u);
+    EXPECT_EQ(hardwareImpl(loader)->createTextureFromMemory(pixel.data(), 1, 1, 4, singleLevel()), 7u);
+    counts(8, 5);
+    EXPECT_EQ(preparedContext(loader).maxTextures, 8u);
+}
+
+// A registration with a source that has an id: the one step that allocates is the room for the new id.
+TEST_F(RegistrationErrors, ACreateTextureOfAKnownSourceWhoseAllocationFailsRegistersNothing) {
+    EXPECT_EQ(registrationThrowsAtEachStep(RegistrationKind::KnownObject, HipOperation::HardwareRegistration), 1u);
+    EXPECT_EQ(registrationThrowsAtEachStep(RegistrationKind::KnownObject, HipOperation::SourceMap), 0u);
+}
+
+// A source of a format that the loader converts on the host, with an id without sRGB. A call with sRGB needs a
+// second image record of the source: the record, its place in the list, and the room for the id. Each step
+// throws in turn. A call that throws leaves the entry of the source with its one record: the next call
+// registers, and the id without sRGB loads as before.
+TEST_F(RegistrationErrors, ASecondImageRecordOfASourceWhoseAllocationFailsRegistersNothing) {
+    size_t thrown = 0;
+    for (size_t step = 1; step <= 8; ++step) {
+        SCOPED_TRACE(step);
+        ScopedFaults faults;
+        DemandTextureLoader loader(smallOptions(4));
+        auto source = std::make_shared<TypedImageSource>(makeBoundaryPatternSource(true));
+        const uint32_t linear = loader.createTexture(source, singleLevel());
+        TextureDescriptor srgb = singleLevel();
+        srgb.sRGB = true;
+        const long references = source.use_count();
+        faults.state->fail(HipOperation::HardwareRegistration, hipErrorOutOfMemory, step);
+        uint32_t id = InvalidTextureId;
+        bool threw = false;
+        try {
+            id = loader.createTexture(source, srgb);
+        } catch (const std::bad_alloc&) {
+            threw = true;
+        }
+        if (threw) {
+            ++thrown;
+            EXPECT_EQ(loader.getStatistics().numTextures, 1u);
+            EXPECT_EQ(loader.getStatistics().numImageSources, 1u);
+            EXPECT_EQ(source.use_count(), references);
+            EXPECT_NO_THROW(id = loader.createTexture(source, srgb));
+        }
+        EXPECT_EQ(id, linear + 1);
+        EXPECT_EQ(source.use_count(), references + 1) << "the second image record holds a reference of its own";
+        EXPECT_EQ(loader.getStatistics().numImageSources, 1u);
+        // Each id is on an image record of its own: a request for one leaves the other not resident.
+        DeviceContextBlock block;
+        request(loader, {linear}, 1, block);
+        EXPECT_TRUE(residentFlag(block, linear));
+        EXPECT_FALSE(residentFlag(block, id));
+        request(loader, {id}, 1, block);
+        EXPECT_TRUE(residentFlag(block, id));
+        EXPECT_NE(arrayOf(block, id), arrayOf(block, linear));
+        if (!threw)
+            break;
+    }
+    EXPECT_EQ(thrown, 3u);
+}
+
+// An image that does not open: createTexture() throws and registers nothing. The next call with the same
+// object is a first call again: it opens the image again. A call with an object that the loader has does not
+// open it.
+TEST_F(RegistrationErrors, AnImageThatDidNotOpenIsOpenedAgainByTheNextCall) {
+    DemandTextureLoader loader(smallOptions(4));
+    auto source = std::make_shared<RegistrationSource>();
+    source->throwOpen = true;
+    EXPECT_THROW(loader.createTexture(source, singleLevel()), std::runtime_error);
+    EXPECT_EQ(source.use_count(), 1) << "the loader kept the source of a call that threw";
+    EXPECT_EQ(loader.getStatistics().numTextures, 0u);
+    EXPECT_EQ(loader.getStatistics().numImageSources, 0u);
+    EXPECT_EQ(loader.getStatistics().numFailedOpens, 0u);
+    source->throwOpen = false;
+    EXPECT_EQ(loader.createTexture(source, singleLevel()), 0u);
+    EXPECT_EQ(source->opens, 2u);
+    EXPECT_EQ(loader.createTexture(source, singleLevel()), 1u);
+    EXPECT_EQ(source->opens, 2u) << "a call with a source that the loader has opened the image";
+    EXPECT_EQ(source.use_count(), 2);
+}
+
+// Two ids of one image, with one level and with two levels. A request for the first id only: both ids are
+// resident after the pass, each with a texture object of its own on the one array of the image. The object and
+// the sampler record of each id have the descriptor of that id. The image was read one time.
+TEST_F(RegistrationErrors, OneRequestMakesEachIdOfTheImageResident) {
+    for (bool mipmapped : {false, true}) {
+        SCOPED_TRACE(mipmapped ? "two levels" : "one level");
+        ScopedFaults faults;
+        DemandTextureLoader loader(smallOptions(4));
+        auto source = sourceWithLevels(mipmapped);
+        TextureDescriptor first;
+        first.addressMode[0] = first.addressMode[1] = hipAddressModeWrap;
+        first.filterMode = first.mipmapFilterMode = hipFilterModeLinear;
+        first.maxAnisotropy = 1;
+        TextureDescriptor second;
+        second.addressMode[0] = hipAddressModeClamp;
+        second.addressMode[1] = hipAddressModeMirror;
+        second.filterMode = second.mipmapFilterMode = hipFilterModePoint;
+        second.maxAnisotropy = 8;
+        const uint32_t a = loader.createTexture(source, first);
+        const uint32_t b = loader.createTexture(source, second);
+        DeviceContextBlock block;
+        ASSERT_NO_FATAL_FAILURE(pass(loader, {a}, block));
+        loader.launchPrepare(nullptr, block);
+        ASSERT_EQ(hipDeviceSynchronize(), hipSuccess);
+        EXPECT_EQ(source->reads, mipmapped ? 2u : 1u) << "one read of each level";
+        EXPECT_EQ(recordsOf(*faults.state, HipOperation::CreateSampler), 2u);
+        EXPECT_EQ(recordsOf(*faults.state, HipOperation::AllocateArray) + recordsOf(*faults.state, HipOperation::AllocateMipmapped), 1u);
+        ASSERT_NO_FATAL_FAILURE(expectTexelsOfTheSource(block, a, mipmapped));
+        ASSERT_NO_FATAL_FAILURE(expectTexelsOfTheSource(block, b, mipmapped));
+        EXPECT_NE(textureObject(block, a), textureObject(block, b));
+        EXPECT_EQ(arrayOf(block, a), arrayOf(block, b)) << "the two objects are not on one array";
+        const Statistics stats = loader.getStatistics();
+        EXPECT_EQ(stats.numResidentTextures, 2u);
+        EXPECT_EQ(stats.residentTextureBytes, mipmapped ? 20u : 16u) << "the pixels count one time";
+
+        // The object of each id has the modes of its descriptor.
+        const hipTextureDesc ofA = objectDescOf(block, a), ofB = objectDescOf(block, b);
+        EXPECT_EQ(ofA.addressMode[0], hipAddressModeWrap);
+        EXPECT_EQ(ofA.addressMode[1], hipAddressModeWrap);
+        EXPECT_EQ(ofA.filterMode, hipFilterModeLinear);
+        EXPECT_EQ(ofB.addressMode[0], hipAddressModeClamp);
+        EXPECT_EQ(ofB.addressMode[1], hipAddressModeMirror);
+        EXPECT_EQ(ofB.filterMode, hipFilterModePoint);
+        if (mipmapped) {
+            EXPECT_EQ(ofA.mipmapFilterMode, hipFilterModeLinear);
+            EXPECT_EQ(ofB.mipmapFilterMode, hipFilterModePoint);
+        }
+        // The sampler record of each id has its descriptor, and the size and the levels of the image.
+        const TextureSampler recordA = samplerRecord(block, a), recordB = samplerRecord(block, b);
+        EXPECT_EQ(recordA.texture, (TextureObject)textureObject(block, a));
+        EXPECT_EQ(recordB.texture, (TextureObject)textureObject(block, b));
+        EXPECT_EQ(recordA.desc.wrapMode0, static_cast<unsigned int>(hipAddressModeWrap));
+        EXPECT_EQ(recordA.desc.wrapMode1, static_cast<unsigned int>(hipAddressModeWrap));
+        EXPECT_EQ(recordB.desc.wrapMode0, static_cast<unsigned int>(hipAddressModeClamp));
+        EXPECT_EQ(recordB.desc.wrapMode1, static_cast<unsigned int>(hipAddressModeMirror));
+        EXPECT_EQ(recordA.desc.mipmapFilterMode, 1u);
+        EXPECT_EQ(recordB.desc.mipmapFilterMode, 0u);
+        EXPECT_EQ(recordA.desc.maxAnisotropy, 1u);
+        EXPECT_EQ(recordB.desc.maxAnisotropy, 8u);
+        EXPECT_EQ(recordA.filterMode, static_cast<unsigned int>(hipFilterModeLinear));
+        EXPECT_EQ(recordB.filterMode, static_cast<unsigned int>(hipFilterModePoint));
+        EXPECT_EQ(recordA.width, recordB.width);
+        EXPECT_EQ(recordA.height, recordB.height);
+        EXPECT_EQ(recordA.desc.numMipLevels, recordB.desc.numMipLevels);
+    }
+}
+
+// A loader with two ids of an image and a loader with one id of the same image: the pixels count one time.
+TEST_F(HardwareStatisticsTest, TwoIdsOfOneImageCountThePixelsOneTime) {
+    DemandTextureLoader two(smallOptions()), one(smallOptions());
+    const auto sourceOfTwo = sourceWithLevels(true), sourceOfOne = sourceWithLevels(true);
+    const uint32_t a = two.createTexture(sourceOfTwo, singleLevel());
+    const uint32_t b = two.createTexture(sourceOfTwo, TextureDescriptor{});
+    const uint32_t c = one.createTexture(sourceOfOne, singleLevel());
+    request(two, {a, b}, 2);
+    request(one, {c}, 1);
+    const Statistics ofTwo = two.getStatistics(), ofOne = one.getStatistics();
+    EXPECT_EQ(ofTwo.residentTextureBytes, ofOne.residentTextureBytes);
+    EXPECT_EQ(ofTwo.residentTextureBytes, 20u);
+    EXPECT_EQ(ofTwo.numResidentTextures, 2u);
+    EXPECT_EQ(ofOne.numResidentTextures, 1u);
+    EXPECT_EQ(ofTwo.numTextures, 2u);
+    EXPECT_EQ(ofOne.numTextures, 1u);
+    EXPECT_EQ(ofTwo.numImageSources, 1u);
+    EXPECT_EQ(sourceOfTwo->reads, sourceOfOne->reads);
+}
+
+// The budget counts the pixels of an image with two ids one time: in the estimate of a pass, and in the total.
+// The budget is that of two images. An image with two ids and a second image are all resident, and no eviction
+// ran. With the bytes of the first image counted two times, the pass for the second image evicts the first.
+TEST_F(RegistrationErrors, TheBudgetCountsASharedImageOneTime) {
+    for (bool onePass : {true, false}) {
+        SCOPED_TRACE(onePass ? "the three ids in one pass" : "the second image in a pass of its own");
+        ScopedFaults faults;
+        DemandTextureLoader loader(budgetOptions(4, 32));
+        auto x = std::make_shared<RegistrationSource>(), y = std::make_shared<RegistrationSource>();
+        const uint32_t a = loader.createTexture(x, singleLevel());
+        const uint32_t b = loader.createTexture(x, singleLevel());
+        const uint32_t c = loader.createTexture(y, singleLevel());
+        DeviceContextBlock block;
+        if (onePass) {
+            request(loader, {a, b, c}, 3, block);
+        } else {
+            request(loader, {a, b}, 2, block);
+            request(loader, {c}, 1, block);
+        }
+        EXPECT_EQ(recordsOf(*faults.state, HipOperation::FreeArray), 0u) << "the pass evicted";
+        EXPECT_TRUE(residentFlag(block, a));
+        EXPECT_TRUE(residentFlag(block, b));
+        EXPECT_TRUE(residentFlag(block, c));
+        EXPECT_EQ(loader.getStatistics().residentTextureBytes, 32u);
+    }
+}
+
+// An id that is registered after the pixels of its image loaded is not resident. Its request makes one texture
+// object and reads nothing: no allocation, no copy, no bytes more. The same for three late ids in one pass, and
+// for a late id of an image whose read failed: its texel of zero has 4 bytes before and after.
+TEST_F(RegistrationErrors, AnIdThatIsRegisteredAfterTheLoadNeedsOneRequestAndNoRead) {
+    for (bool readFails : {false, true}) {
+        SCOPED_TRACE(readFails ? "an image whose read fails" : "an image whose read passes");
+        ScopedFaults faults;
+        DemandTextureLoader loader(smallOptions(8));
+        auto source = std::make_shared<RegistrationSource>();
+        source->failRead = readFails;
+        const size_t bytes = readFails ? 4u : 16u;
+        const uint32_t a = loader.createTexture(source, singleLevel());
+        DeviceContextBlock block;
+        request(loader, {a}, 1, block);
+        ASSERT_EQ(loader.getStatistics().residentTextureBytes, bytes);
+
+        const auto hipWork = [&] {
+            return std::array<size_t, 4>{recordsOf(*faults.state, HipOperation::CreateSampler),
+                                         recordsOf(*faults.state, HipOperation::AllocateArray),
+                                         recordsOf(*faults.state, HipOperation::AllocateMipmapped),
+                                         recordsOf(*faults.state, HipOperation::Upload)};
+        };
+        TextureDescriptor clamp = singleLevel();
+        clamp.addressMode[0] = clamp.addressMode[1] = hipAddressModeClamp;
+        const uint32_t late = loader.createTexture(source, clamp);
+        loader.launchPrepare(nullptr, block);
+        ASSERT_EQ(hipDeviceSynchronize(), hipSuccess);
+        EXPECT_FALSE(residentFlag(block, late)) << "an id that is registered after the load is resident with no request";
+        EXPECT_EQ(textureObject(block, late), hipTextureObject_t{});
+        EXPECT_EQ(loader.getStatistics().numResidentTextures, 1u);
+
+        auto before = hipWork();
+        const unsigned int reads = source->reads;
+        request(loader, {late}, 1, block);
+        auto after = hipWork();
+        EXPECT_EQ(after[0], before[0] + 1) << "one texture object";
+        EXPECT_EQ(after[1], before[1]) << "an allocation of an array";
+        EXPECT_EQ(after[2], before[2]);
+        EXPECT_EQ(after[3], before[3]) << "a copy of pixels";
+        EXPECT_EQ(source->reads, reads) << "a read of the image";
+        EXPECT_TRUE(residentFlag(block, late));
+        EXPECT_EQ(arrayOf(block, late), arrayOf(block, a));
+        EXPECT_EQ(objectDescOf(block, late).addressMode[0], hipAddressModeClamp);
+        Statistics stats = loader.getStatistics();
+        EXPECT_EQ(stats.numResidentTextures, 2u);
+        EXPECT_EQ(stats.residentTextureBytes, bytes) << "the object of a late id counted the pixels again";
+        EXPECT_EQ(stats.numFailedReads, readFails ? 1u : 0u);
+
+        // Three late ids in one pass, on the threads of the pool.
+        std::vector<uint32_t> ids;
+        for (int i = 0; i < 3; ++i)
+            ids.push_back(loader.createTexture(source, singleLevel()));
+        before = hipWork();
+        request(loader, ids, 3, block);
+        after = hipWork();
+        EXPECT_EQ(after[0], before[0] + 3);
+        EXPECT_EQ(after[1] + after[2] + after[3], before[1] + before[2] + before[3]);
+        EXPECT_EQ(source->reads, reads);
+        stats = loader.getStatistics();
+        EXPECT_EQ(stats.numResidentTextures, 5u);
+        EXPECT_EQ(stats.residentTextureBytes, bytes);
+        EXPECT_EQ(stats.numFailedRequests, 0u);
+    }
+}
+
+// The object of a late id does not make its image young again. The budget is that of one image, and an image is
+// no victim before it is loaded for 3 launches. The image X loads at the launch 1. At the launch 4 a new id of X
+// gets its object. At the launch 5 a request for the image Y needs the room of X: X is a victim, because its
+// pixels are 4 launches old. A control with no new id gives the same eviction.
+TEST_F(RegistrationErrors, AnObjectForALateIdDoesNotChangeTheLoadAgeOfTheImage) {
+    for (bool lateId : {true, false}) {
+        SCOPED_TRACE(lateId ? "with a late id at the launch 4" : "the control with no late id");
+        DemandTextureLoader loader(budgetOptions(4, 16, 3));
+        auto x = std::make_shared<RegistrationSource>(), y = std::make_shared<RegistrationSource>();
+        const uint32_t a = loader.createTexture(x, singleLevel());
+        const uint32_t c = loader.createTexture(y, singleLevel());
+        DeviceContextBlock block;
+        ASSERT_NO_FATAL_FAILURE(pass(loader, {a}, block));  // the launch 1
+        loader.launchPrepare(nullptr, block);               // the launch 2
+        loader.launchPrepare(nullptr, block);               // the launch 3
+        uint32_t b = InvalidTextureId;
+        if (lateId) {
+            b = loader.createTexture(x, singleLevel());
+            ASSERT_NO_FATAL_FAILURE(pass(loader, {b}, block));  // the launch 4
+            EXPECT_EQ(loader.getStatistics().numResidentTextures, 2u);
+        } else {
+            loader.launchPrepare(nullptr, block);  // the launch 4
+        }
+        ASSERT_NO_FATAL_FAILURE(pass(loader, {c}, block));  // the launch 5
+        loader.launchPrepare(nullptr, block);
+        ASSERT_EQ(hipDeviceSynchronize(), hipSuccess);
+        EXPECT_FALSE(residentFlag(block, a)) << "the image X is no victim: the object of the late id set its load age again";
+        if (lateId)
+            EXPECT_FALSE(residentFlag(block, b));
+        EXPECT_TRUE(residentFlag(block, c));
+        EXPECT_EQ(loader.getStatistics().residentTextureBytes, 16u);
+        EXPECT_EQ(x->reads, 1u);
+    }
+}
+
+// A pass with both ids of the image X and the one id of the image Y, on the threads of the pool: the pass has
+// one work for each image. One read of X and one of Y, two arrays, and three resident ids.
+TEST_F(RegistrationErrors, TwoIdsOfOneImageInOnePassGiveOneRead) {
+    ScopedFaults faults;
+    DemandTextureLoader loader(smallOptions(4));
+    auto x = std::make_shared<RegistrationSource>(), y = std::make_shared<RegistrationSource>();
+    const uint32_t a = loader.createTexture(x, singleLevel());
+    const uint32_t c = loader.createTexture(y, singleLevel());
+    const uint32_t b = loader.createTexture(x, singleLevel());
+    DeviceContextBlock block;
+    request(loader, {a, c, b}, 3, block);
+    EXPECT_EQ(x->reads, 1u);
+    EXPECT_EQ(y->reads, 1u);
+    EXPECT_EQ(recordsOf(*faults.state, HipOperation::AllocateArray), 2u);
+    EXPECT_EQ(recordsOf(*faults.state, HipOperation::CreateSampler), 3u);
+    EXPECT_EQ(arrayOf(block, a), arrayOf(block, b));
+    EXPECT_NE(arrayOf(block, a), arrayOf(block, c));
+    EXPECT_EQ(loader.getStatistics().residentTextureBytes, 32u);
+}
+
+// unloadTexture() of one id frees the pixels of each id of the image, in the call: the object of each id first,
+// and then the array. No id of the image is resident after it. A launch that samples both requests both, and
+// the pass reads the image one time. The same for an unload through the other id.
+TEST_F(RegistrationErrors, AnUnloadOfOneIdFreesThePixelsOfEachIdAndEachLoadsAgain) {
+    for (int which : {0, 1}) {
+        SCOPED_TRACE(which == 0 ? "unloadTexture() of the first id" : "unloadTexture() of the second id");
+        ScopedFaults faults;
+        DemandTextureLoader loader(smallOptions(4));
+        auto source = std::make_shared<RegistrationSource>();
+        TextureDescriptor clamp = singleLevel();
+        clamp.addressMode[0] = clamp.addressMode[1] = hipAddressModeClamp;
+        const uint32_t ids[2] = {loader.createTexture(source, singleLevel()), loader.createTexture(source, clamp)};
+        DeviceContextBlock block;
+        request(loader, {ids[0], ids[1]}, 2, block);
+        const size_t recordsBefore = faults.state->records().size();
+
+        loader.unloadTexture(ids[which]);
+        const auto records = faults.state->records();
+        ASSERT_EQ(records.size(), recordsBefore + 3) << "two objects and one array";
+        EXPECT_EQ(records[recordsBefore].operation, HipOperation::DestroySampler);
+        EXPECT_EQ(records[recordsBefore + 1].operation, HipOperation::DestroySampler);
+        EXPECT_EQ(records[recordsBefore + 2].operation, HipOperation::FreeArray);
+        Statistics stats = loader.getStatistics();
+        EXPECT_EQ(stats.numResidentTextures, 0u);
+        EXPECT_EQ(stats.residentTextureBytes, 0u);
+        EXPECT_EQ(stats.numTextures, 2u);
+        loader.launchPrepare(nullptr, block);
+        ASSERT_EQ(hipDeviceSynchronize(), hipSuccess);
+        for (uint32_t id : ids) {
+            EXPECT_FALSE(residentFlag(block, id)) << "the id " << id;
+            EXPECT_EQ(textureObject(block, id), hipTextureObject_t{}) << "the id " << id;
+        }
+        // An unload of the other id finds nothing to free.
+        loader.unloadTexture(ids[1 - which]);
+        EXPECT_EQ(recordsOf(*faults.state, HipOperation::DestroySampler), 2u);
+        EXPECT_EQ(recordsOf(*faults.state, HipOperation::FreeArray), 1u);
+
+        request(loader, {ids[0], ids[1]}, 2, block);
+        EXPECT_EQ(source->reads, 2u) << "one read for the two ids";
+        ASSERT_NO_FATAL_FAILURE(expectTexelsOfTheSource(block, ids[0]));
+        ASSERT_NO_FATAL_FAILURE(expectTexelsOfTheSource(block, ids[1]));
+        EXPECT_EQ(arrayOf(block, ids[0]), arrayOf(block, ids[1]));
+        EXPECT_EQ(objectDescOf(block, ids[1]).addressMode[0], hipAddressModeClamp);
+        EXPECT_EQ(loader.getStatistics().residentTextureBytes, 16u);
+    }
+}
+
+// An eviction takes the pixels of each id of its image. The budget is that of one image. The image X with two
+// ids is resident. A request for the image Y evicts X: no id of X is resident, and the bytes are those of Y.
+// A launch that samples both ids of X loads X again with one read, and evicts Y.
+TEST_F(RegistrationErrors, AnEvictionTakesThePixelsOfEachIdAndEachLoadsAgain) {
+    ScopedFaults faults;
+    DemandTextureLoader loader(budgetOptions(4, 16));
+    auto x = std::make_shared<RegistrationSource>(), y = std::make_shared<RegistrationSource>();
+    const uint32_t a = loader.createTexture(x, singleLevel());
+    const uint32_t b = loader.createTexture(x, singleLevel());
+    const uint32_t c = loader.createTexture(y, singleLevel());
+    DeviceContextBlock block;
+    request(loader, {a, b}, 2, block);
+    ASSERT_NO_FATAL_FAILURE(requestWithEviction(loader, {c}, block));
+    EXPECT_FALSE(residentFlag(block, a));
+    EXPECT_FALSE(residentFlag(block, b));
+    EXPECT_EQ(textureObject(block, a), hipTextureObject_t{});
+    EXPECT_EQ(textureObject(block, b), hipTextureObject_t{});
+    EXPECT_EQ(recordsOf(*faults.state, HipOperation::DestroySampler), 2u);
+    EXPECT_EQ(recordsOf(*faults.state, HipOperation::FreeArray), 1u);
+    Statistics stats = loader.getStatistics();
+    EXPECT_EQ(stats.numResidentTextures, 1u);
+    EXPECT_EQ(stats.residentTextureBytes, 16u);
+
+    ASSERT_NO_FATAL_FAILURE(requestWithEviction(loader, {a, b}, block));
+    EXPECT_EQ(x->reads, 2u) << "one read for the two ids";
+    ASSERT_NO_FATAL_FAILURE(expectTexelsOfTheSource(block, a));
+    ASSERT_NO_FATAL_FAILURE(expectTexelsOfTheSource(block, b));
+    EXPECT_FALSE(residentFlag(block, c));
+    stats = loader.getStatistics();
+    EXPECT_EQ(stats.numResidentTextures, 2u);
+    EXPECT_EQ(stats.residentTextureBytes, 16u);
+}
+
+// The eviction priority of an image is the strongest priority of its ids. The budget is that of two images.
+// The images X, with two ids, and Y are resident, and a request for the image Z needs the room of one image.
+//  - X has an id with Low and an id with KeepResident, in each order: Y goes, and not X.
+//  - X has Low and Normal and was loaded after Y, which has Normal: both images have Normal, so the older one
+//    goes. That is Y. With the weakest priority of its ids, X goes.
+TEST_F(RegistrationErrors, TheStrongestPriorityOfTheIdsOfAnImageDecidesItsEviction) {
+    struct Case {
+        const char* name;
+        EvictionPriority first, second;
+        bool xIsLoadedFirst;
+    };
+    for (const Case& c : {Case{"Low and KeepResident", EvictionPriority::Low, EvictionPriority::KeepResident, true},
+                          Case{"KeepResident and Low", EvictionPriority::KeepResident, EvictionPriority::Low, true},
+                          Case{"Low and Normal, loaded after Y", EvictionPriority::Low, EvictionPriority::Normal, false}}) {
+        SCOPED_TRACE(c.name);
+        DemandTextureLoader loader(budgetOptions(8, 32));
+        auto x = std::make_shared<RegistrationSource>(), y = std::make_shared<RegistrationSource>();
+        auto z = std::make_shared<RegistrationSource>();
+        const uint32_t a = loader.createTexture(x, singleLevel());
+        const uint32_t b = loader.createTexture(x, singleLevel());
+        const uint32_t ofY = loader.createTexture(y, singleLevel());
+        const uint32_t ofZ = loader.createTexture(z, singleLevel());
+        hardwareImpl(loader)->updateEvictionPriority(a, c.first);
+        hardwareImpl(loader)->updateEvictionPriority(b, c.second);
+        DeviceContextBlock block;
+        if (c.xIsLoadedFirst) {
+            request(loader, {a, b}, 2, block);
+            request(loader, {ofY}, 1, block);
+        } else {
+            request(loader, {ofY}, 1, block);
+            request(loader, {a, b}, 2, block);
+        }
+        ASSERT_NO_FATAL_FAILURE(requestWithEviction(loader, {ofZ}, block));
+        EXPECT_TRUE(residentFlag(block, a)) << "the image X went";
+        EXPECT_TRUE(residentFlag(block, b));
+        EXPECT_FALSE(residentFlag(block, ofY)) << "the image Y stays";
+        EXPECT_EQ(loader.getStatistics().residentTextureBytes, 32u);
+    }
+}
+
+// A HIP error of the texture object of one id of an image. The other ids of the image get their objects.
+//  - Both ids in one pass, on the pool: the id whose object failed is not resident, it counts 1 in
+//    numFailedRequests and has one line in the log. The pixels count one time.
+//  - The next request for that id makes its object on the pixels that are there: no allocation, no copy, no
+//    read, and no bytes more.
+//  - A pass that requested the first id only does not throw for the object of the second: no launch asked for
+//    it. No count grows.
+TEST_F(RegistrationErrors, AHipErrorOfAnObjectLeavesTheOtherIdsResident) {
+    for (bool bothRequested : {true, false}) {
+        SCOPED_TRACE(bothRequested ? "a request for both ids" : "a request for the first id only");
+        ScopedFaults faults;
+        DemandTextureLoader loader(smallOptions(4));
+        auto source = std::make_shared<RegistrationSource>();
+        const uint32_t a = loader.createTexture(source, singleLevel());
+        const uint32_t b = loader.createTexture(source, singleLevel());
+        faults.state->fail(HipOperation::CreateSampler, hipErrorNotSupported, 2);
+        DeviceContextBlock block;
+        LoaderLogCapture log;
+        if (bothRequested)
+            request(loader, {a, b}, 1, block);
+        else
+            request(loader, {a}, 1, block);
+        const std::string text = log.stop();
+        EXPECT_TRUE(residentFlag(block, a));
+        EXPECT_FALSE(residentFlag(block, b));
+        EXPECT_EQ(textureObject(block, b), hipTextureObject_t{});
+        Statistics stats = loader.getStatistics();
+        EXPECT_EQ(stats.numFailedRequests, bothRequested ? 1u : 0u);
+        EXPECT_EQ(countLines(text, "texture " + std::to_string(b) + " did not load"), bothRequested ? 1u : 0u) << text;
+        EXPECT_EQ(countLines(text, "did not load"), bothRequested ? 1u : 0u) << text;
+        EXPECT_EQ(stats.numResidentTextures, 1u);
+        EXPECT_EQ(stats.residentTextureBytes, 16u) << "the pixels count one time";
+        EXPECT_EQ(stats.numFailedReads, 0u);
+
+        // The second try for the id: its object, on the pixels that are there.
+        const size_t allocations = recordsOf(*faults.state, HipOperation::AllocateArray);
+        const size_t copies = recordsOf(*faults.state, HipOperation::Upload);
+        const size_t objects = recordsOf(*faults.state, HipOperation::CreateSampler);
+        request(loader, {b}, 1, block);
+        EXPECT_EQ(recordsOf(*faults.state, HipOperation::CreateSampler), objects + 1);
+        EXPECT_EQ(recordsOf(*faults.state, HipOperation::AllocateArray), allocations);
+        EXPECT_EQ(recordsOf(*faults.state, HipOperation::Upload), copies);
+        EXPECT_EQ(source->reads, 1u);
+        ASSERT_NO_FATAL_FAILURE(expectTexelsOfTheSource(block, b));
+        EXPECT_EQ(arrayOf(block, a), arrayOf(block, b));
+        stats = loader.getStatistics();
+        EXPECT_EQ(stats.numResidentTextures, 2u);
+        EXPECT_EQ(stats.residentTextureBytes, 16u) << "the second try counted the pixels again";
+    }
+}
+
+// The second try for an object that failed does not make the image young again: the case of
+// AnObjectForALateIdDoesNotChangeTheLoadAgeOfTheImage, with an id whose object failed at the launch 1 and is
+// made at the launch 4.
+TEST_F(RegistrationErrors, ASecondTryForAnObjectDoesNotChangeTheLoadAgeOfTheImage) {
+    ScopedFaults faults;
+    DemandTextureLoader loader(budgetOptions(4, 16, 3));
+    auto x = std::make_shared<RegistrationSource>(), y = std::make_shared<RegistrationSource>();
+    const uint32_t a = loader.createTexture(x, singleLevel());
+    const uint32_t b = loader.createTexture(x, singleLevel());
+    const uint32_t c = loader.createTexture(y, singleLevel());
+    faults.state->fail(HipOperation::CreateSampler, hipErrorNotSupported, 2);
+    DeviceContextBlock block;
+    ASSERT_NO_FATAL_FAILURE(pass(loader, {a}, block));  // the launch 1: the object of b fails
+    loader.launchPrepare(nullptr, block);               // the launch 2
+    loader.launchPrepare(nullptr, block);               // the launch 3
+    ASSERT_NO_FATAL_FAILURE(pass(loader, {b}, block));  // the launch 4: the second try
+    EXPECT_EQ(loader.getStatistics().numResidentTextures, 2u);
+    ASSERT_NO_FATAL_FAILURE(pass(loader, {c}, block));  // the launch 5
+    loader.launchPrepare(nullptr, block);
+    ASSERT_EQ(hipDeviceSynchronize(), hipSuccess);
+    EXPECT_FALSE(residentFlag(block, a)) << "the image X is no victim: the second try set its load age again";
+    EXPECT_FALSE(residentFlag(block, b));
+    EXPECT_TRUE(residentFlag(block, c));
+    EXPECT_EQ(loader.getStatistics().residentTextureBytes, 16u);
+}
+
+// A HIP error of the object of the one id of an image, on the thread of the caller: the pass throws, and the
+// loader frees the pixels: it holds no pixel memory that no id can sample. The second try reads the image
+// again and counts the pixels one time.
+TEST_F(RegistrationErrors, AHipErrorOfTheOnlyObjectFreesThePixels) {
+    ScopedFaults faults;
+    DemandTextureLoader loader(smallOptions(2));
+    auto source = std::make_shared<RegistrationSource>();
+    const uint32_t id = loader.createTexture(source, singleLevel());
+    faults.state->fail(HipOperation::CreateSampler, hipErrorNotSupported);
+    DeviceContextBlock block;
+    std::string text;
+    ASSERT_NO_FATAL_FAILURE(requestThrows(loader, {id}, text, block));
+    EXPECT_TRUE(namesHipError(text, hipErrorNotSupported)) << text;
+    EXPECT_NE(text.find("the load of texture 0: hipCreateTextureObject failed"), std::string::npos) << text;
+    EXPECT_FALSE(residentFlag(block, id));
+    EXPECT_EQ(recordsOf(*faults.state, HipOperation::FreeArray), 1u);
+    Statistics stats = loader.getStatistics();
+    EXPECT_EQ(stats.numResidentTextures, 0u);
+    EXPECT_EQ(stats.residentTextureBytes, 0u);
+
+    request(loader, {id}, 1, block);
+    EXPECT_EQ(source->reads, 2u);
+    EXPECT_EQ(recordsOf(*faults.state, HipOperation::AllocateArray), 2u);
+    ASSERT_NO_FATAL_FAILURE(expectTexelsOfTheSource(block, id));
+    stats = loader.getStatistics();
+    EXPECT_EQ(stats.numResidentTextures, 1u);
+    EXPECT_EQ(stats.residentTextureBytes, 16u) << "the failed try left bytes in the total";
+}
+
+// HIP refuses a texture object with coordinates that are not normalized on a mipmapped array (measured on
+// gfx1201: the error 911). An id with such a descriptor on an image with mip levels gets no object. The other
+// ids of the image are resident. A request for that id throws the HIP error on the thread of the caller, as
+// the load of such a texture did before the ids of an image shared their pixels. On a runtime that makes the
+// object, the id is resident.
+TEST_F(RegistrationErrors, AnIdWhoseObjectHipRefusesLeavesTheOtherIdsOfItsImageResident) {
+    DemandTextureLoader loader(smallOptions(4));
+    auto source = sourceWithLevels(true);
+    TextureDescriptor notNormalized = singleLevel();
+    notNormalized.normalizedCoords = false;
+    notNormalized.addressMode[0] = notNormalized.addressMode[1] = hipAddressModeClamp;
+    const uint32_t a = loader.createTexture(source, singleLevel());
+    const uint32_t b = loader.createTexture(source, notNormalized);
+    DeviceContextBlock block;
+    ASSERT_NO_FATAL_FAILURE(recordRequests(loader, {a}, block));
+    EXPECT_NO_THROW(loader.processRequests(nullptr, block)) << "the pass threw for an id that no launch asked for";
+    loader.launchPrepare(nullptr, block);
+    ASSERT_EQ(hipDeviceSynchronize(), hipSuccess);
+    ASSERT_NO_FATAL_FAILURE(expectTexelsOfTheSource(block, a, true));
+    EXPECT_EQ(loader.getStatistics().residentTextureBytes, 20u);
+    if (residentFlag(block, b)) {
+        std::cout << "this runtime makes a texture object with coordinates that are not normalized on a mipmapped array\n";
+        EXPECT_EQ(objectDescOf(block, b).normalizedCoords, 0);
+        return;
+    }
+    EXPECT_EQ(loader.getStatistics().numFailedRequests, 0u);
+    std::string text;
+    ASSERT_NO_FATAL_FAILURE(requestThrows(loader, {b}, text, block));
+    EXPECT_NE(text.find("the load of texture 1: hipCreateTextureObject failed"), std::string::npos) << text;
+    EXPECT_TRUE(residentFlag(block, a));
+    EXPECT_FALSE(residentFlag(block, b));
+    EXPECT_EQ(source->reads, 2u) << "the request for the id whose object fails read the image again";
+    EXPECT_EQ(loader.getStatistics().residentTextureBytes, 20u);
+}
+
+// The texels of the pixel memory of an id, as float values of 4 channels, and its handle.
+struct StoredFloats {
+    const void* array = nullptr;
+    std::vector<float> texels;
+};
+
+void readStoredFloats(const DeviceContextBlock& block, uint32_t id, unsigned int width, unsigned int height,
+                      StoredFloats& stored) {
+    const hipTextureObject_t object = textureObject(block, id);
+    ASSERT_NE(object, hipTextureObject_t{});
+    hipResourceDesc resource{};
+    ASSERT_EQ(hipGetTextureObjectResourceDesc(&resource, object), hipSuccess);
+    ASSERT_EQ(resource.resType, hipResourceTypeArray);
+    stored.array = resource.res.array.array;
+    stored.texels.assign(size_t(width) * height * 4, -1234.5f);
+    const size_t rowBytes = size_t(width) * 4 * sizeof(float);
+    ASSERT_EQ(hipMemcpy2DFromArray(stored.texels.data(), rowBytes, resource.res.array.array, 0, 0, rowBytes, height,
+                                   hipMemcpyDeviceToHost), hipSuccess);
+}
+
+// An image with 8 unsigned bits for each channel has one pixel memory for its ids with sRGB and its ids without
+// it, in each order of the calls. The object of each id has the sRGB flag of its descriptor. One read, the
+// pixels count one time, and an unload through an id with sRGB takes the pixels of the ids without it too.
+TEST_F(RegistrationErrors, AnSrgbIdAndALinearIdOfAByteImageShareThePixels) {
+    for (bool mipmapped : {false, true}) {
+        for (bool srgbFirst : {false, true}) {
+            SCOPED_TRACE(testing::Message() << (mipmapped ? "two levels" : "one level") << ", the id "
+                                            << (srgbFirst ? "with" : "without") << " sRGB first");
+            DemandTextureLoader loader(smallOptions(4));
+            auto source = sourceWithLevels(mipmapped);
+            TextureDescriptor srgb = singleLevel();
+            srgb.sRGB = true;
+            const uint32_t first = loader.createTexture(source, srgbFirst ? srgb : singleLevel());
+            const uint32_t second = loader.createTexture(source, srgbFirst ? singleLevel() : srgb);
+            const uint32_t s = srgbFirst ? first : second, l = srgbFirst ? second : first;
+            TextureDescriptor srgbMirror = srgb;
+            srgbMirror.addressMode[0] = srgbMirror.addressMode[1] = hipAddressModeMirror;
+            const uint32_t third = loader.createTexture(source, srgbMirror);
+            EXPECT_EQ(second, first + 1);
+            DeviceContextBlock block;
+            request(loader, {first}, 3, block);
+            EXPECT_EQ(source->reads, mipmapped ? 2u : 1u) << "one read of each level";
+            for (uint32_t id : {l, s, third})
+                ASSERT_NO_FATAL_FAILURE(expectTexelsOfTheSource(block, id, mipmapped));
+            EXPECT_EQ(arrayOf(block, l), arrayOf(block, s)) << "the sRGB id and the linear id have pixels of their own";
+            EXPECT_EQ(arrayOf(block, l), arrayOf(block, third));
+            EXPECT_EQ(objectDescOf(block, l).sRGB, 0);
+            EXPECT_EQ(objectDescOf(block, s).sRGB, 1);
+            EXPECT_EQ(objectDescOf(block, third).sRGB, 1);
+            EXPECT_EQ(objectDescOf(block, third).addressMode[0], hipAddressModeMirror);
+            Statistics stats = loader.getStatistics();
+            EXPECT_EQ(stats.numTextures, 3u);
+            EXPECT_EQ(stats.numImageSources, 1u);
+            EXPECT_EQ(stats.numResidentTextures, 3u);
+            EXPECT_EQ(stats.residentTextureBytes, mipmapped ? 20u : 16u);
+
+            loader.unloadTexture(s);
+            loader.launchPrepare(nullptr, block);
+            ASSERT_EQ(hipDeviceSynchronize(), hipSuccess);
+            EXPECT_FALSE(residentFlag(block, l)) << "the unload of the sRGB id left the pixels of the linear id";
+            EXPECT_FALSE(residentFlag(block, s));
+            EXPECT_EQ(loader.getStatistics().residentTextureBytes, 0u);
+            request(loader, {l, s}, 3, block);
+            EXPECT_EQ(source->reads, mipmapped ? 4u : 2u);
+            EXPECT_EQ(objectDescOf(block, l).sRGB, 0);
+            EXPECT_EQ(objectDescOf(block, s).sRGB, 1);
+            EXPECT_EQ(loader.getStatistics().residentTextureBytes, mipmapped ? 20u : 16u);
+        }
+    }
+}
+
+// An image of a format that the loader converts on the host: 16 unsigned bits, half and float. Its id with sRGB
+// and its id without it have pixels of their own: two arrays, two reads, and the bytes two times. The texels of
+// the first are the converted values, and those of the second are the plain values. A request for one id
+// leaves the other not resident, and an unload of one leaves the other resident. A second id with sRGB is on
+// the array of the first one.
+TEST_F(RegistrationErrors, IdsWithAnotherSrgbValueOfAHostConvertedImageHaveTheirOwnPixels) {
+    for (unsigned int formatIndex : {2u, 6u, 7u}) {
+        SCOPED_TRACE(testing::Message() << "format " << formats[formatIndex].format);
+        DemandTextureLoader loader(smallOptions(4));
+        auto source = std::make_shared<TypedImageSource>(makeSource(formatIndex, 4));
+        // The host reference: the pixels of the load, plain and converted.
+        internal::ImageData plain = internal::decodeImagePixels(source->pixels.data(), source->info);
+        internal::ImageData converted = internal::decodeImagePixels(source->pixels.data(), source->info);
+        internal::linearizeFloatSRGB(converted);
+        ASSERT_TRUE(plain.isFloat());
+        ASSERT_NE(plain.floats, converted.floats);
+        const size_t bytes = plain.sizeBytes();
+
+        TextureDescriptor srgb = singleLevel();
+        srgb.sRGB = true;
+        const uint32_t s = loader.createTexture(source, srgb);
+        const uint32_t l = loader.createTexture(source, singleLevel());
+        EXPECT_EQ(loader.getStatistics().numImageSources, 1u);
+        DeviceContextBlock block;
+        request(loader, {s}, 1, block);
+        EXPECT_TRUE(residentFlag(block, s));
+        EXPECT_FALSE(residentFlag(block, l)) << "the request for the sRGB id made the linear id resident";
+        EXPECT_EQ(source->reads, 1u);
+        EXPECT_EQ(loader.getStatistics().residentTextureBytes, bytes);
+        request(loader, {l}, 1, block);
+        EXPECT_EQ(source->reads, 2u) << "each pixel memory has its read";
+        Statistics stats = loader.getStatistics();
+        EXPECT_EQ(stats.numResidentTextures, 2u);
+        EXPECT_EQ(stats.residentTextureBytes, 2 * bytes);
+        StoredFloats ofS, ofL;
+        ASSERT_NO_FATAL_FAILURE(readStoredFloats(block, s, plain.width, plain.height, ofS));
+        ASSERT_NO_FATAL_FAILURE(readStoredFloats(block, l, plain.width, plain.height, ofL));
+        EXPECT_NE(ofS.array, ofL.array);
+        EXPECT_EQ(ofS.texels, converted.floats);
+        EXPECT_EQ(ofL.texels, plain.floats);
+        EXPECT_EQ(objectDescOf(block, s).sRGB, 0) << "the loader converted these pixels on the host";
+
+        // A second id with sRGB is on the pixels of the first one.
+        const uint32_t s2 = loader.createTexture(source, srgb);
+        request(loader, {s2}, 1, block);
+        EXPECT_EQ(arrayOf(block, s2), ofS.array);
+        EXPECT_EQ(source->reads, 2u);
+        EXPECT_EQ(loader.getStatistics().residentTextureBytes, 2 * bytes);
+
+        // An unload of the linear id leaves the ids with sRGB.
+        loader.unloadTexture(l);
+        loader.launchPrepare(nullptr, block);
+        ASSERT_EQ(hipDeviceSynchronize(), hipSuccess);
+        EXPECT_FALSE(residentFlag(block, l));
+        EXPECT_TRUE(residentFlag(block, s));
+        EXPECT_TRUE(residentFlag(block, s2));
+        EXPECT_EQ(loader.getStatistics().residentTextureBytes, bytes);
+    }
+}
+
+// The kind of an image source is the format of its first open. A read of an image source that was 8-bit then
+// and that gives float pixels is a read that failed: one pixel memory cannot serve an sRGB id and a linear id
+// with float pixels. Both ids read zero, with 1 in numFailedReads and one line for each id. After an unload,
+// with the 8-bit format again, both ids have the texels of the image, each with its sRGB flag.
+// A float image source that gives 8-bit pixels at the read loads.
+TEST_F(RegistrationErrors, AByteImageThatReadsWithAnotherFormatIsAFailedRead) {
+    DemandTextureLoader loader(smallOptions(4));
+    auto source = std::make_shared<TypedImageSource>(makeBoundaryPatternSource(false));
+    const TypedImageSource asFloat = makeBoundaryPatternSource(true);
+    const std::vector<unsigned char> bytePixels = source->pixels;
+    TextureDescriptor srgb = singleLevel();
+    srgb.sRGB = true;
+    const uint32_t l = loader.createTexture(source, singleLevel());
+    const uint32_t s = loader.createTexture(source, srgb);
+    // The source changes its format after its registration.
+    source->info.format = HIP_AD_FORMAT_FLOAT;
+    source->pixels = asFloat.pixels;
+    DeviceContextBlock block;
+    LoaderLogCapture log(LogLevel::Warn);
+    request(loader, {l, s}, 2, block);
+    const std::string text = log.stop();
+    ASSERT_NO_FATAL_FAILURE(expectTextureOfZeros(block, l));
+    ASSERT_NO_FATAL_FAILURE(expectTextureOfZeros(block, s));
+    EXPECT_EQ(arrayOf(block, l), arrayOf(block, s));
+    Statistics stats = loader.getStatistics();
+    EXPECT_EQ(stats.numFailedReads, 1u);
+    EXPECT_EQ(stats.residentTextureBytes, 4u);
+    const std::string reason = "the format of the image is not the 8-bit format of its registration";
+    EXPECT_EQ(countLines(text, zeroLine(l) + ": " + reason), 1u) << text;
+    EXPECT_EQ(countLines(text, zeroLine(s) + ": " + reason), 1u) << text;
+
+    // The 8-bit format again: an unload, and the next request reads the image.
+    source->info.format = HIP_AD_FORMAT_UNSIGNED_INT8;
+    source->pixels = bytePixels;
+    loader.unloadTexture(l);
+    request(loader, {l, s}, 2, block);
+    for (uint32_t id : {l, s}) {
+        StoredTexture stored;
+        ASSERT_NO_FATAL_FAILURE(readStoredTexture(block, id, stored));
+        EXPECT_EQ(stored.width, 4u);
+        EXPECT_EQ(stored.channelBits, 8);
+        EXPECT_EQ(stored.texels, bytePixels);
+    }
+    EXPECT_EQ(objectDescOf(block, l).sRGB, 0);
+    EXPECT_EQ(objectDescOf(block, s).sRGB, 1);
+    EXPECT_EQ(loader.getStatistics().numFailedReads, 1u);
+
+    // A float image source that gives 8-bit pixels at the read loads, with the sRGB flag of its id.
+    auto floatSource = std::make_shared<TypedImageSource>(makeBoundaryPatternSource(true));
+    const uint32_t f = loader.createTexture(floatSource, srgb);
+    floatSource->info.format = HIP_AD_FORMAT_UNSIGNED_INT8;
+    floatSource->pixels = bytePixels;
+    request(loader, {f}, 1, block);
+    StoredTexture stored;
+    ASSERT_NO_FATAL_FAILURE(readStoredTexture(block, f, stored));
+    EXPECT_EQ(stored.channelBits, 8);
+    EXPECT_EQ(stored.texels, bytePixels);
+    EXPECT_EQ(objectDescOf(block, f).sRGB, 1);
+    EXPECT_EQ(loader.getStatistics().numFailedReads, 1u);
+}
+
+// A file name two times, with wrap and with clamp: two ids on one array, and the bytes one time. The same
+// name with the other sRGB value has an array of its own, also for an 8-bit file: the format of a file is not
+// known at each registration.
+TEST_F(RegistrationErrors, TwoIdsOfOneFileNameShareThePixels) {
+    ASSERT_TRUE(std::filesystem::exists(smallImageFile())) << smallImageFile();
+    DemandTextureLoader loader(smallOptions(4));
+    TextureDescriptor clamp = singleLevel();
+    clamp.addressMode[0] = clamp.addressMode[1] = hipAddressModeClamp;
+    const uint32_t a = hardwareImpl(loader)->createTexture(smallImageFile(), singleLevel());
+    const uint32_t b = hardwareImpl(loader)->createTexture(smallImageFile(), clamp);
+    EXPECT_EQ(a, 0u);
+    EXPECT_EQ(b, 1u);
+    DeviceContextBlock block;
+    request(loader, {b}, 2, block);
+    EXPECT_NE(textureObject(block, a), textureObject(block, b));
+    EXPECT_EQ(arrayOf(block, a), arrayOf(block, b));
+    EXPECT_EQ(objectDescOf(block, a).addressMode[0], hipAddressModeWrap);
+    EXPECT_EQ(objectDescOf(block, b).addressMode[0], hipAddressModeClamp);
+    const size_t bytes = 256u * 256u * 4u;
+    EXPECT_EQ(loader.getStatistics().residentTextureBytes, bytes);
+    EXPECT_EQ(loader.getStatistics().numImageSources, 1u);
+
+    TextureDescriptor srgb = singleLevel();
+    srgb.sRGB = true;
+    const uint32_t s = hardwareImpl(loader)->createTexture(smallImageFile(), srgb);
+    EXPECT_EQ(s, 2u);
+    request(loader, {s}, 1, block);
+    EXPECT_NE(arrayOf(block, s), arrayOf(block, a));
+    EXPECT_EQ(objectDescOf(block, s).sRGB, 1);
+    EXPECT_EQ(objectDescOf(block, a).sRGB, 0);
+    EXPECT_EQ(loader.getStatistics().residentTextureBytes, 2 * bytes);
+    EXPECT_EQ(loader.getStatistics().numImageSources, 1u);
 }
 } // namespace
 } // namespace test

@@ -41,7 +41,12 @@ struct ImageRecord {
     std::string filename;
     std::shared_ptr<ImageSource> imageSource;
     std::unique_ptr<uint8_t[]> cachedData;
-    // The load converts pixels that are not 8-bit from sRGB on the host. Constant.
+    // The image is an image source whose first open gave 8 unsigned bits for each channel. The
+    // ids of both sRGB values are then in `ids`: the texture object of each id has the sRGB flag
+    // of its descriptor, and the pixel memory is 8-bit, or the texel of zero. Constant.
+    bool byteImage = false;
+    // Only for a record that is not byteImage: the sRGB value of each id of this record. The
+    // load converts pixels that are not 8-bit from sRGB on the host when it is set. Constant.
     bool hostSrgb = false;
 
     // The size of the image, for the memory estimate of a request pass.

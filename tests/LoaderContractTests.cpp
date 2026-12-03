@@ -30,6 +30,7 @@
 #include "TicketTestUtils.h"
 #include <DemandLoading/DemandTextureLoader.h>
 #include <DemandLoading/Internal/HipCalls.h>
+#include <DemandLoading/SrgbDecoding.h>
 #include <ImageSource/ImageSource.h>
 #include <algorithm>
 #include <atomic>
@@ -871,25 +872,19 @@ TEST_P( LoaderContractTest, OneImageObjectGoesThroughBothBackends )
 // createTexture(): two calls with one image source, the same ImageSource object.
 // What holds for both backends:
 //  - The second call throws nothing, and the loader opens the image one time.
+//  - "Each call returns a new id, also for the same image source": the second id is the first plus 1, and
+//    Statistics::numTextures is 2.
 //  - Statistics::numImageSources is 1.
 //  - A lookup through each returned id has the texels of the image.
 //  - The image is read as for one texture: the reads are those of a loader with one call and the same lookups.
 //  - unloadTexture() of one returned id frees the memory that both ids use: the next launch finds the lookups of
 //    both ids not resident and requests them, and then they have the texels of the image again.
-// What holds for the VMM backend, and for the hardware backend after its task (L17):
-//  - "VMM: each call returns a new id, also for the same image source": the second id is the first plus 1, and
-//    Statistics::numTextures is 2.
 //  - Each id samples with its own descriptor: at points outside 0 to 1, the id with the wrap mode and the id with
 //    the clamp mode are each equal to their host reference, and the two differ.
-// Hardware textures today: "the same source object [...] gets the id of the first call, and that texture keeps
-// its descriptor". So the second id is the first one, numTextures is 1, and the test does not state the lookups
-// outside 0 to 1. This branch goes when the hardware backend has the rule.
 TEST_P( LoaderContractTest, TwoCallsWithOneImageSource )
 {
     const Backend backend = GetParam();
-    // The branch of the hardware backend, until L17.
-    const bool eachCallGivesANewId = backend == Backend::Vmm;
-    Client&    client              = makeClient( optionsOf( backend ) );
+    Client&       client  = makeClient( optionsOf( backend ) );
     ASSERT_NE( client.loader, nullptr );
     DemandTextureLoader&    loader = *client.loader;
     const auto              image  = std::make_shared<ContractImage>( 256, 256, 161 );
@@ -903,9 +898,9 @@ TEST_P( LoaderContractTest, TwoCallsWithOneImageSource )
     ASSERT_NO_THROW( first = loader.createTexture( image, wrap ) );
     ASSERT_NO_THROW( second = loader.createTexture( image, clamp ) ) << "the second call with the same image source";
     EXPECT_EQ( first, 0u );
-    EXPECT_EQ( second, eachCallGivesANewId ? first + 1 : first );
+    EXPECT_EQ( second, first + 1 );
     Statistics statistics = loader.getStatistics();
-    EXPECT_EQ( statistics.numTextures, eachCallGivesANewId ? 2u : 1u );
+    EXPECT_EQ( statistics.numTextures, 2u );
     EXPECT_EQ( statistics.numImageSources, 1u );
 
     // Texel centers through each returned id.
@@ -961,11 +956,10 @@ TEST_P( LoaderContractTest, TwoCallsWithOneImageSource )
         EXPECT_TRUE( haveTheTexelsOf( *image, reloaded.samples, lookups, ofSecond ) );
     }
     statistics = loader.getStatistics();
-    EXPECT_EQ( statistics.numTextures, eachCallGivesANewId ? 2u : 1u ) << "both ids stay registered";
+    EXPECT_EQ( statistics.numTextures, 2u ) << "both ids stay registered";
     EXPECT_EQ( statistics.numImageSources, 1u );
 
     // Each id samples with its own descriptor: points outside 0 to 1, at centers of texels of the levels 0 and 1.
-    if( eachCallGivesANewId )
     {
         EXPECT_EQ( image->opens(), 1u ) << "the loader opened the image again after an unload";
         const std::pair<float, float> shifts[] = { { 1.0f, 0.0f }, { 0.0f, -1.0f }, { -2.0f, 1.0f }, { 3.0f, 2.0f } };
@@ -1015,6 +1009,122 @@ TEST_P( LoaderContractTest, TwoCallsWithOneImageSource )
         EXPECT_EQ( wrong, 0u ) << "lookups that are not equal to the host reference of the address mode of their id";
         EXPECT_GT( different, outside.size() / 2 ) << "the id with the wrap mode and the id with the clamp mode differ";
     }
+    ASSERT_NO_FATAL_FAILURE( endOf( client ) );
+}
+
+// createTexture(): an id without TextureDescriptor::sRGB and an id with it, of one image source with 8 unsigned bits
+// for each channel. What holds for both backends:
+//  - The second id is the first plus 1, Statistics::numTextures is 2 and Statistics::numImageSources is 1.
+//  - The two ids share the image: the loader opens it one time, and the reads and the resident bytes are those of a
+//    loader with one call and the same lookups.
+//  - Each id samples with its own descriptor: the id without sRGB has the bytes of the image divided by 255. The id
+//    with sRGB has the decoded value of each color channel, and the plain alpha. The two differ.
+//  - unloadTexture() of one id frees the memory that both ids use, and then both have their texels again.
+TEST_P( LoaderContractTest, AnSrgbIdAndALinearIdOfOneByteImage )
+{
+    const Backend backend = GetParam();
+    Client&       client  = makeClient( optionsOf( backend ) );
+    ASSERT_NE( client.loader, nullptr );
+    DemandTextureLoader&    loader = *client.loader;
+    const auto              image  = std::make_shared<ContractImage>( 256, 256, 173 );
+    const TextureDescriptor linear = pointDescriptor();
+    TextureDescriptor       srgb   = pointDescriptor();
+    srgb.sRGB                      = true;
+
+    uint32_t first  = InvalidTextureId;
+    uint32_t second = InvalidTextureId;
+    ASSERT_NO_THROW( first = loader.createTexture( image, linear ) );
+    ASSERT_NO_THROW( second = loader.createTexture( image, srgb ) ) << "the second call with the same image source";
+    EXPECT_EQ( second, first + 1 );
+    Statistics statistics = loader.getStatistics();
+    EXPECT_EQ( statistics.numTextures, 2u );
+    EXPECT_EQ( statistics.numImageSources, 1u );
+
+    std::vector<ContractLookup> lookups;
+    const Range                 ofLinear = append( lookups, texelCenters( first, *image ) );
+    const Range                 ofSrgb   = append( lookups, texelCenters( second, *image ) );
+    // The lookups of the id with sRGB: each color channel is the decoded value of its byte, with a difference of
+    // 1/512 at the most, and alpha is the byte divided by 255. The lookup with the same index of the id without
+    // sRGB has other colors.
+    const auto decodes = [&]( const std::vector<ContractSample>& samples ) -> testing::AssertionResult {
+        size_t wrong = 0, different = 0;
+        for( size_t i = ofSrgb.begin; i < ofSrgb.end; ++i )
+        {
+            const ContractLookup& lookup = lookups[i];
+            const uint32_t        level  = static_cast<uint32_t>( std::lround( lookup.lod ) );
+            const uint32_t x = static_cast<uint32_t>( std::floor( lookup.u * static_cast<float>( image->levelWidth( level ) ) ) );
+            const uint32_t y =
+                static_cast<uint32_t>( std::floor( lookup.v * static_cast<float>( image->levelHeight( level ) ) ) );
+            const float4& actual = samples[i].value;
+            const float   colors[3]{ actual.x, actual.y, actual.z };
+            bool          right = samples[i].resident == 1;
+            for( uint32_t channel = 0; channel < 3; ++channel )
+                right = right
+                        && std::fabs( colors[channel] - detail::SRGB8_TO_LINEAR[image->texel( level, x, y, channel )] )
+                               <= 1.0f / 512.0f;
+            right = right && std::fabs( actual.w - static_cast<float>( image->texel( level, x, y, 3 ) ) / 255.0f ) <= 1e-6f;
+            wrong += right ? 0 : 1;
+            const float4& plain = samples[ofLinear.begin + ( i - ofSrgb.begin )].value;
+            different += std::max( std::max( std::fabs( actual.x - plain.x ), std::fabs( actual.y - plain.y ) ),
+                                   std::fabs( actual.z - plain.z ) )
+                                 > 1.0f / 512.0f ?
+                             1 :
+                             0;
+        }
+        const size_t count = ofSrgb.end - ofSrgb.begin;
+        if( wrong != 0 )
+            return testing::AssertionFailure()
+                   << wrong << " of " << count << " lookups of the id with sRGB do not have the decoded texel";
+        if( different <= count / 2 )
+            return testing::AssertionFailure() << "the id with sRGB and the id without it differ in " << different
+                                               << " of " << count << " lookups only";
+        return testing::AssertionSuccess();
+    };
+    Launch loaded;
+    ASSERT_NO_FATAL_FAILURE( loadUntilResident( client, lookups, loaded ) );
+    EXPECT_TRUE( haveTheTexelsOf( *image, loaded.samples, lookups, ofLinear ) );
+    EXPECT_TRUE( decodes( loaded.samples ) );
+    EXPECT_EQ( image->opens(), 1u ) << "the loader opens the image one time";
+    statistics = loader.getStatistics();
+    EXPECT_EQ( statistics.numFailedRequests, 0u );
+
+    // The image was read as for one texture. The control is a loader with one call, an image with the same
+    // texels, and the same lookups through its one id.
+    {
+        Client& control = makeClient( optionsOf( backend ) );
+        ASSERT_NE( control.loader, nullptr );
+        const auto controlImage = std::make_shared<ContractImage>( 256, 256, 173 );
+        uint32_t   controlId    = InvalidTextureId;
+        ASSERT_NO_THROW( controlId = control.loader->createTexture( controlImage, linear ) );
+        std::vector<ContractLookup> controlLookups = texelCenters( controlId, *controlImage );
+        append( controlLookups, texelCenters( controlId, *controlImage ) );
+        Launch controlLoaded;
+        ASSERT_NO_FATAL_FAILURE( loadUntilResident( control, controlLookups, controlLoaded ) );
+        EXPECT_EQ( image->tileReads(), controlImage->tileReads() ) << "the tiles of the image were read two times";
+        EXPECT_EQ( image->wholeLevelZeroReads(), controlImage->wholeLevelZeroReads() );
+        const Statistics controlStatistics = control.loader->getStatistics();
+        EXPECT_EQ( statistics.bytesTransferredToDevice, controlStatistics.bytesTransferredToDevice );
+        EXPECT_EQ( statistics.residentTileBytes, controlStatistics.residentTileBytes );
+        EXPECT_EQ( statistics.residentTextureBytes, controlStatistics.residentTextureBytes );
+        ASSERT_NO_FATAL_FAILURE( endOf( control ) );
+    }
+
+    // unloadTexture() of one id: the memory that goes is that of both ids. Then both have their texels again.
+    for( const uint32_t unloaded : { second, first } )
+    {
+        SCOPED_TRACE( testing::Message() << "unloadTexture() of the id " << unloaded );
+        loader.unloadTexture( unloaded );
+        Launch afterUnload;
+        ASSERT_NO_FATAL_FAILURE( launch( client, lookups, afterUnload ) );
+        EXPECT_EQ( residentCount( afterUnload.samples, ofLinear ), 0u ) << "a lookup of the id without sRGB is "
+                                                                           "resident";
+        EXPECT_EQ( residentCount( afterUnload.samples, ofSrgb ), 0u ) << "a lookup of the id with sRGB is resident";
+        Launch reloaded;
+        ASSERT_NO_FATAL_FAILURE( loadUntilResident( client, lookups, reloaded ) );
+        EXPECT_TRUE( haveTheTexelsOf( *image, reloaded.samples, lookups, ofLinear ) );
+        EXPECT_TRUE( decodes( reloaded.samples ) );
+    }
+    EXPECT_EQ( image->opens(), 1u );
     ASSERT_NO_FATAL_FAILURE( endOf( client ) );
 }
 

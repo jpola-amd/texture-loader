@@ -123,6 +123,11 @@ protected:
     void load(const std::shared_ptr<ImageSource>& image, uint32_t& handle, hipTextureObject_t& texture) {
         handle = loader_->createTexture(image, pointDescriptor());
         ASSERT_NE(handle, InvalidTextureId);
+        ASSERT_NO_FATAL_FAILURE(loadRegistered(handle, texture));
+    }
+
+    // Requests a texture that is registered and not resident, as a launch does, and loads it.
+    void loadRegistered(uint32_t handle, hipTextureObject_t& texture) {
         loader_->launchPrepare(nullptr, block_);
         ASSERT_TRUE(matches(block_, Backend::HardwareTextures));
         const DeviceContext& context = deviceContext(block_);
@@ -320,12 +325,10 @@ TEST_F(TextureLevelsTest, ImageWithAPartOfTheChainGivesExactlyItsLevels) {
             reads.push_back(level);
         EXPECT_EQ(source->readLevels, reads);
 
-        // The same levels after an unload and a new load.
+        // The same levels after an unload and a new load of the same id.
         loader_->unloadTexture(handle);
         EXPECT_EQ(loader_->getStatistics().residentTextureBytes, 0u);
-        uint32_t again = InvalidTextureId;
-        ASSERT_NO_FATAL_FAILURE(load(source, again, texture));
-        EXPECT_EQ(again, handle);
+        ASSERT_NO_FATAL_FAILURE(loadRegistered(handle, texture));
         ASSERT_NO_FATAL_FAILURE(expectLevelsOnDevice(handle, texture, chain));
         loader_->unloadTexture(handle);
     }

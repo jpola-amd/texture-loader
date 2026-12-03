@@ -80,10 +80,16 @@ protected:
         EXPECT_TRUE(harness_.isClosed());
         LoaderTestFixture::TearDown();
     }
+    // Registers the image, and loads its texture with loadRegistered(). Each call is a new id.
     void requestAndLoad(const std::shared_ptr<ImageSource>& source, const TextureDescriptor& desc,
                         uint32_t& handle, hipTextureObject_t& texture) {
         handle = loader_->createTexture(source, desc);
         ASSERT_NE(handle, InvalidTextureId);
+        ASSERT_NO_FATAL_FAILURE(loadRegistered(handle, texture));
+    }
+    // One launch that samples a texture that is registered and not resident, its request pass, and the
+    // launchPrepare() of the next launch. Gives the texture object of the id on the device.
+    void loadRegistered(uint32_t handle, hipTextureObject_t& texture) {
         loader_->launchPrepare(nullptr, block_);
         ASSERT_EQ(hipDeviceSynchronize(), hipSuccess);
         ASSERT_TRUE(matches(block_, Backend::HardwareTextures));
@@ -640,15 +646,14 @@ TEST_P(MipFilteringTest, AuthoredChainSamplerStateAndReload) {
         auto desc = descriptor();
         desc.addressMode[1] = hipAddressModeClamp;
         const bool mipmapped = levels > 1;
-        uint32_t registeredId = InvalidTextureId;
+        // The test registers the image one time. Each pass requests that id again, after the unload
+        // of the pass before.
+        const uint32_t handle = loader_->createTexture(source, desc);
+        ASSERT_NE(handle, InvalidTextureId);
         for (unsigned int pass = 0; pass < 3; ++pass) {
             SCOPED_TRACE(testing::Message() << "levels=" << levels << " pass=" << pass);
-            uint32_t handle = InvalidTextureId;
             hipTextureObject_t texture{};
-            ASSERT_NO_FATAL_FAILURE(requestAndLoad(source, desc, handle, texture));
-            if (pass == 0)
-                registeredId = handle;
-            EXPECT_EQ(handle, registeredId);
+            ASSERT_NO_FATAL_FAILURE(loadRegistered(handle, texture));
             ASSERT_NO_FATAL_FAILURE(verifyStorage(*source, texture, mipmapped, levels));
             ASSERT_NO_FATAL_FAILURE(verifySampler(texture, desc, levels, mipmapped));
             std::vector<SamplingInput> inputs;
@@ -877,7 +882,8 @@ TEST_P(MipFilteringTest, FailedMultilevelLoadNeverPublishesAndRetryRetainsMode) 
         ASSERT_EQ(hipMemcpy(&texture, hip_demand::deviceContext(block_).textures + handle, sizeof(texture),
                             hipMemcpyDeviceToHost), hipSuccess);
         EXPECT_EQ(texture, hipTextureObject_t{});
-        ASSERT_NO_FATAL_FAILURE(requestAndLoad(source, desc, handle, texture));
+        // The retry: the next request for the same id loads it.
+        ASSERT_NO_FATAL_FAILURE(loadRegistered(handle, texture));
         ASSERT_NO_FATAL_FAILURE(verifyStorage(*source, texture, true));
         ASSERT_NO_FATAL_FAILURE(verifySampler(texture, desc, 5));
         const auto input = inputFor(handle, SamplingPath::Lod, .5f, .5f,
@@ -1220,10 +1226,8 @@ TEST_F(TextureSamplingTest, IdThatNoTextureHasReadsAsZeroAndResident) {
     ASSERT_THROW(hardware_->createTextureFromMemory(texel, 0, 1, 4), std::invalid_argument);
     ASSERT_NO_FATAL_FAILURE(expectZeroAndResident("after a registration that failed", 1));
 
-    uint32_t handle = InvalidTextureId;
     hipTextureObject_t texture{};
-    ASSERT_NO_FATAL_FAILURE(requestAndLoad(source, desc, handle, texture));
-    ASSERT_EQ(handle, pending);
+    ASSERT_NO_FATAL_FAILURE(loadRegistered(pending, texture));
     ASSERT_NO_FATAL_FAILURE(expectZeroAndResident("one resident texture", 1));
 }
 
