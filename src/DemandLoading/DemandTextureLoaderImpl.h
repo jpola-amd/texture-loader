@@ -322,7 +322,7 @@ private:
     bool freeImage(internal::ImageRecord& image, bool report = true);
     void unloadImageLocked(internal::ImageRecord& image);
     bool freePixelMemory(internal::ImageRecord& image);
-    void evictIfNeeded(size_t requiredMemory);
+    void evictIfNeeded(size_t requiredMemory, const std::unordered_map<internal::ImageRecord*, size_t>& namedByThePass);
     void reportLoadFailureOnce(uint32_t texId, const char* message) noexcept;
     void reportLoadFailureLocked(uint32_t texId, const char* message);
 

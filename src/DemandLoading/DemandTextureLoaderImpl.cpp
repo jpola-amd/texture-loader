@@ -802,7 +802,7 @@ void DemandTextureLoaderImpl::processRequestsHost(uint32_t requestCount, const u
 
         // Check if we need eviction (with actual size estimates)
         if (options_.enableEviction && options_.maxTextureBytes > 0 && estimatedMemoryNeeded > 0) {
-            evictIfNeeded(estimatedMemoryNeeded);
+            evictIfNeeded(estimatedMemoryNeeded, workOfImage);
         }
     }
 
@@ -1573,7 +1573,10 @@ bool DemandTextureLoaderImpl::freeImage(ImageRecord& info, bool report) {
 
 // Frees images until the total and the memory that the pass needs fit the budget. A victim is an
 // image, and not an id: the eviction takes the pixels of each id of the image.
-void DemandTextureLoaderImpl::evictIfNeeded(size_t requiredMemory) {
+// An image that a request of this pass names is no victim: the pass uses its pixels. A request for
+// a new id of a resident image needs the pixels that are there.
+void DemandTextureLoaderImpl::evictIfNeeded(size_t requiredMemory,
+                                            const std::unordered_map<ImageRecord*, size_t>& namedByThePass) {
     if (options_.maxTextureBytes == 0) {
         return;
     }
@@ -1593,8 +1596,9 @@ void DemandTextureLoaderImpl::evictIfNeeded(size_t requiredMemory) {
     // Lower priority value = evicted first, then by oldest last-used frame
     std::vector<std::tuple<int, uint32_t, uint32_t, ImageRecord*>> evictionList;
     for (const auto& image : images_) {
-        // An image that a thread works on now is no victim.
-        if (!image->loaded || image->ids.empty() || image->loading.load(std::memory_order_acquire)) {
+        // An image that a thread works on now is no victim, and an image that this pass names.
+        if (!image->loaded || image->ids.empty() || image->loading.load(std::memory_order_acquire) ||
+            namedByThePass.count(image.get()) != 0) {
             continue;
         }
         // The priority of an image is the strongest priority of its ids: KeepResident, then High,

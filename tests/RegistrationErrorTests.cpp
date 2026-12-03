@@ -3482,6 +3482,27 @@ TEST_F(RegistrationErrors, TwoIdsOfOneFileNameShareThePixels) {
     EXPECT_EQ(loader.getStatistics().residentTextureBytes, 2 * bytes);
     EXPECT_EQ(loader.getStatistics().numImageSources, 1u);
 }
+
+// An image that a request of the pass names is no victim of that pass. The budget is that of one image. The
+// image X is resident through one id, and a second id of X is new. A pass has a request for the new id and for
+// the image Y, which needs room. X stays: the new id gets its object on the pixels that are there, with no
+// read. Before, the pass evicted X and read it again.
+TEST_F(RegistrationErrors, AnImageThatThePassNamesIsNoVictim) {
+    ScopedFaults faults;
+    DemandTextureLoader loader(budgetOptions(4, 16));
+    auto x = std::make_shared<RegistrationSource>(), y = std::make_shared<RegistrationSource>();
+    const uint32_t a = loader.createTexture(x, singleLevel());
+    const uint32_t c = loader.createTexture(y, singleLevel());
+    DeviceContextBlock block;
+    request(loader, {a}, 1, block);
+    const uint32_t b = loader.createTexture(x, singleLevel());
+    ASSERT_NO_FATAL_FAILURE(requestWithEviction(loader, {b, c}, block));
+    EXPECT_TRUE(residentFlag(block, a)) << "the pass evicted an image that one of its requests names";
+    EXPECT_EQ(x->reads, 1u) << "the pass read the image X again";
+    EXPECT_EQ(recordsOf(*faults.state, HipOperation::FreeArray), 0u);
+    EXPECT_EQ(arrayOf(block, a), arrayOf(block, b));
+    EXPECT_EQ(loader.getStatistics().numResidentTextures, 3u);
+}
 } // namespace
 } // namespace test
 } // namespace hip_demand
