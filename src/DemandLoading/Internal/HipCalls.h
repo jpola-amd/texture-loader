@@ -40,7 +40,12 @@ enum class HipOperation {
     VmmRegistration,
     // No HIP call: the place before each copy of the record of a texture to the device, in the VMM
     // loader. A test makes this point fail, and the copy is then not queued.
-    VmmRecordUpload
+    VmmRecordUpload,
+    // No HIP call: each step of a registration of the hardware loader that allocates and that has
+    // no value of its own above: the image record, its place in the list of the loader, and the
+    // room for the id in the list of the image. A test makes this point throw std::bad_alloc,
+    // before the step.
+    HardwareRegistration
 };
 
 #ifdef HIP_DEMAND_TEST_HOOKS

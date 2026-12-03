@@ -209,8 +209,36 @@ private:
     void initialize();
     void releaseResources() noexcept;
     void requireFreeId() const;
-    uint32_t commitRegistration(std::unique_ptr<internal::ImageRecord> image, const TextureDescriptor& desc,
-                                unsigned long long contentHash = 0);
+
+    // The entry of an image source object, or of a file name, in its map: the image records of
+    // its ids. records[1] is for the ids with TextureDescriptor::sRGB, and records[0] for the
+    // others. A place is null until an id needs it.
+    struct ImageEntry {
+        internal::ImageRecord* records[2] = {nullptr, nullptr};
+    };
+    // The guard of one registration: see its destructor.
+    struct Registration {
+        explicit Registration(DemandTextureLoaderImpl& loader) : self(loader) {}
+        ~Registration();
+        Registration(const Registration&) = delete;
+        Registration& operator=(const Registration&) = delete;
+
+        DemandTextureLoaderImpl& self;
+        // The call put a new image record at the end of the list of the loader.
+        bool listed = false;
+        // The keys of the entries that the call put into the maps.
+        ImageSource* source = nullptr;
+        const std::string* filename = nullptr;
+        bool content = false;
+        unsigned long long hash = 0;
+        // The texture has its id. The guard takes nothing back.
+        bool committed = false;
+    };
+    // The steps of a registration, in the order of their calls (require mutex_).
+    uint32_t firstIdOf(const ImageEntry& entry) const;
+    internal::ImageRecord& listImage(std::unique_ptr<internal::ImageRecord> image, Registration& registration);
+    uint32_t registerTexture(internal::ImageRecord& image, const TextureDescriptor& desc, Registration& registration);
+
 
     // Dirty tracking helpers (require mutex_ held)
     void markAllDirty();
@@ -303,9 +331,10 @@ private:
     uint32_t currentFrame_ = 0;
     size_t totalMemoryUsage_ = 0;
 
-    // Texture deduplication maps (requires mutex_)
-    std::unordered_map<ImageSource*, uint32_t> imageSourceToTextureId_;  // ImageSource* -> textureId
-    std::unordered_map<std::string, uint32_t> filenameToTextureId_;
+    // The maps that find the image of a registration (requires mutex_): from an image source
+    // object and from a file name to its entry, and from a hash to the id of its first call.
+    std::unordered_map<ImageSource*, ImageEntry> sources_;
+    std::unordered_map<std::string, ImageEntry> files_;
     std::unordered_map<unsigned long long, uint32_t> contentHashToTextureId_;
 
     // Statistics. The first two are of the last request pass that read the counters of the device.

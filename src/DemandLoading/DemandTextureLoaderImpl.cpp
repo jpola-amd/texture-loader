@@ -331,11 +331,13 @@ uint32_t DemandTextureLoaderImpl::createTexture(const std::string& filename, con
     if (filename.empty() || filename.find('\0') != std::string::npos)
         throw std::invalid_argument("hip_demand: createTexture: the file name is empty or has a NUL character");
 
-    auto it = filenameToTextureId_.find(filename);
-    if (it != filenameToTextureId_.end())
-        return it->second;
+    auto it = files_.find(filename);
+    if (it != files_.end())
+        return firstIdOf(it->second);
     requireFreeId();
 
+    Registration registration(*this);
+    hipCalls_.registrationCheckpoint(HipOperation::HardwareRegistration);
     auto image = std::make_unique<ImageRecord>();
     image->filename = filename;
     image->hostSrgb = desc.sRGB;
@@ -372,7 +374,18 @@ uint32_t DemandTextureLoaderImpl::createTexture(const std::string& filename, con
             logMessage(LogLevel::Warn, "createTexture: deferred file read for '%s'", filename.c_str());
         }
     }
-    return commitRegistration(std::move(image), desc);
+    ImageRecord& record = listImage(std::move(image), registration);
+    ImageEntry entry;
+    entry.records[desc.sRGB ? 1 : 0] = &record;
+    hipCalls_.registrationCheckpoint(HipOperation::FilenameMap);
+    files_.emplace(filename, entry);
+    registration.filename = &filename;
+    if (record.imageSource) {
+        hipCalls_.registrationCheckpoint(HipOperation::SourceMap);
+        sources_.emplace(record.imageSource.get(), entry);
+        registration.source = record.imageSource.get();
+    }
+    return registerTexture(record, desc, registration);
 }
 
 uint32_t DemandTextureLoaderImpl::createTexture(std::shared_ptr<ImageSource> imageSource, const TextureDescriptor& desc) {
@@ -383,9 +396,9 @@ uint32_t DemandTextureLoaderImpl::createTexture(std::shared_ptr<ImageSource> ima
 
     // First check: same ImageSource pointer already registered
     ImageSource* rawPtr = imageSource.get();
-    auto ptrIt = imageSourceToTextureId_.find(rawPtr);
-    if (ptrIt != imageSourceToTextureId_.end()) {
-        uint32_t existingId = ptrIt->second;
+    auto ptrIt = sources_.find(rawPtr);
+    if (ptrIt != sources_.end()) {
+        uint32_t existingId = firstIdOf(ptrIt->second);
         logMessage(LogLevel::Debug, "createTexture: reusing existing texture id=%u for ImageSource %p", existingId, rawPtr);
         return existingId;
     }
@@ -428,6 +441,8 @@ uint32_t DemandTextureLoaderImpl::createTexture(std::shared_ptr<ImageSource> ima
     } catch (const std::overflow_error& e) {
         throw std::invalid_argument(std::string("hip_demand: createTexture: ") + e.what());
     }
+    Registration registration(*this);
+    hipCalls_.registrationCheckpoint(HipOperation::HardwareRegistration);
     auto image = std::make_unique<ImageRecord>();
     image->imageSource = std::move(imageSource);
     image->hostSrgb = desc.sRGB;
@@ -435,7 +450,18 @@ uint32_t DemandTextureLoaderImpl::createTexture(std::shared_ptr<ImageSource> ima
     image->height = static_cast<int>(texInfo.height);
     image->channels = static_cast<int>(texInfo.numChannels);
     image->uploadBytesPerPixel = texInfo.format == HIP_AD_FORMAT_UNSIGNED_INT8 ? 4 : 16;
-    return commitRegistration(std::move(image), desc, contentHash);
+    ImageRecord& record = listImage(std::move(image), registration);
+    ImageEntry entry;
+    entry.records[desc.sRGB ? 1 : 0] = &record;
+    hipCalls_.registrationCheckpoint(HipOperation::SourceMap);
+    sources_.emplace(rawPtr, entry);
+    registration.source = rawPtr;
+    if (contentHash) {
+        hipCalls_.registrationCheckpoint(HipOperation::ContentMap);
+        registration.content = contentHashToTextureId_.emplace(contentHash, nextTextureId_).second;
+        registration.hash = contentHash;
+    }
+    return registerTexture(record, desc, registration);
 }
 
 uint32_t DemandTextureLoaderImpl::createTextureFromMemory(const void* data, int width, int height,
@@ -463,6 +489,8 @@ uint32_t DemandTextureLoaderImpl::createTextureFromMemory(const void* data, int 
     }
 
     requireFreeId();
+    Registration registration(*this);
+    hipCalls_.registrationCheckpoint(HipOperation::HardwareRegistration);
     auto image = std::make_unique<ImageRecord>();
     image->hostSrgb = desc.sRGB;
     image->width = width;
@@ -472,7 +500,8 @@ uint32_t DemandTextureLoaderImpl::createTextureFromMemory(const void* data, int 
     hipCalls_.registrationCheckpoint(HipOperation::CacheData);
     image->cachedData = std::make_unique<uint8_t[]>(dataSize);
     std::memcpy(image->cachedData.get(), data, dataSize);
-    return commitRegistration(std::move(image), desc);
+    ImageRecord& record = listImage(std::move(image), registration);
+    return registerTexture(record, desc, registration);
 }
 
 // Throws when each id of the loader is in use.
@@ -482,53 +511,55 @@ void DemandTextureLoaderImpl::requireFreeId() const {
                                  std::to_string(options_.maxTextures) + ")");
 }
 
-// Stores the image record with its one texture and returns the id of the texture. An allocation
-// that fails leaves the call as std::bad_alloc: the maps, the list of the images and the next id
-// are then as before the call.
-uint32_t DemandTextureLoaderImpl::commitRegistration(std::unique_ptr<ImageRecord> image,
-                                                       const TextureDescriptor& desc,
-                                                       unsigned long long contentHash) {
-    const uint32_t id = nextTextureId_;
-    ImageRecord& record = *image;
-    struct Rollback {
-        DemandTextureLoaderImpl& self;
-        const ImageRecord& image;
-        unsigned long long hash;
-        bool listed = false, filename = false, source = false, content = false, committed = false;
-        ~Rollback() {
-            if (committed) return;
-            if (filename) self.filenameToTextureId_.erase(image.filename);
-            if (source) self.imageSourceToTextureId_.erase(image.imageSource.get());
-            if (content) self.contentHashToTextureId_.erase(hash);
-            // The record goes last: the lines above read its keys.
-            if (listed) self.images_.pop_back();
-        }
-    } rollback{*this, record, contentHash};
-    record.ids.reserve(1);
-    images_.push_back(std::move(image));
-    rollback.listed = true;
-    if (!record.filename.empty()) {
-        hipCalls_.registrationCheckpoint(HipOperation::FilenameMap);
-        rollback.filename = filenameToTextureId_.emplace(record.filename, id).second;
-    }
-    if (record.imageSource) {
-        hipCalls_.registrationCheckpoint(HipOperation::SourceMap);
-        rollback.source = imageSourceToTextureId_.emplace(record.imageSource.get(), id).second;
-    }
-    if (contentHash) {
-        hipCalls_.registrationCheckpoint(HipOperation::ContentMap);
-        rollback.content = contentHashToTextureId_.emplace(contentHash, id).second;
-    }
-    rollback.committed = true;
-    // The record of the texture exists since the creation of the loader. No step from here throws.
-    TextureMetadata& texture = textures_[id];
-    texture.image = &record;
-    texture.desc = desc;
-    record.ids.push_back(id);
-    ++nextTextureId_;
-    return id;
+// The id of the first call of an entry of a map.
+uint32_t DemandTextureLoaderImpl::firstIdOf(const ImageEntry& entry) const {
+    const ImageRecord* record = entry.records[0] ? entry.records[0] : entry.records[1];
+    return record->ids.front();
 }
 
+// The guard of one registration. Until the registration is committed, the end of the guard takes
+// back what the call put into the list of the images and into the maps. So a call that throws
+// registers nothing, also for std::bad_alloc: the list, the maps, the ids and the references to
+// the image source are then as before the call.
+DemandTextureLoaderImpl::Registration::~Registration() {
+    if (committed)
+        return;
+    if (content)
+        self.contentHashToTextureId_.erase(hash);
+    if (source)
+        self.sources_.erase(source);
+    if (filename)
+        self.files_.erase(*filename);
+    // The record goes last. It gives its reference to the image source back.
+    if (listed)
+        self.images_.pop_back();
+}
+
+// Puts a new image record into the list of the loader.
+ImageRecord& DemandTextureLoaderImpl::listImage(std::unique_ptr<ImageRecord> image, Registration& registration) {
+    hipCalls_.registrationCheckpoint(HipOperation::HardwareRegistration);
+    images_.push_back(std::move(image));
+    registration.listed = true;
+    return *images_.back();
+}
+
+// The last steps of a registration: the texture gets the next id, on this image record. The
+// function makes room for the id in the list of the image first, which can throw. No step after
+// that throws, so a call that comes there returns its id.
+uint32_t DemandTextureLoaderImpl::registerTexture(ImageRecord& image, const TextureDescriptor& desc,
+                                                    Registration& registration) {
+    hipCalls_.registrationCheckpoint(HipOperation::HardwareRegistration);
+    image.ids.reserve(image.ids.size() + 1);
+    const uint32_t id = nextTextureId_;
+    // The record of the texture exists since the creation of the loader.
+    TextureMetadata& texture = textures_[id];
+    texture.image = &image;
+    texture.desc = desc;
+    image.ids.push_back(id);
+    ++nextTextureId_;
+    registration.committed = true;
+    return id;
+}
 // -----------------------------------------------------------------------------
 // Launch Prepare
 // -----------------------------------------------------------------------------

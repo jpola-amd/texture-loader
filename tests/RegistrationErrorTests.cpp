@@ -2339,6 +2339,127 @@ TEST_F(RegistrationErrors, AnAllocationOfTheLoaderThatFailsInTheLoadOfAFileIsNoF
     EXPECT_EQ(stats.residentTextureBytes, 4u);
 }
 #endif
+
+// ---------------------------------------------------------------------------------------------------------
+// The registration of more than one id for one image. One image has one image record in the loader, and each
+// call of createTexture() is a registration with its own steps.
+// ---------------------------------------------------------------------------------------------------------
+
+// The path of a small 8-bit file of the test images: 256 x 256 texels.
+std::string smallImageFile() {
+    return (std::filesystem::path(getTestImagesPath()) / "png" / "gradient-256x56.png").string();
+}
+
+// What a registration that throws must leave as it was.
+struct RegisteredState {
+    size_t numTextures = 0;
+    size_t numImageSources = 0;
+    uint32_t idLimit = 0;
+    long sourceReferences = 0;
+};
+
+RegisteredState registeredState(DemandTextureLoader& loader, const std::shared_ptr<RegistrationSource>& source) {
+    RegisteredState state;
+    const Statistics stats = loader.getStatistics();
+    state.numTextures = stats.numTextures;
+    state.numImageSources = stats.numImageSources;
+    state.idLimit = preparedContext(loader).maxTextures;
+    state.sourceReferences = source.use_count();
+    return state;
+}
+
+void expectSameState(const RegisteredState& now, const RegisteredState& before) {
+    EXPECT_EQ(now.numTextures, before.numTextures);
+    EXPECT_EQ(now.numImageSources, before.numImageSources);
+    EXPECT_EQ(now.idLimit, before.idLimit) << "the limit of the ids in a block";
+    EXPECT_EQ(now.sourceReferences, before.sourceReferences) << "the references to the image source";
+}
+
+// The kinds of a registration for the tests of its steps.
+enum class RegistrationKind { NewObject, KnownObject, FileName };
+
+const char* nameOf(RegistrationKind kind) {
+    return kind == RegistrationKind::NewObject ? "a new image source"
+         : kind == RegistrationKind::KnownObject ? "an image source that has an id" : "a file name";
+}
+
+// Each step of a registration that allocates throws std::bad_alloc in turn: the hook makes the call number n
+// of the place throw, for n = 1, 2, and so on, until the call returns. A call that throws registers nothing:
+// the counts, the limit of the ids in a block and the references to the image source are those of before. The
+// call that returns gives the next id, and that id loads with the texels of its image.
+// Returns the number of the calls that threw.
+size_t registrationThrowsAtEachStep(RegistrationKind kind, HipOperation place) {
+    size_t thrown = 0;
+    for (size_t step = 1; step <= 16; ++step) {
+        SCOPED_TRACE(testing::Message() << nameOf(kind) << ", the place " << static_cast<int>(place) << ", its call " << step);
+        ScopedFaults faults;
+        DemandTextureLoader loader(smallOptions(4));
+        // A texture that is registered before the call that throws. It must stay as it is.
+        auto other = std::make_shared<RegistrationSource>();
+        EXPECT_EQ(loader.createTexture(other, singleLevel()), 0u);
+        auto source = std::make_shared<RegistrationSource>();
+        uint32_t next = 1;
+        if (kind == RegistrationKind::KnownObject) {
+            EXPECT_EQ(loader.createTexture(source, singleLevel()), 1u);
+            next = 2;
+        }
+        TextureDescriptor desc = singleLevel();
+        desc.addressMode[0] = desc.addressMode[1] = hipAddressModeClamp;
+        const auto create = [&] {
+            return kind == RegistrationKind::FileName ? hardwareImpl(loader)->createTexture(smallImageFile(), desc)
+                                                      : loader.createTexture(source, desc);
+        };
+        const RegisteredState before = registeredState(loader, source);
+        faults.state->fail(place, hipErrorOutOfMemory, step);
+        uint32_t id = InvalidTextureId;
+        bool threw = false;
+        try {
+            id = create();
+        } catch (const std::bad_alloc&) {
+            threw = true;
+        }
+        if (threw) {
+            ++thrown;
+            expectSameState(registeredState(loader, source), before);
+            EXPECT_EQ(source->reads, 0u);
+            // The same call registers now: the call that threw left nothing behind.
+            EXPECT_NO_THROW(id = create());
+        }
+        EXPECT_EQ(id, next) << "the call that returns gives the next id";
+        const RegisteredState after = registeredState(loader, source);
+        EXPECT_EQ(after.numTextures, before.numTextures + 1);
+        EXPECT_EQ(after.idLimit, before.idLimit + 1);
+        // The texture loads with the texels of its image.
+        DeviceContextBlock block;
+        request(loader, {id}, 1, block);
+        if (testing::Test::HasFatalFailure())
+            return thrown;
+        EXPECT_EQ(loader.getStatistics().numFailedReads, 0u);
+        if (kind == RegistrationKind::FileName) {
+            EXPECT_TRUE(residentFlag(block, id));
+            const TextureSampler record = samplerRecord(block, id);
+            EXPECT_EQ(record.width, 256u);
+            EXPECT_EQ(record.height, 256u);
+            EXPECT_EQ(record.desc.wrapMode0, static_cast<unsigned int>(hipAddressModeClamp));
+        } else {
+            expectTexelsOfTheSource(block, id);
+        }
+        if (!threw)
+            break;
+    }
+    return thrown;
+}
+
+TEST_F(RegistrationErrors, ACreateTextureWhoseAllocationFailsRegistersNothing) {
+    ASSERT_TRUE(std::filesystem::exists(smallImageFile())) << smallImageFile();
+    // A new image source: the image record, its place in the list of the loader, the entry of the map of the
+    // sources, and the room for the id in the list of the image.
+    EXPECT_EQ(registrationThrowsAtEachStep(RegistrationKind::NewObject, HipOperation::HardwareRegistration), 3u);
+    EXPECT_EQ(registrationThrowsAtEachStep(RegistrationKind::NewObject, HipOperation::SourceMap), 1u);
+    // A new file name: the same steps, with the entry of the map of the file names.
+    EXPECT_EQ(registrationThrowsAtEachStep(RegistrationKind::FileName, HipOperation::HardwareRegistration), 3u);
+    EXPECT_EQ(registrationThrowsAtEachStep(RegistrationKind::FileName, HipOperation::FilenameMap), 1u);
+}
 } // namespace
 } // namespace test
 } // namespace hip_demand
