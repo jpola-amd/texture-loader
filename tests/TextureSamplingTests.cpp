@@ -2183,5 +2183,147 @@ TEST_F(SamplingHarnessDeviceTest, GetMipLevelMatchesOptixToolkitFootprint) {
     EXPECT_EQ(harness.close(), hipSuccess);
 }
 
+// An image of 8 x 8 texels with 4 levels. Each texel of each level has its own value.
+TypedImageSource makeTexelPatternMipSource(bool floating) {
+    TypedImageSource source;
+    source.info.width = source.info.height = 8;
+    source.info.numChannels = 4;
+    source.info.numMipLevels = 4;
+    source.info.format = floating ? HIP_AD_FORMAT_FLOAT : HIP_AD_FORMAT_UNSIGNED_INT8;
+    source.info.isValid = true;
+    for (unsigned int level = 0; level < 4; ++level) {
+        const unsigned int side = 8u >> level;
+        auto& pixels = source.mipPixels.emplace_back();
+        for (unsigned int y = 0; y < side; ++y) {
+            for (unsigned int x = 0; x < side; ++x) {
+                const auto color = floating
+                    ? packed<float>({-2 + .25f*x + .125f*y + level, .5f*x - .25f*y, 1 + level - .125f*x, .0625f*(x + 8*y)})
+                    : packed<uint8_t>({static_cast<uint8_t>(17 + 29*x + 7*y + 61*level), static_cast<uint8_t>(13 + 11*x + 23*y + 3*level),
+                                       static_cast<uint8_t>(200 - 9*x - 13*y - 31*level), static_cast<uint8_t>(251 - 5*x - 17*y)});
+                pixels.insert(pixels.end(), color.begin(), color.end());
+            }
+        }
+    }
+    source.pixels = source.mipPixels.front();
+    return source;
+}
+
+// Five ids of one image, 8-bit and float, each with another descriptor: wrap, clamp, mirror on one axis and
+// border on the other, the linear filter, and the linear mip filter. One request makes each id resident. Each
+// id samples with its own descriptor:
+//  - The id with wrap and the id with clamp are equal to the host reference of their address mode, at centers
+//    of texels outside 0 to 1, at the levels 0 and 1.
+//  - Each id is bit-equal to the texture of a control loader that has this image with this descriptor alone,
+//    through tex2DLod, tex2DGrad, tex2DCubic and tex2DGradLinearMip. The control does not depend on the mip
+//    blend of the card.
+//  - The ids differ from each other.
+TEST_F(TextureSamplingTest, TwoIdsOfOneImageSampleWithTheirOwnDescriptor) {
+    for (bool floating : {false, true}) {
+        SCOPED_TRACE(floating ? "float texels" : "8-bit texels");
+        const auto source = std::make_shared<TypedImageSource>(makeTexelPatternMipSource(floating));
+        std::vector<TextureDescriptor> descs(5);
+        for (auto& desc : descs)
+            desc.filterMode = desc.mipmapFilterMode = hipFilterModePoint;
+        descs[1].addressMode[0] = descs[1].addressMode[1] = hipAddressModeClamp;
+        descs[2].addressMode[0] = hipAddressModeMirror;
+        descs[2].addressMode[1] = hipAddressModeBorder;
+        descs[3].filterMode = hipFilterModeLinear;
+        descs[4].mipmapFilterMode = hipFilterModeLinear;
+
+        // The lookups of an id: centers of texels on three widths of the levels 0 and 1, and then points between
+        // texels at a level and between two levels, through the four lookups.
+        size_t centers = 0;
+        const auto lookups = [&](uint32_t id) {
+            std::vector<SamplingInput> inputs;
+            for (unsigned int level : {0u, 1u}) {
+                const int side = 8 >> level;
+                for (int i = -side; i < 2 * side; ++i) {
+                    const int j = ((i + side) * 5 + 3) % (3 * side) - side;
+                    inputs.push_back(inputFor(id, SamplingPath::Lod, (i + .5f) / side, (j + .5f) / side, float(level)));
+                }
+            }
+            centers = inputs.size();
+            const std::array<std::array<float, 2>, 3> points{{{.3125f, .4375f}, {1.1875f, -.3125f}, {-.5625f, 1.6875f}}};
+            for (SamplingPath path : {SamplingPath::Lod, SamplingPath::Gradient, SamplingPath::Cubic, SamplingPath::LinearMip}) {
+                for (float lod : {0.f, .5f, 1.25f}) {
+                    for (const auto& uv : points) {
+                        auto input = inputFor(id, path, uv[0], uv[1],
+                                              path == SamplingPath::Cubic ? 2.f : path == SamplingPath::LinearMip ? 1.f : lod);
+                        input.ddx = {std::exp2(lod) / 8, 0};
+                        input.ddy = {0, std::exp2(lod) / 8};
+                        inputs.push_back(input);
+                    }
+                }
+            }
+            return inputs;
+        };
+        // One launch that samples the id, the pass of its request, and the lookups of the id.
+        const auto loadAndSample = [&](DemandTextureLoader& loader, uint32_t id, size_t loaded, DeviceContextBlock& block,
+                                       std::vector<SamplingResult>& results) {
+            loader.launchPrepare(nullptr, block);
+            ASSERT_EQ(hipDeviceSynchronize(), hipSuccess);
+            std::vector<SamplingResult> miss;
+            ASSERT_EQ(harness_.sample(block, {inputFor(id, SamplingPath::Lod, .5f, .5f)}, miss), hipSuccess);
+            ASSERT_EQ(miss[0].resident, 0u);
+            ASSERT_EQ(loadedByPass(loader, nullptr, block), loaded);
+            loader.launchPrepare(nullptr, block);
+            ASSERT_EQ(hipDeviceSynchronize(), hipSuccess);
+            ASSERT_EQ(harness_.sample(block, lookups(id), results), hipSuccess);
+        };
+
+        std::vector<uint32_t> ids;
+        for (const auto& desc : descs)
+            ids.push_back(loader_->createTexture(source, desc));
+        std::vector<std::vector<SamplingResult>> shared(descs.size());
+        ASSERT_NO_FATAL_FAILURE(loadAndSample(*loader_, ids[0], descs.size(), block_, shared[0]));
+        EXPECT_EQ(source->readLevels, (std::vector<unsigned int>{0, 1, 2, 3})) << "one read of each level for the five ids";
+        for (size_t i = 1; i < descs.size(); ++i)
+            ASSERT_EQ(harness_.sample(block_, lookups(ids[i]), shared[i]), hipSuccess);
+
+        // The host reference of the address mode, for the id with wrap and the id with clamp.
+        for (size_t i : {size_t(0), size_t(1)}) {
+            const auto inputs = lookups(ids[i]);
+            for (size_t k = 0; k < centers; ++k) {
+                SCOPED_TRACE(testing::Message() << "id " << ids[i] << " lookup " << k << " u=" << inputs[k].u << " v=" << inputs[k].v);
+                expectSample(shared[i][k], spatialPixel(*source, static_cast<unsigned int>(inputs[k].lod), inputs[k].u,
+                                                        inputs[k].v, descs[i]));
+            }
+        }
+        // The ids differ.
+        const auto different = [&](size_t a, size_t b) {
+            size_t count = 0;
+            for (size_t k = 0; k < shared[a].size(); ++k)
+                count += std::memcmp(&shared[a][k].value, &shared[b][k].value, sizeof(float4)) != 0 ? 1 : 0;
+            return count;
+        };
+        for (size_t i = 1; i < descs.size(); ++i)
+            EXPECT_GT(different(0, i), 0u) << "the id " << ids[i] << " samples as the id " << ids[0];
+        EXPECT_GT(different(1, 2), 0u);
+
+        // The control: a loader that has this image with this descriptor alone.
+        for (size_t i = 0; i < descs.size(); ++i) {
+            SCOPED_TRACE(testing::Message() << "the id " << ids[i] << " against its control loader");
+            Options options;
+            options.maxTextures = 4;
+            options.maxRequests = 16;
+            options.maxThreads = 1;
+            DemandTextureLoader control(options);
+            const auto controlSource = std::make_shared<TypedImageSource>(makeTexelPatternMipSource(floating));
+            const uint32_t controlId = control.createTexture(controlSource, descs[i]);
+            DeviceContextBlock block;
+            std::vector<SamplingResult> alone;
+            ASSERT_NO_FATAL_FAILURE(loadAndSample(control, controlId, 1, block, alone));
+            ASSERT_EQ(alone.size(), shared[i].size());
+            size_t notEqual = 0;
+            for (size_t k = 0; k < alone.size(); ++k)
+                notEqual += alone[k].resident != 1 || shared[i][k].resident != 1 ||
+                            std::memcmp(&alone[k].value, &shared[i][k].value, sizeof(float4)) != 0 ? 1 : 0;
+            EXPECT_EQ(notEqual, 0u) << "of " << alone.size() << " lookups";
+        }
+        loader_->unloadTexture(ids[0]);
+        EXPECT_EQ(loader_->getStatistics().numResidentTextures, 0u);
+    }
+}
+
 } // namespace
 } }

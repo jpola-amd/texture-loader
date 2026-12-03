@@ -672,5 +672,55 @@ TEST_F( VmmRunHardwareAbortTest, ALoadWhoseReadFailsAfterAbortGoesOnToItsEnd )
     EXPECT_EQ( hipCallCount(), hipCalls ) << "a function made a HIP call after abort()";
     EXPECT_EQ( loader->getStatistics().numFailedReads, 1u );
 }
+
+// An image that counts each call of the loader.
+class CountingAbortImage : public AbortTestImage
+{
+  public:
+    using AbortTestImage::AbortTestImage;
+    void open( TextureInfo* info ) override
+    {
+        ++calls;
+        AbortTestImage::open( info );
+    }
+    bool isOpen() const override
+    {
+        ++calls;
+        return AbortTestImage::isOpen();
+    }
+    const TextureInfo& getInfo() const override
+    {
+        ++calls;
+        return AbortTestImage::getInfo();
+    }
+    unsigned long long getHash( hipStream_t = nullptr ) const override
+    {
+        ++calls;
+        return 0;
+    }
+    mutable std::atomic<uint32_t> calls{ 0 };
+};
+
+// createTexture() after abort() with an image source that the loader has: the call returns the next id, with no
+// HIP call and no call of the source.
+TEST_F( VmmRunHardwareAbortTest, CreateTextureWithAKnownSourceAfterAbortMakesNoCallOfTheSource )
+{
+    std::unique_ptr<DemandTextureLoader> loader = makeLoader();
+    ASSERT_NE( loader, nullptr );
+    const auto     image = std::make_shared<CountingAbortImage>( 64, 64, 1 );
+    const uint32_t first = loader->createTexture( image, TextureDescriptor{} );
+    loader->abort();
+    const size_t   hipCalls = hipCallCount();
+    const uint32_t calls    = image->calls;
+    uint32_t       second   = InvalidTextureId;
+    EXPECT_NO_THROW( second = loader->createTexture( image, TextureDescriptor{} ) );
+    EXPECT_EQ( second, first + 1 );
+    EXPECT_EQ( hipCallCount(), hipCalls ) << "createTexture() made a HIP call after abort()";
+    EXPECT_EQ( image->calls.load(), calls ) << "createTexture() made a call of an image source that the loader has";
+    const Statistics statistics = loader->getStatistics();
+    EXPECT_EQ( statistics.numTextures, 2u );
+    EXPECT_EQ( statistics.numImageSources, 1u );
+    EXPECT_EQ( statistics.numResidentTextures, 0u );
+}
 }  // namespace test
 }  // namespace hip_demand

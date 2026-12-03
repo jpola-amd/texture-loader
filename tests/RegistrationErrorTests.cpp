@@ -9,6 +9,7 @@
 #include <ImageSource/TextureInfo.h>
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <climits>
 #include <cstring>
 #include <limits>
@@ -3591,6 +3592,174 @@ TEST_F(RegistrationErrors, AnIdAfterAFailedReadGetsItsLineWithItsObject) {
     EXPECT_EQ(countLines(text, "reads as zero"), 0u) << text;
     ASSERT_NO_FATAL_FAILURE(expectTexelsOfTheSource(block, d));
     EXPECT_EQ(loader.getStatistics().numFailedReads, 2u);
+}
+
+// An unload through another id of the image while a thread loads the image for a request of the first id. The
+// pass is held before the copy of the pixels. unloadTexture() of the second id returns with no HIP call, and
+// the load does the unload at its end: after the pass no id of the image is resident. The next request loads
+// the image again, for both ids.
+TEST_F(RegistrationErrors, AnUnloadThroughAnotherIdDuringALoadIsDoneAtTheEndOfTheLoad) {
+    ScopedFaults faults;
+    const auto loader = std::make_shared<DemandTextureLoader>(smallOptions(4));
+    auto source = std::make_shared<RegistrationSource>();
+    const uint32_t a = loader->createTexture(source, singleLevel());
+    const uint32_t b = loader->createTexture(source, singleLevel());
+    DeviceContextBlock block;
+    ASSERT_NO_FATAL_FAILURE(recordRequests(*loader, {a}, block));
+    ASSERT_EQ(hipDeviceSynchronize(), hipSuccess);
+
+    HeldPass pass(loader, faults.state, block, HipOperation::Upload);
+    ASSERT_TRUE(pass.reached()) << "the pass did not come to the copy of the pixels";
+    const size_t hipCalls = faults.state->hipCallCount();
+    DetachedCall unload([loader, b] { loader->unloadTexture(b); });
+    ASSERT_TRUE(unload.finished()) << "unloadTexture() waits for the load of the image";
+    EXPECT_EQ(faults.state->hipCallCount(), hipCalls) << "unloadTexture() made a HIP call while a thread loads the image";
+    ASSERT_TRUE(pass.finish()) << "the pass did not end";
+
+    Statistics stats = loader->getStatistics();
+    EXPECT_EQ(stats.numResidentTextures, 0u) << "the unload was lost";
+    EXPECT_EQ(stats.residentTextureBytes, 0u);
+    EXPECT_EQ(recordsOf(*faults.state, HipOperation::CreateSampler), 2u);
+    EXPECT_EQ(recordsOf(*faults.state, HipOperation::DestroySampler), 2u);
+    EXPECT_EQ(recordsOf(*faults.state, HipOperation::FreeArray), 1u);
+    loader->launchPrepare(nullptr, block);
+    ASSERT_EQ(hipDeviceSynchronize(), hipSuccess);
+    EXPECT_FALSE(residentFlag(block, a));
+    EXPECT_FALSE(residentFlag(block, b));
+    request(*loader, {a}, 2, block);
+    ASSERT_NO_FATAL_FAILURE(expectTexelsOfTheSource(block, a));
+    ASSERT_NO_FATAL_FAILURE(expectTexelsOfTheSource(block, b));
+    EXPECT_EQ(source->reads, 2u);
+}
+
+// createTexture() with the source of an image that a thread loads now returns the next id: it waits for no
+// load.
+//  - The pass is held in the copy of the pixels. The new id is registered before the pass takes its list of
+//    the ids of the image: it is resident after the pass.
+//  - The pass is held before its first texture object. The pass has its list then: the new id is not resident
+//    after the pass, and one request makes it resident with no read.
+TEST_F(RegistrationErrors, CreateTextureReturnsWhileAThreadLoadsTheImage) {
+    for (bool heldInTheCopy : {true, false}) {
+        SCOPED_TRACE(heldInTheCopy ? "held in the copy of the pixels" : "held before the first texture object");
+        ScopedFaults faults;
+        const auto loader = std::make_shared<DemandTextureLoader>(smallOptions(4));
+        auto source = std::make_shared<RegistrationSource>();
+        const uint32_t a = loader->createTexture(source, singleLevel());
+        DeviceContextBlock block;
+        ASSERT_NO_FATAL_FAILURE(recordRequests(*loader, {a}, block));
+        ASSERT_EQ(hipDeviceSynchronize(), hipSuccess);
+
+        HeldPass pass(loader, faults.state, block, heldInTheCopy ? HipOperation::Upload : HipOperation::CreateSampler);
+        ASSERT_TRUE(pass.reached()) << "the pass did not come to the hold";
+        const auto late = std::make_shared<std::atomic<uint32_t>>(InvalidTextureId);
+        DetachedCall create([loader, source, late] { late->store(loader->createTexture(source, singleLevel())); });
+        ASSERT_TRUE(create.finished()) << "createTexture() waits for the load of the image";
+        EXPECT_EQ(late->load(), a + 1);
+        EXPECT_FALSE(pass.isDone());
+        EXPECT_EQ(source->opens, 1u);
+        ASSERT_TRUE(pass.finish()) << "the pass did not end";
+
+        loader->launchPrepare(nullptr, block);
+        ASSERT_EQ(hipDeviceSynchronize(), hipSuccess);
+        EXPECT_TRUE(residentFlag(block, a));
+        EXPECT_EQ(residentFlag(block, late->load()), heldInTheCopy);
+        if (!heldInTheCopy) {
+            request(*loader, {late->load()}, 1, block);
+            EXPECT_TRUE(residentFlag(block, late->load()));
+        }
+        EXPECT_EQ(arrayOf(block, a), arrayOf(block, late->load()));
+        EXPECT_EQ(source->reads, 1u);
+        EXPECT_EQ(loader->getStatistics().residentTextureBytes, 16u);
+    }
+}
+
+// 4096 ids of one image, the number that Arnold permits, with the 4 address modes and the 2 filters in turn. A
+// request for one id: one read of each level, 4096 texture objects on one array, 4096 resident ids, and the
+// bytes of the image one time. The call 4097 of createTexture() throws. An unload of one id destroys the 4096
+// objects and frees the array one time.
+TEST_F(RegistrationErrors, FourThousandIdsOfOneImageBecomeResidentInOnePass) {
+    constexpr uint32_t Count = 4096;
+    const hipTextureAddressMode modes[] = {hipAddressModeWrap, hipAddressModeClamp, hipAddressModeMirror, hipAddressModeBorder};
+    ScopedFaults faults;
+    DemandTextureLoader loader(smallOptions(Count));
+    auto source = sourceWithLevels(true);
+    const auto descriptorOf = [&](uint32_t id) {
+        TextureDescriptor desc;
+        desc.addressMode[0] = desc.addressMode[1] = modes[id % 4];
+        desc.filterMode = (id / 4) % 2 ? hipFilterModeLinear : hipFilterModePoint;
+        return desc;
+    };
+    for (uint32_t id = 0; id < Count; ++id)
+        ASSERT_EQ(loader.createTexture(source, descriptorOf(id)), id);
+    EXPECT_THROW(loader.createTexture(source, TextureDescriptor{}), std::runtime_error) << "the call 4097";
+    EXPECT_EQ(source->opens, 1u);
+
+    DeviceContextBlock block;
+    ASSERT_NO_FATAL_FAILURE(recordRequests(loader, {Count - 1}, block));
+    const auto start = std::chrono::steady_clock::now();
+    const Ticket ticket = loader.processRequests(nullptr, block);
+    const double seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+    EXPECT_EQ(ticket.numTasksTotal(), 1);
+    loader.launchPrepare(nullptr, block);
+    ASSERT_EQ(hipDeviceSynchronize(), hipSuccess);
+    std::cout << "4096 ids of one image: the pass took " << seconds << " s\n";
+    EXPECT_EQ(source->reads, 2u) << "one read of each of the two levels";
+    EXPECT_EQ(recordsOf(*faults.state, HipOperation::CreateSampler), size_t(Count));
+    EXPECT_EQ(recordsOf(*faults.state, HipOperation::AllocateMipmapped), 1u) << "one array for the 4096 ids";
+    Statistics stats = loader.getStatistics();
+    EXPECT_EQ(stats.numTextures, size_t(Count));
+    EXPECT_EQ(stats.numImageSources, 1u);
+    EXPECT_EQ(stats.numResidentTextures, size_t(Count));
+    EXPECT_EQ(stats.residentTextureBytes, 20u);
+    // 64 of the ids, with the first and the last: each has its object on the one array, with its modes.
+    const void* array = arrayOf(block, 0);
+    for (uint32_t k = 0; k < 64; ++k) {
+        const uint32_t id = k == 63 ? Count - 1 : k * 65;
+        SCOPED_TRACE(id);
+        EXPECT_TRUE(residentFlag(block, id));
+        EXPECT_EQ(arrayOf(block, id), array);
+        const hipTextureDesc desc = objectDescOf(block, id);
+        EXPECT_EQ(desc.addressMode[0], modes[id % 4]);
+        EXPECT_EQ(desc.filterMode, descriptorOf(id).filterMode);
+        EXPECT_EQ(samplerRecord(block, id).texture, (TextureObject)textureObject(block, id));
+    }
+
+    loader.unloadTexture(17);
+    EXPECT_EQ(recordsOf(*faults.state, HipOperation::DestroySampler), size_t(Count));
+    EXPECT_EQ(recordsOf(*faults.state, HipOperation::FreeMipmapped), 1u) << "one free of the array";
+    stats = loader.getStatistics();
+    EXPECT_EQ(stats.numResidentTextures, 0u);
+    EXPECT_EQ(stats.residentTextureBytes, 0u);
+}
+
+// The device memory of a loader with two ids of one image is that of a loader with one id of that image, with a
+// tolerance of 1 MiB. The image has 2048 x 2048 texels of 4 bytes: a second pixel memory takes 16 MiB.
+TEST_F(RegistrationErrors, TwoIdsOfOneImageTakeTheDeviceMemoryOfOne) {
+    const auto taken = [&](int ids) {
+        size_t before = 0, after = 0, total = 0;
+        EXPECT_EQ(hipDeviceSynchronize(), hipSuccess);
+        EXPECT_EQ(hipMemGetInfo(&before, &total), hipSuccess);
+        DemandTextureLoader loader(smallOptions(4));
+        auto source = std::make_shared<TypedImageSource>();
+        source->info.width = source->info.height = 2048;
+        source->info.numChannels = 4;
+        source->info.numMipLevels = 1;
+        source->info.format = HIP_AD_FORMAT_UNSIGNED_INT8;
+        source->info.isValid = true;
+        source->pixels.assign(size_t(2048) * 2048 * 4, 99);
+        std::vector<uint32_t> requested;
+        for (int i = 0; i < ids; ++i)
+            requested.push_back(loader.createTexture(source, singleLevel()));
+        request(loader, requested, requested.size());
+        EXPECT_EQ(loader.getStatistics().residentTextureBytes, size_t(2048) * 2048 * 4);
+        EXPECT_EQ(hipDeviceSynchronize(), hipSuccess);
+        EXPECT_EQ(hipMemGetInfo(&after, &total), hipSuccess);
+        return before > after ? before - after : size_t(0);
+    };
+    const size_t one = taken(1), two = taken(2);
+    std::cout << "the device memory of a loader with one id: " << one << " bytes, with two ids of the image: " << two << " bytes\n";
+    EXPECT_GE(one, size_t(2048) * 2048 * 4) << "hipMemGetInfo() does not show the pixel memory";
+    EXPECT_LT(two > one ? two - one : one - two, size_t(1024) * 1024);
 }
 } // namespace
 } // namespace test
