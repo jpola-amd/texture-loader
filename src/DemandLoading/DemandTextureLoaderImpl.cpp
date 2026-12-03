@@ -986,7 +986,7 @@ size_t DemandTextureLoaderImpl::loadImage(ImageRecord& info, const std::vector<u
         info.primaryHipError = hipSuccess;
         info.cleanupHipError = hipSuccess;
         lock.unlock();
-        pixels = loadPixels(info, requested, where);
+        pixels = loadPixels(info, where);
         lock.lock();
         // The ids of this moment: a texture that was registered during the read is in the list.
         work = idsWithNoObject();
@@ -999,7 +999,10 @@ size_t DemandTextureLoaderImpl::loadImage(ImageRecord& info, const std::vector<u
     makeObjects(info, work);
     lock.lock();
 
-    // Publish results under lock
+    // Publish results under lock. For a read that failed, the image record has the reason before
+    // the ids are published: an id that gets its object on the texel of zero gets its line then.
+    if (firstPublication)
+        info.readFailure = pixels.readFailure;
     size_t published = 0;
     for (const ObjectWork& item : work) {
         if (item.error != hipSuccess)
@@ -1022,7 +1025,6 @@ size_t DemandTextureLoaderImpl::loadImage(ImageRecord& info, const std::vector<u
         // Keep the source channel count: cachedData still holds that native layout
         // and must be decoded with the same stride after unload or eviction.
         info.loaded = true;
-        info.readFailure = pixels.readFailure;
         info.memoryUsage = pixels.bytes;
         info.loadedFrame = currentFrame_;  // Track when loaded for thrashing prevention
         totalMemoryUsage_ += info.memoryUsage;
@@ -1035,6 +1037,7 @@ size_t DemandTextureLoaderImpl::loadImage(ImageRecord& info, const std::vector<u
         // What the cleanup cannot free stays in the image record, and the next load frees it
         // first. That holds for the texel of zero too.
         cleaned = freePixelMemory(info);
+        info.readFailure.clear();
     }
     if (published != 0)
         info.lastUsedFrame = currentFrame_;
@@ -1106,19 +1109,31 @@ void DemandTextureLoaderImpl::publishTextureLocked(uint32_t texId, hipTextureObj
     markTextureDirtyLocked(texId);
     markResidentWordDirtyLocked(wordIdx);
     texture.resident.store(true, std::memory_order_release);
+    // The pixel memory is the texel of zero of a read that failed: the id reads as zero.
+    if (!texture.image->readFailure.empty())
+        reportFailedReadLocked(texId, texture.image->readFailure);
+}
+
+// Logs that a texture reads as zero after a read of its image that failed: one line for each
+// texture, for the life of the loader. Under the lock of the loader.
+void DemandTextureLoaderImpl::reportFailedReadLocked(uint32_t texId, const std::string& readFailure) {
+    TextureMetadata& texture = textures_[texId];
+    if (texture.readFailureReported)
+        return;
+    texture.readFailureReported = true;
+    logMessage(LogLevel::Warn, "hardware loader: texture %u: the image could not be read and reads as zero: %s",
+               texId, readFailure.c_str());
 }
 
 // Reads the image and makes its pixel memory on the device: the array, with each level. The
 // caller holds the claim of the image and not the lock of the loader. The function writes the
 // pixel memory into the image record and returns what the publication needs. It publishes nothing.
 // A read of the image that fails gives one texel of zero in place of the image: the function
-// counts the failed read and logs it one time for a texture that the pass requested.
+// counts the failed read and logs it one time for each texture of the image.
 // Throws std::runtime_error for a HIP error, also for a HIP error of the texel of zero. The image
 // then holds no device memory that the loader does not know.
 // Throws std::bad_alloc for an allocation of the loader that fails. That is no failed read.
-DemandTextureLoaderImpl::PixelLoad DemandTextureLoaderImpl::loadPixels(ImageRecord& info,
-                                                                       const std::vector<uint32_t>& requested,
-                                                                       const std::string& where) {
+DemandTextureLoaderImpl::PixelLoad DemandTextureLoaderImpl::loadPixels(ImageRecord& info, const std::string& where) {
     // Gather data under lock
     std::unique_lock<std::mutex> lock(mutex_);
     const bool hostSrgb = info.hostSrgb;
@@ -1358,15 +1373,11 @@ DemandTextureLoaderImpl::PixelLoad DemandTextureLoaderImpl::loadPixels(ImageReco
         // of such a call then does not hide the read that failed. The count is 1 for each load.
         // The log has one line for each texture, for the life of the loader.
         failedReads_.fetch_add(1, std::memory_order_acq_rel);
+        // Each id of the image that is registered at this moment gets its line: each of them
+        // reads zero. An id that is registered later gets its line with its object.
         lock.lock();
-        for (uint32_t texId : requested) {
-            TextureMetadata& texture = textures_[texId];
-            if (texture.readFailureReported)
-                continue;
-            texture.readFailureReported = true;
-            logMessage(LogLevel::Warn, "hardware loader: texture %u: the image could not be read and reads as zero: %s",
-                       texId, readFailure.c_str());
-        }
+        for (uint32_t texId : info.ids)
+            reportFailedReadLocked(texId, readFailure);
         lock.unlock();
         // The levels that the load copied before a level failed. The whole texture is zero, so
         // the load frees them. A HIP error of that free is a HIP error of the load.

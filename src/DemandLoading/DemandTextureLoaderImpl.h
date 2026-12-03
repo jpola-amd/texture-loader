@@ -315,10 +315,10 @@ private:
 
     // Core loading/unloading. The work is on an image record: see Internal/TextureMetadata.h.
     size_t loadImage(internal::ImageRecord& image, const std::vector<uint32_t>& requested);
-    PixelLoad loadPixels(internal::ImageRecord& image, const std::vector<uint32_t>& requested,
-                         const std::string& where);
+    PixelLoad loadPixels(internal::ImageRecord& image, const std::string& where);
     void makeObjects(const internal::ImageRecord& image, std::vector<ObjectWork>& work);
     void publishTextureLocked(uint32_t texId, hipTextureObject_t object);
+    void reportFailedReadLocked(uint32_t texId, const std::string& readFailure);
     bool freeImage(internal::ImageRecord& image, bool report = true);
     void unloadImageLocked(internal::ImageRecord& image);
     bool freePixelMemory(internal::ImageRecord& image);

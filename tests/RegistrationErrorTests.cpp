@@ -563,7 +563,12 @@ TEST_F(RegistrationErrors, LazyFilenameFailureIsNotRegistrationFailure) {
     const uint32_t second = hardwareImpl(loader)->createTexture("registration-deliberately-missing-file.exr");
     EXPECT_EQ(second, 1u);
     DeviceContextBlock block;
+    LoaderLogCapture logOfTheSecond(LogLevel::Warn);
     request(loader, {second}, 1, block);
+    const std::string textOfTheSecond = logOfTheSecond.stop();
+    // The log gets the line of the new id, when it gets its object on the texel of zero.
+    EXPECT_EQ(countLines(textOfTheSecond, "texture 1: the image could not be read and reads as zero"), 1u) << textOfTheSecond;
+    EXPECT_EQ(countLines(textOfTheSecond, "reads as zero"), 1u) << textOfTheSecond;
     ASSERT_NO_FATAL_FAILURE(expectTextureOfZeros(block, id));
     ASSERT_NO_FATAL_FAILURE(expectTextureOfZeros(block, second));
     const Statistics after = loader.getStatistics();
@@ -3502,6 +3507,90 @@ TEST_F(RegistrationErrors, AnImageThatThePassNamesIsNoVictim) {
     EXPECT_EQ(recordsOf(*faults.state, HipOperation::FreeArray), 0u);
     EXPECT_EQ(arrayOf(block, a), arrayOf(block, b));
     EXPECT_EQ(loader.getStatistics().numResidentTextures, 3u);
+}
+
+// A read that fails for an image with two ids, for each kind of a failed read. A request for one id: one read,
+// one texel of zero for the image, and both ids are resident and read zero. numFailedReads counts 1 for the
+// load, and the log has one line for each id, with the reason. A second pass loads nothing.
+TEST_F(RegistrationErrors, AReadThatFailsForASharedImageMakesEachIdZero) {
+    using Failure = RegistrationSource::Failure;
+    for (Failure failure : {Failure::ReturnsFalse, Failure::ThrowsRuntimeError, Failure::ThrowsBadAlloc, Failure::ThrowsInt}) {
+        SCOPED_TRACE(static_cast<int>(failure));
+        DemandTextureLoader loader(smallOptions(4));
+        auto source = std::make_shared<RegistrationSource>();
+        source->failRead = true;
+        source->failure = failure;
+        TextureDescriptor clamp = singleLevel();
+        clamp.addressMode[0] = clamp.addressMode[1] = hipAddressModeClamp;
+        const uint32_t a = loader.createTexture(source, singleLevel());
+        const uint32_t b = loader.createTexture(source, clamp);
+        DeviceContextBlock block;
+        LoaderLogCapture log(LogLevel::Warn);
+        request(loader, {a}, 2, block);
+        request(loader, {a, b}, 0, block);
+        const std::string text = log.stop();
+        ASSERT_NO_FATAL_FAILURE(expectTextureOfZeros(block, a));
+        ASSERT_NO_FATAL_FAILURE(expectTextureOfZeros(block, b));
+        EXPECT_EQ(arrayOf(block, a), arrayOf(block, b));
+        EXPECT_EQ(samplerRecord(block, b).desc.wrapMode0, static_cast<unsigned int>(hipAddressModeClamp));
+        EXPECT_EQ(source->reads, 1u);
+        const Statistics stats = loader.getStatistics();
+        EXPECT_EQ(stats.numFailedReads, 1u) << "one load, one read";
+        EXPECT_EQ(stats.numResidentTextures, 2u);
+        EXPECT_EQ(stats.residentTextureBytes, 4u);
+        EXPECT_EQ(stats.numFailedRequests, 0u);
+        EXPECT_EQ(countLines(text, zeroLine(a)), 1u) << text;
+        EXPECT_EQ(countLines(text, zeroLine(b)), 1u) << "the id that the pass did not request has no line: " << text;
+        EXPECT_EQ(countLines(text, "reads as zero"), 2u) << text;
+    }
+}
+
+// The log line of a failed read comes one time for each id. An id that is registered after the failure gets its
+// line when it gets its object on the texel of zero. A second failed load counts again and writes no line. An
+// id that is registered after a load that passed gets no line.
+TEST_F(RegistrationErrors, AnIdAfterAFailedReadGetsItsLineWithItsObject) {
+    DemandTextureLoader loader(smallOptions(8));
+    auto source = std::make_shared<RegistrationSource>();
+    source->failRead = true;
+    const uint32_t a = loader.createTexture(source, singleLevel());
+    const uint32_t b = loader.createTexture(source, singleLevel());
+    DeviceContextBlock block;
+    const auto lines = [&](const std::vector<uint32_t>& ids, size_t loaded) {
+        LoaderLogCapture log(LogLevel::Warn);
+        request(loader, ids, loaded, block);
+        return log.stop();
+    };
+    // The first load of the image, and its read fails.
+    std::string text = lines({a}, 2);
+    EXPECT_EQ(countLines(text, zeroLine(a)), 1u) << text;
+    EXPECT_EQ(countLines(text, zeroLine(b)), 1u) << text;
+    EXPECT_EQ(loader.getStatistics().numFailedReads, 1u);
+    // An id C is registered, and a launch samples it.
+    const uint32_t c = loader.createTexture(source, singleLevel());
+    text = lines({c}, 1);
+    EXPECT_EQ(countLines(text, zeroLine(c)), 1u) << text;
+    EXPECT_EQ(countLines(text, "reads as zero"), 1u) << text;
+    EXPECT_EQ(loader.getStatistics().numFailedReads, 1u);
+    ASSERT_NO_FATAL_FAILURE(expectTextureOfZeros(block, c));
+    // unloadTexture( A ), then a load whose read fails again.
+    loader.unloadTexture(a);
+    text = lines({b}, 3);
+    EXPECT_EQ(countLines(text, "reads as zero"), 0u) << text;
+    EXPECT_EQ(loader.getStatistics().numFailedReads, 2u);
+    // unloadTexture( A ), then a load whose read passes.
+    source->failRead = false;
+    loader.unloadTexture(a);
+    text = lines({a}, 3);
+    EXPECT_EQ(countLines(text, "reads as zero"), 0u) << text;
+    EXPECT_EQ(loader.getStatistics().numFailedReads, 2u);
+    for (uint32_t id : {a, b, c})
+        ASSERT_NO_FATAL_FAILURE(expectTexelsOfTheSource(block, id));
+    // An id D is registered after that load, and a launch samples it.
+    const uint32_t d = loader.createTexture(source, singleLevel());
+    text = lines({d}, 1);
+    EXPECT_EQ(countLines(text, "reads as zero"), 0u) << text;
+    ASSERT_NO_FATAL_FAILURE(expectTexelsOfTheSource(block, d));
+    EXPECT_EQ(loader.getStatistics().numFailedReads, 2u);
 }
 } // namespace
 } // namespace test
