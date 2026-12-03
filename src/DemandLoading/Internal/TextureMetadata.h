@@ -74,6 +74,9 @@ struct ImageRecord {
 
     // The claim: one thread works on this image. Atomic, for the double-checked claim of a load.
     std::atomic<bool> loading{false};
+    // An unload came while the claim was set. The thread that holds the claim does it at the end
+    // of its work.
+    bool unloadPending = false;
 
     hipError_t primaryHipError = hipSuccess;
     hipError_t cleanupHipError = hipSuccess;

@@ -915,21 +915,29 @@ size_t DemandTextureLoaderImpl::loadImage(ImageRecord& info, const std::vector<u
 
     // We now own the claim: this thread is the one writer of the pixel memory and of the objects
     // of the image. The guard gives the claim back under the lock of the loader, when the
-    // function returns or throws. The lock is declared before the guard, so it is released after.
+    // function returns or throws. Before that it does an unload that came while the claim was
+    // set: unloadTexture() made no HIP call for it. So no other thread frees a handle that this
+    // function uses, and the unload is done at the end of this work.
+    // The lock is declared before the guard, so it is released after.
     std::unique_lock<std::mutex> lock(mutex_, std::defer_lock);
     struct LoadingClaim {
+        DemandTextureLoaderImpl& self;
         ImageRecord& image;
         std::unique_lock<std::mutex>& lock;
         ~LoadingClaim() {
             try {
                 if (!lock.owns_lock())
                     lock.lock();
+                if (image.unloadPending) {
+                    image.unloadPending = false;
+                    self.freeImage(image);
+                }
             } catch (...) {
-                // The lock failed. The claim goes back with no lock.
+                // The lock failed, or a hook of a test threw. The claim goes back.
             }
             image.loading.store(false, std::memory_order_release);
         }
-    } claim{info, lock};
+    } claim{*this, info, lock};
 
     lock.lock();
     const auto anyId = [&](auto&& condition) {
@@ -1576,7 +1584,8 @@ void DemandTextureLoaderImpl::evictIfNeeded(size_t requiredMemory) {
     // Lower priority value = evicted first, then by oldest last-used frame
     std::vector<std::tuple<int, uint32_t, uint32_t, ImageRecord*>> evictionList;
     for (const auto& image : images_) {
-        if (!image->loaded || image->ids.empty()) {
+        // An image that a thread works on now is no victim.
+        if (!image->loaded || image->ids.empty() || image->loading.load(std::memory_order_acquire)) {
             continue;
         }
         // The priority of an image is the strongest priority of its ids: KeepResident, then High,
@@ -1652,7 +1661,22 @@ void DemandTextureLoaderImpl::unloadTexture(uint32_t texId) {
         unknownUnloadIdReported_ = true;
         return;
     }
-    freeImage(*textures_[texId].image);
+    unloadImageLocked(*textures_[texId].image);
+}
+
+// The unload of an image, under the lock of the loader. While a thread works on the image in a
+// request pass, the call frees nothing and makes no HIP call: that thread does the unload at the
+// end of its work, under this lock. In each other case the call frees the image now.
+// The two orders of an unload and a work on the image: the claim is set before the unload reads
+// it, and the unload waits for the end of the work. Or the unload reads a free claim and frees:
+// a thread that claims after that waits for this lock at its first step, and then finds no pixel
+// memory. In no order two threads use one handle.
+void DemandTextureLoaderImpl::unloadImageLocked(ImageRecord& image) {
+    if (image.loading.load(std::memory_order_acquire)) {
+        image.unloadPending = true;
+        return;
+    }
+    freeImage(image);
 }
 
 void DemandTextureLoaderImpl::unloadAll() {
@@ -1661,7 +1685,7 @@ void DemandTextureLoaderImpl::unloadAll() {
         return;
     std::lock_guard<std::mutex> lock(mutex_);
     for (const auto& image : images_) {
-        freeImage(*image);
+        unloadImageLocked(*image);
     }
 }
 // -----------------------------------------------------------------------------

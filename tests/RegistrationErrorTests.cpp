@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #include "TestUtils.h"
 #include "TextureSamplingHarness.h"
+#include "TicketTestUtils.h"
 #include <DemandLoading/Internal/HipCalls.h>
 #include <ImageSource/ImageSource.h>
 #include <ImageSource/TextureInfo.h>
@@ -2459,6 +2460,103 @@ TEST_F(RegistrationErrors, ACreateTextureWhoseAllocationFailsRegistersNothing) {
     // A new file name: the same steps, with the entry of the map of the file names.
     EXPECT_EQ(registrationThrowsAtEachStep(RegistrationKind::FileName, HipOperation::HardwareRegistration), 3u);
     EXPECT_EQ(registrationThrowsAtEachStep(RegistrationKind::FileName, HipOperation::FilenameMap), 1u);
+}
+
+// The index of the first record of the hook for an operation, at or after `from`. SIZE_MAX for none.
+size_t firstRecordOf(const HipFaultState& state, HipOperation operation, size_t from = 0) {
+    const auto records = state.records();
+    for (size_t i = from; i < records.size(); ++i) {
+        if (records[i].operation == operation)
+            return i;
+    }
+    return SIZE_MAX;
+}
+
+// A request pass on a thread of its own that the hook of the library holds before a HIP call: the call number
+// `invocation` of the kind `operation`, counted from the start of the pass. No lock of the loader is held at
+// the calls that these tests name. The thread owns what it uses: the loader and the hold point are shared.
+// The destructor lets the thread go, so a test that ends early leaves no thread at the hold.
+class HeldPass {
+public:
+    HeldPass(const std::shared_ptr<DemandTextureLoader>& loader, const std::shared_ptr<HipFaultState>& state,
+             const DeviceContextBlock& block, HipOperation operation, size_t invocation = 1)
+        : state_(state) {
+        const auto hold = hold_;
+        const auto count = std::make_shared<std::atomic<size_t>>(0);
+        state_->setBeforeCall([hold, count, operation, invocation](HipOperation called) {
+            if (called == operation && count->fetch_add(1) + 1 == invocation)
+                hold->hold();
+        });
+        pass_ = std::make_unique<DetachedCall>([loader, block] { loader->processRequests(nullptr, block); });
+    }
+    ~HeldPass() {
+        hold_->release();
+        // A pass that does not return is still inside the loader. The thread holds the loader alive.
+        pass_->finished();
+        state_->setBeforeCall(nullptr);
+    }
+    // True when the pass came to the hold.
+    bool reached() { return hold_->reached(); }
+    bool isDone() const { return pass_->isDone(); }
+    // Lets the pass go and waits for its end. False when it did not return or threw.
+    bool finish() {
+        hold_->release();
+        const bool finished = pass_->finished();
+        state_->setBeforeCall(nullptr);
+        return finished;
+    }
+
+private:
+    std::shared_ptr<HipFaultState> state_;
+    std::shared_ptr<HoldPoint> hold_ = std::make_shared<HoldPoint>();
+    std::unique_ptr<DetachedCall> pass_;
+};
+
+// An unload of a texture while another thread loads its image. The pass is held before the copy of the
+// pixels. unloadTexture() returns with no HIP call: it frees no handle that the load uses. The load does the
+// unload at its end: after the pass the texture is not resident, the loader holds no bytes, and the free of
+// the array is after the copy. The next request loads the image again.
+TEST_F(RegistrationErrors, AnUnloadDuringALoadIsDoneAtTheEndOfTheLoad) {
+    ScopedFaults faults;
+    const auto loader = std::make_shared<DemandTextureLoader>(smallOptions(4));
+    auto source = std::make_shared<RegistrationSource>();
+    const uint32_t id = loader->createTexture(source, singleLevel());
+    DeviceContextBlock block;
+    ASSERT_NO_FATAL_FAILURE(recordRequests(*loader, {id}, block));
+    ASSERT_EQ(hipDeviceSynchronize(), hipSuccess);
+
+    HeldPass pass(loader, faults.state, block, HipOperation::Upload);
+    ASSERT_TRUE(pass.reached()) << "the pass did not come to the copy of the pixels";
+    const size_t hipCalls = faults.state->hipCallCount();
+    DetachedCall unload([loader, id] { loader->unloadTexture(id); });
+    ASSERT_TRUE(unload.finished()) << "unloadTexture() waits for the load of the image";
+    EXPECT_EQ(faults.state->hipCallCount(), hipCalls) << "unloadTexture() made a HIP call while a thread loads the image";
+    EXPECT_FALSE(pass.isDone());
+    EXPECT_EQ(firstRecordOf(*faults.state, HipOperation::FreeArray), SIZE_MAX);
+
+    ASSERT_TRUE(pass.finish()) << "the pass did not end";
+    Statistics stats = loader->getStatistics();
+    EXPECT_EQ(stats.numResidentTextures, 0u) << "the unload was lost";
+    EXPECT_EQ(stats.residentTextureBytes, 0u);
+    // The load ended its work, and then freed what it made: the object first, and then the array.
+    const size_t copy = firstRecordOf(*faults.state, HipOperation::Upload);
+    const size_t object = firstRecordOf(*faults.state, HipOperation::CreateSampler);
+    const size_t destroyed = firstRecordOf(*faults.state, HipOperation::DestroySampler);
+    const size_t freed = firstRecordOf(*faults.state, HipOperation::FreeArray);
+    ASSERT_NE(freed, SIZE_MAX) << "the pass did not free the array";
+    EXPECT_LT(copy, object);
+    EXPECT_LT(object, destroyed);
+    EXPECT_LT(destroyed, freed);
+    loader->launchPrepare(nullptr, block);
+    ASSERT_EQ(hipDeviceSynchronize(), hipSuccess);
+    EXPECT_FALSE(residentFlag(block, id));
+    EXPECT_EQ(textureObject(block, id), hipTextureObject_t{});
+
+    // The next request loads the image again.
+    request(*loader, {id}, 1, block);
+    ASSERT_NO_FATAL_FAILURE(expectTexelsOfTheSource(block, id));
+    EXPECT_EQ(source->reads, 2u);
+    EXPECT_EQ(loader->getStatistics().residentTextureBytes, 16u);
 }
 } // namespace
 } // namespace test

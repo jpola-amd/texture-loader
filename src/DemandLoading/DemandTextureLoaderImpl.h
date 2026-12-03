@@ -128,6 +128,9 @@ public:
 
     /// Frees the device memory of one texture, in the call. The texture stays registered and
     /// keeps its id. A launch that samples it requests it again.
+    /// While another thread loads the texture in a request pass, the call frees nothing and makes
+    /// no HIP call: that thread frees the memory at the end of its load, before its
+    /// processRequests() returns.
     /// That holds for a texture that reads as zero after a read that failed: the call frees its
     /// texel, and the next request reads the image again. The eviction takes such a texture as
     /// each other texture, with the same result.
@@ -276,6 +279,7 @@ private:
     void makeObjects(const internal::ImageRecord& image, std::vector<ObjectWork>& work);
     void publishTextureLocked(uint32_t texId, hipTextureObject_t object);
     bool freeImage(internal::ImageRecord& image, bool report = true);
+    void unloadImageLocked(internal::ImageRecord& image);
     bool freePixelMemory(internal::ImageRecord& image);
     void evictIfNeeded(size_t requiredMemory);
     void reportLoadFailureOnce(uint32_t texId, const char* message) noexcept;

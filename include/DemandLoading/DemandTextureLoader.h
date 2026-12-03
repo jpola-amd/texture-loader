@@ -409,7 +409,8 @@ class DemandTextureLoader
     /// Frees the memory of one texture: the pixels (hardware textures), or the tiles and the mip
     /// tail (VMM). The memory is free at the latest after the next launchPrepare(). The texture
     /// stays registered and keeps its id. A launch that samples it requests it again.
-    /// Hardware textures: the call frees the memory, with HIP calls. A texture that reads as
+    /// Hardware textures: the call frees the memory, with HIP calls. While another thread loads
+    /// the image in a request pass, the free waits for the end of that load. A texture that reads as
     /// zero after a read that failed is freed too, and the next request reads its image again.
     /// VMM: the call makes no HIP call. The next launchPrepare() clears the residence on the
     /// device and frees the memory. While a ticket is not complete, the unload waits for a later
