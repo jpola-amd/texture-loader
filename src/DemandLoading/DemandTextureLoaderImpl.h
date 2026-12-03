@@ -17,7 +17,9 @@
 #include <hip/hip_runtime.h>
 
 #include <atomic>
+#include <memory>
 #include <mutex>
+#include <string>
 #include <unordered_map>
 #include <vector>
 
@@ -207,9 +209,8 @@ private:
     void initialize();
     void releaseResources() noexcept;
     void requireFreeId() const;
-    uint32_t commitRegistration(internal::TextureMetadata&& info,
+    uint32_t commitRegistration(std::unique_ptr<internal::ImageRecord> image, const TextureDescriptor& desc,
                                 unsigned long long contentHash = 0);
-    bool cleanupTextureResources(internal::TextureMetadata& info);
 
     // Dirty tracking helpers (require mutex_ held)
     void markAllDirty();
@@ -217,9 +218,37 @@ private:
     void markTextureDirtyLocked(uint32_t texId);
     void markResidentWordDirtyLocked(uint32_t wordIdx);
 
-    // Core loading/unloading
-    bool loadTexture(uint32_t texId);
-    bool destroyTexture(uint32_t texId, bool report = true);
+    // One id of an image that gets its texture object in a work on the image.
+    struct ObjectWork {
+        uint32_t id = 0;
+        TextureDescriptor desc{};
+        // A request of the pass names this id.
+        bool requested = false;
+        // The object that HIP made, or the HIP error.
+        hipTextureObject_t object = 0;
+        hipError_t error = hipSuccess;
+    };
+    // What a load of the pixels of an image gives to the step that publishes them.
+    struct PixelLoad {
+        // The bytes of the pixel memory.
+        size_t bytes = 0;
+        // The size and the bytes for each pixel of the image that was read.
+        unsigned int width = 0;
+        unsigned int height = 0;
+        unsigned int uploadBytesPerPixel = 4;
+        // The read failed, and why: the pixel memory is then the texel of zero.
+        bool readFailed = false;
+        std::string readFailure;
+    };
+
+    // Core loading/unloading. The work is on an image record: see Internal/TextureMetadata.h.
+    size_t loadImage(internal::ImageRecord& image, const std::vector<uint32_t>& requested);
+    PixelLoad loadPixels(internal::ImageRecord& image, const std::vector<uint32_t>& requested,
+                         const std::string& where);
+    void makeObjects(const internal::ImageRecord& image, std::vector<ObjectWork>& work);
+    void publishTextureLocked(uint32_t texId, hipTextureObject_t object);
+    bool freeImage(internal::ImageRecord& image, bool report = true);
+    bool freePixelMemory(internal::ImageRecord& image);
     void evictIfNeeded(size_t requiredMemory);
     void reportLoadFailureOnce(uint32_t texId, const char* message) noexcept;
     void reportLoadFailureLocked(uint32_t texId, const char* message);
@@ -265,8 +294,11 @@ private:
     size_t dirtyTextureBegin_ = std::numeric_limits<size_t>::max();
     size_t dirtyTextureEnd_ = 0;
 
-    // Texture storage
+    // Texture storage. textures_ has one record for each id below Options::maxTextures, from the
+    // creation of the loader: a record has an address that does not change. images_ has the
+    // image records in the order of their creation (requires mutex_).
     std::vector<internal::TextureMetadata> textures_;
+    std::vector<std::unique_ptr<internal::ImageRecord>> images_;
     uint32_t nextTextureId_ = 0;
     uint32_t currentFrame_ = 0;
     size_t totalMemoryUsage_ = 0;
