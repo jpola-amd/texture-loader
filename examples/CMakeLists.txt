@@ -7,6 +7,18 @@ if(NOT DEFINED CMAKE_RUNTIME_OUTPUT_DIRECTORY)
     set(CMAKE_RUNTIME_OUTPUT_DIRECTORY "${PROJECT_BINARY_DIR}")
 endif()
 
+# The device headers that the kernels of the examples with hardware textures include. A kernel is
+# compiled again when one of them changes.
+set(HARDWARE_DEVICE_DEPS
+    ${PROJECT_SOURCE_DIR}/include/DemandLoading/DeviceContextBlock.h
+    ${PROJECT_SOURCE_DIR}/include/DemandLoading/DeviceContext.h
+    ${PROJECT_SOURCE_DIR}/include/DemandLoading/TextureSampler.h
+    ${PROJECT_SOURCE_DIR}/include/DemandLoading/TextureSampling.h
+    ${PROJECT_SOURCE_DIR}/include/DemandLoading/CubicFilter.h
+    ${PROJECT_SOURCE_DIR}/include/DemandLoading/LinearMipFootprint.h
+    ${PROJECT_SOURCE_DIR}/include/ShaderUtil/TextureUtil.h
+)
+
 # Compile HIP kernels to code objects.
 hip_add_executable(
     TARGET render_kernel
@@ -14,6 +26,7 @@ hip_add_executable(
     ARCHITECTURES ${HIP_ARCHITECTURES}
     OPTIONS -O3 --std=c++17 -DHIP_ENABLE_WARP_SYNC_BUILTINS
     INCLUDES ${PROJECT_SOURCE_DIR}/include
+    DEPENDS ${HARDWARE_DEVICE_DEPS}
 )
 
 hip_add_executable(
@@ -22,6 +35,7 @@ hip_add_executable(
     ARCHITECTURES ${HIP_ARCHITECTURES}
     OPTIONS -O3 --std=c++17 -DHIP_ENABLE_WARP_SYNC_BUILTINS
     INCLUDES ${PROJECT_SOURCE_DIR}/include
+    DEPENDS ${HARDWARE_DEVICE_DEPS}
 )
 
 hip_add_executable(
@@ -30,6 +44,7 @@ hip_add_executable(
     ARCHITECTURES ${HIP_ARCHITECTURES}
     OPTIONS -O3 --std=c++17 -DHIP_ENABLE_WARP_SYNC_BUILTINS
     INCLUDES ${PROJECT_SOURCE_DIR}/include
+    DEPENDS ${HARDWARE_DEVICE_DEPS}
 )
 
 hip_add_executable(
@@ -38,14 +53,7 @@ hip_add_executable(
     ARCHITECTURES ${HIP_ARCHITECTURES}
     OPTIONS -O3 --std=c++17 -DHIP_ENABLE_WARP_SYNC_BUILTINS
     INCLUDES ${PROJECT_SOURCE_DIR}/include
-)
-
-hip_add_executable(
-    TARGET streaming_scene_kernel
-    SOURCES streaming_scene_kernel.hip
-    ARCHITECTURES ${HIP_ARCHITECTURES}
-    OPTIONS -O3 --std=c++17 -DHIP_ENABLE_WARP_SYNC_BUILTINS
-    INCLUDES ${PROJECT_SOURCE_DIR}/include
+    DEPENDS ${HARDWARE_DEVICE_DEPS}
 )
 
 hip_add_executable(
@@ -54,6 +62,7 @@ hip_add_executable(
     ARCHITECTURES ${HIP_ARCHITECTURES}
     OPTIONS -O3 --std=c++17 -DHIP_ENABLE_WARP_SYNC_BUILTINS
     INCLUDES ${PROJECT_SOURCE_DIR}/include
+    DEPENDS ${HARDWARE_DEVICE_DEPS}
 )
 
 # Example applications (host code only).
@@ -61,8 +70,6 @@ add_executable(texture_loader_example simple_render.cpp)
 add_executable(tiled_render_example tiled_render.cpp)
 add_executable(mega_texture_example mega_texture_render.cpp)
 add_executable(atlas_render_example atlas_render.cpp)
-add_executable(async_vs_sync_example async_vs_sync.cpp)
-add_executable(streaming_scene_example streaming_scene.cpp)
 add_executable(path_tracing_example path_tracing.cpp)
 
 target_include_directories(texture_loader_example
@@ -89,18 +96,6 @@ target_include_directories(atlas_render_example
         ${STB_INCLUDE_DIR}
 )
 
-target_include_directories(async_vs_sync_example
-    PRIVATE
-        ${PROJECT_SOURCE_DIR}/include
-        ${STB_INCLUDE_DIR}
-)
-
-target_include_directories(streaming_scene_example
-    PRIVATE
-        ${PROJECT_SOURCE_DIR}/include
-        ${STB_INCLUDE_DIR}
-)
-
 target_include_directories(path_tracing_example
     PRIVATE
         ${PROJECT_SOURCE_DIR}/include
@@ -118,12 +113,6 @@ target_compile_definitions(mega_texture_example PRIVATE __HIP_PLATFORM_AMD__)
 
 target_link_libraries(atlas_render_example PRIVATE hip_demand_texture)
 target_compile_definitions(atlas_render_example PRIVATE __HIP_PLATFORM_AMD__)
-
-target_link_libraries(async_vs_sync_example PRIVATE hip_demand_texture)
-target_compile_definitions(async_vs_sync_example PRIVATE __HIP_PLATFORM_AMD__)
-
-target_link_libraries(streaming_scene_example PRIVATE hip_demand_texture)
-target_compile_definitions(streaming_scene_example PRIVATE __HIP_PLATFORM_AMD__)
 
 target_link_libraries(path_tracing_example PRIVATE hip_demand_texture)
 target_compile_definitions(path_tracing_example PRIVATE __HIP_PLATFORM_AMD__)
@@ -157,20 +146,6 @@ add_custom_command(TARGET atlas_render_example POST_BUILD
     COMMENT "Copying HIP kernel code object"
 )
 
-add_custom_command(TARGET async_vs_sync_example POST_BUILD
-    COMMAND ${CMAKE_COMMAND} -E copy_if_different
-        $<TARGET_PROPERTY:render_kernel,HIP_CODE_OBJECT>
-        $<TARGET_FILE_DIR:async_vs_sync_example>/render_kernel.co
-    COMMENT "Copying HIP kernel code object"
-)
-
-add_custom_command(TARGET streaming_scene_example POST_BUILD
-    COMMAND ${CMAKE_COMMAND} -E copy_if_different
-        $<TARGET_PROPERTY:streaming_scene_kernel,HIP_CODE_OBJECT>
-        $<TARGET_FILE_DIR:streaming_scene_example>/streaming_scene_kernel.co
-    COMMENT "Copying HIP kernel code object"
-)
-
 add_custom_command(TARGET path_tracing_example POST_BUILD
     COMMAND ${CMAKE_COMMAND} -E copy_if_different
         $<TARGET_PROPERTY:path_tracing_kernel,HIP_CODE_OBJECT>
@@ -182,8 +157,6 @@ add_dependencies(texture_loader_example render_kernel)
 add_dependencies(tiled_render_example tiled_render_kernel)
 add_dependencies(mega_texture_example mega_texture_kernel)
 add_dependencies(atlas_render_example atlas_render_kernel)
-add_dependencies(async_vs_sync_example render_kernel)
-add_dependencies(streaming_scene_example streaming_scene_kernel)
 add_dependencies(path_tracing_example path_tracing_kernel)
 
 # Benchmark suite.
@@ -193,6 +166,7 @@ hip_add_executable(
     ARCHITECTURES ${HIP_ARCHITECTURES}
     OPTIONS -O3 --std=c++17 -DHIP_ENABLE_WARP_SYNC_BUILTINS
     INCLUDES ${PROJECT_SOURCE_DIR}/include
+    DEPENDS ${HARDWARE_DEVICE_DEPS}
 )
 
 add_executable(benchmark_suite benchmark_suite.cpp)
@@ -214,8 +188,6 @@ install(TARGETS
     tiled_render_example
     mega_texture_example
     atlas_render_example
-    async_vs_sync_example
-    streaming_scene_example
     path_tracing_example
     benchmark_suite
     RUNTIME DESTINATION bin
@@ -246,12 +218,6 @@ install(FILES
 )
 
 install(FILES
-    $<TARGET_PROPERTY:streaming_scene_kernel,HIP_CODE_OBJECT>
-    DESTINATION bin
-    RENAME streaming_scene_kernel.co
-)
-
-install(FILES
     $<TARGET_PROPERTY:path_tracing_kernel,HIP_CODE_OBJECT>
     DESTINATION bin
     RENAME path_tracing_kernel.co
@@ -262,6 +228,72 @@ install(FILES
     DESTINATION bin
     RENAME benchmark_kernel.co
 )
+
+# Examples that are not built. Their sources stay in this folder. They use the loader class of
+# before the one class, so they do not compile now.
+#
+# streaming_scene_example (streaming_scene.cpp, streaming_scene_kernel.hip) waits for
+# DemandTextureLoader::updateEvictionPriority(). The example sets the eviction priority of each
+# tile in each frame, with that function and with the descriptor field evictionPriority. The one
+# loader class has neither: the functions that Arnold does not call are unified later. No image
+# source can give a priority. The example moves to the one class when that function is unified.
+set(BUILD_STREAMING_SCENE_EXAMPLE OFF)
+if(BUILD_STREAMING_SCENE_EXAMPLE)
+    hip_add_executable(
+        TARGET streaming_scene_kernel
+        SOURCES streaming_scene_kernel.hip
+        ARCHITECTURES ${HIP_ARCHITECTURES}
+        OPTIONS -O3 --std=c++17 -DHIP_ENABLE_WARP_SYNC_BUILTINS
+        INCLUDES ${PROJECT_SOURCE_DIR}/include
+        DEPENDS ${HARDWARE_DEVICE_DEPS}
+    )
+    add_executable(streaming_scene_example streaming_scene.cpp)
+    target_include_directories(streaming_scene_example
+        PRIVATE
+            ${PROJECT_SOURCE_DIR}/include
+            ${STB_INCLUDE_DIR}
+    )
+    target_link_libraries(streaming_scene_example PRIVATE hip_demand_texture)
+    target_compile_definitions(streaming_scene_example PRIVATE __HIP_PLATFORM_AMD__)
+    add_custom_command(TARGET streaming_scene_example POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            $<TARGET_PROPERTY:streaming_scene_kernel,HIP_CODE_OBJECT>
+            $<TARGET_FILE_DIR:streaming_scene_example>/streaming_scene_kernel.co
+        COMMENT "Copying HIP kernel code object"
+    )
+    add_dependencies(streaming_scene_example streaming_scene_kernel)
+    install(TARGETS streaming_scene_example RUNTIME DESTINATION bin)
+    install(FILES
+        $<TARGET_PROPERTY:streaming_scene_kernel,HIP_CODE_OBJECT>
+        DESTINATION bin
+        RENAME streaming_scene_kernel.co
+    )
+endif()
+
+# async_vs_sync_example (async_vs_sync.cpp) waits for no function. It compared the two request
+# passes of the loader class of before: processRequests() and processRequestsAsync(). The one
+# loader class has one request pass, processRequests(), which returns a ticket. With one pass the
+# two scenarios of the example are the same code, so the example shows nothing that
+# texture_loader_example does not show. It uses the kernel of texture_loader_example.
+set(BUILD_ASYNC_VS_SYNC_EXAMPLE OFF)
+if(BUILD_ASYNC_VS_SYNC_EXAMPLE)
+    add_executable(async_vs_sync_example async_vs_sync.cpp)
+    target_include_directories(async_vs_sync_example
+        PRIVATE
+            ${PROJECT_SOURCE_DIR}/include
+            ${STB_INCLUDE_DIR}
+    )
+    target_link_libraries(async_vs_sync_example PRIVATE hip_demand_texture)
+    target_compile_definitions(async_vs_sync_example PRIVATE __HIP_PLATFORM_AMD__)
+    add_custom_command(TARGET async_vs_sync_example POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            $<TARGET_PROPERTY:render_kernel,HIP_CODE_OBJECT>
+            $<TARGET_FILE_DIR:async_vs_sync_example>/render_kernel.co
+        COMMENT "Copying HIP kernel code object"
+    )
+    add_dependencies(async_vs_sync_example render_kernel)
+    install(TARGETS async_vs_sync_example RUNTIME DESTINATION bin)
+endif()
 
 if(USE_OIIO)
 
@@ -387,4 +419,12 @@ if(USE_OIIO)
     target_compile_definitions(oiio_formats_example PRIVATE __HIP_PLATFORM_AMD__ USE_OIIO)
     install(TARGETS oiio_formats_example RUNTIME DESTINATION bin)
     message(STATUS "Building OpenImageIO format example")
+
+    # Only a build with OpenImageIO has an image source for a file. With this definition, these
+    # examples read the PNG files that an earlier run wrote through hip_demand::createImageSource()
+    # (examples::openExistingImage() of example_utils.h). Without it they make their pixels again.
+    foreach(example IN ITEMS texture_loader_example tiled_render_example mega_texture_example
+                             atlas_render_example path_tracing_example)
+        target_compile_definitions(${example} PRIVATE USE_OIIO)
+    endforeach()
 endif()

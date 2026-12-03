@@ -5,7 +5,7 @@ using namespace hip_demand;
 
 // Pan and zoom across a large texture to stress demand loading.
 __device__ __forceinline__ void renderKernel(
-    DeviceContext ctx,
+    const DeviceContext& ctx,
     float4* output,
     int width, int height,
     uint32_t textureId,
@@ -38,12 +38,13 @@ __device__ __forceinline__ void renderKernel(
 }
 
 extern "C" __global__ void renderKernelWrapper(
-    DeviceContext ctx,
+    DeviceContextBlock block,
     float4* output,
     int width, int height,
     uint32_t textureId,
     float time,
     float zoom)
 {
-    renderKernel(ctx, output, width, height, textureId, time, zoom);
+    // The device context of the hardware backend, out of the block of the launch.
+    renderKernel(hip_demand::deviceContext(block), output, width, height, textureId, time, zoom);
 }
