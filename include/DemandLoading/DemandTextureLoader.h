@@ -106,6 +106,7 @@ struct Options
     /// The memory budget of the textures, in bytes. 0: no limit.
     /// The number has another meaning in each backend.
     /// Hardware textures: bytes of whole textures, counted as the bytes of their texels. The
+    /// pixels that the ids of one image source share count one time. The
     /// loader evicts whole textures to stay in the budget, when enableEviction is set. With
     /// enableEviction false the budget does nothing.
     /// VMM: bytes of tiles. The loader rounds the value down to pages of 64 KiB. A value from 1 to
@@ -175,7 +176,6 @@ struct Statistics
     /// Textures that are registered. VMM: without the empty cells of a UDIM grid.
     size_t numTextures = 0;
     /// Different image sources of these textures. Two ids of one image source count one time.
-    /// Hardware textures: each id has an image of its own, so the number is numTextures.
     size_t numImageSources = 0;
     /// Images that did not open after createTexture(). Each such texture is empty.
     /// Hardware textures: 0, because createTexture() opens the image and throws.
@@ -183,10 +183,12 @@ struct Statistics
     /// no launch requests it again.
     size_t numFailedOpens = 0;
     /// Reads that the image source failed. What failed is resident and reads as zero.
-    /// VMM: tiles and mip tails. Hardware textures: textures, 1 for each load of a texture whose
-    /// read failed. The log of the loader has the failure one time for each texture.
-    /// VMM: a read that fails for a tile or a mip tail that the ids of one image source share
-    /// counts 1, and the log has it for each of these ids.
+    /// VMM: tiles and mip tails. Hardware textures: images, 1 for each load of the pixels of an
+    /// image whose read failed. The log of the loader has the failure one time for each texture.
+    /// A read that fails for what the ids of one image source share counts 1, and the log has
+    /// it for each of these ids.
+    /// Hardware textures: a read of an image that was of HIP_AD_FORMAT_UNSIGNED_INT8 at its
+    /// first createTexture() and that gives another format is a read that failed.
     size_t numFailedReads = 0;
     /// Requests that a thread of the loader left with another error: a HIP error or a limit.
     /// Such a request is not resident. The next launch requests it again, and it counts again.
@@ -203,9 +205,10 @@ struct Statistics
 
     // Hardware textures. The VMM backend gives 0 and false.
 
-    /// Textures that are resident now.
+    /// Textures that are resident now. Two resident ids of one image source count 2.
     size_t numResidentTextures = 0;
-    /// Bytes of the texels of the textures that are resident now. A texture whose device
+    /// Bytes of the texels of the textures that are resident now. The pixels that the ids of
+    /// one image source share count one time. A texture whose device
     /// memory a HIP error did not let the loader free counts until a later call frees it.
     /// Options::maxTextureBytes limits this number.
     size_t residentTextureBytes = 0;
@@ -347,20 +350,30 @@ class DemandTextureLoader
     /// The call can open the image, and it throws when that fails. A backend that opens the image
     /// later logs the failure one time and makes the texture empty: a lookup returns zero and
     /// says "resident".
-    /// VMM: each call returns a new id, also for the same image source. The ids of one image
-    /// source share the image: the loader reads, copies and maps each tile and the mip tail one
-    /// time, and a tile that one id loaded is resident for the other. The same image source is
-    /// the same ImageSource object. getHash() has no part. The loader opens the image one time.
+    /// Each call returns a new id, also for the same image source. Another descriptor gives
+    /// another texture. The ids of one image source share the image: the loader reads it and
+    /// holds it on the device one time, and each id samples with its own descriptor. The same
+    /// image source is the same ImageSource object. getHash() has no part: two objects are two
+    /// image sources, also when their hashes are equal. A wrapper around a source is another
+    /// image source.
+    /// VMM: the loader reads, copies and maps each tile and the mip tail of an image source one
+    /// time, and a tile that one id loaded is resident for the other. The loader opens the image one time.
     /// The call does not open the image: the loader opens it when a launch first samples one of
     /// its textures, or in launchPrepare() with VmmOptions::preloadTextures. An image does not
     /// open when open() of the source throws, when the source is not open after it, or when its
     /// info is not one that the loader serves. Each texture of the image is then empty until
     /// the loader is destroyed: no launch requests it again, and the loader does not open the
     /// image again, also not after unloadTexture(). See Statistics::numFailedOpens.
-    /// Hardware textures: the same source object, or a source with the same nonzero getHash(),
-    /// gets the id of the first call, and that texture keeps its descriptor. The call opens the
-    /// image. It throws std::runtime_error when the image does not open or when getHash() of the
-    /// source throws, and std::invalid_argument for metadata of the image that is not valid.
+    /// Hardware textures: the first call with an image source opens the image. It throws
+    /// std::runtime_error when the image does not open, and std::invalid_argument for metadata
+    /// of the image that is not valid. A later call with the same image source makes no call of
+    /// the source. Each id has a texture object of its own on the pixels of the image. When the
+    /// pixels load, each id of the image that is registered then becomes resident. An id that
+    /// is registered later is requested when a launch first samples it, and the loader then
+    /// reads nothing. For an image that is not of HIP_AD_FORMAT_UNSIGNED_INT8 the loader
+    /// converts the pixels from sRGB itself, so the ids of such an image with
+    /// TextureDescriptor::sRGB and its ids without it have pixels of their own, also in
+    /// unloadTexture() and in the budget, where the VMM backend lets them share.
     /// Throws std::invalid_argument for no image source and for a wrong descriptor. A wrong
     /// descriptor has an address mode or a filter mode that HIP does not name, or a
     /// maxAnisotropy outside 1 to 16. A call that throws registers nothing and uses no id.
@@ -409,13 +422,13 @@ class DemandTextureLoader
     /// Frees the memory of one texture: the pixels (hardware textures), or the tiles and the mip
     /// tail (VMM). The memory is free at the latest after the next launchPrepare(). The texture
     /// stays registered and keeps its id. A launch that samples it requests it again.
-    /// Hardware textures: the call frees the memory, with HIP calls. A texture that reads as
+    /// Hardware textures: the call frees the memory, with HIP calls. While another thread loads
+    /// the image in a request pass, the free waits for the end of that load. A texture that reads as
     /// zero after a read that failed is freed too, and the next request reads its image again.
     /// VMM: the call makes no HIP call. The next launchPrepare() clears the residence on the
     /// device and frees the memory. While a ticket is not complete, the unload waits for a later
     /// launchPrepare(). The metadata of the texture stays loaded.
-    /// Hardware textures: the call unloads the texture of this id only.
-    /// VMM: with two ids of one image source, the memory that goes is that of both ids. The other
+    /// With two ids of one image source, the memory that goes is that of both ids. The other
     /// id requests it again. The memory of each other image source stays.
     /// An id that no texture has is ignored, with no HIP call. The loader logs the first one.
     /// Complete the ticket of the last pass before the launchPrepare() that follows, and have no

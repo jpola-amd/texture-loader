@@ -20,6 +20,8 @@ enum class HipOperation {
     GetDevice, DeviceAllocation, HostAllocation, Initialize,
     AllocateArray, AllocateMipmapped, Upload, CreateSampler,
     FreeArray, FreeMipmapped, DestroySampler,
+    // ContentMap has no caller: the hardware loader has no map of the hashes any more. The value
+    // stays, so that the numbers of the values after it stay.
     CacheData, FilenameMap, SourceMap, ContentMap,
     // The HIP calls of launchPrepare(), and those of processRequests() that read the requests
     // of a launch. New values come last: a log line has the number of the operation.
@@ -40,7 +42,12 @@ enum class HipOperation {
     VmmRegistration,
     // No HIP call: the place before each copy of the record of a texture to the device, in the VMM
     // loader. A test makes this point fail, and the copy is then not queued.
-    VmmRecordUpload
+    VmmRecordUpload,
+    // No HIP call: each step of a registration of the hardware loader that allocates and that has
+    // no value of its own above: the image record, its place in the list of the loader, and the
+    // room for the id in the list of the image. A test makes this point throw std::bad_alloc,
+    // before the step.
+    HardwareRegistration
 };
 
 #ifdef HIP_DEMAND_TEST_HOOKS

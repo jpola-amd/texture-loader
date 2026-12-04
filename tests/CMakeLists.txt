@@ -30,6 +30,7 @@ add_executable(texture_loader_tests
     TextureInfoTests.cpp
     DemandTextureLoaderTests.cpp
     HardwareAbortTests.cpp
+    HipSharedArrayTests.cpp
     LoaderClassTests.cpp
     LoaderContractTests.cpp
     LoaderHeaderAlone.cpp

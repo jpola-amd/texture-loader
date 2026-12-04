@@ -73,10 +73,9 @@ class ImageSource
     /// Returns the time in seconds spent reading image data.
     virtual double getTotalReadTime() const = 0;
 
-    /// Returns a hash that uniquely identifies the image source content.
-    /// Used for deduplication - two ImageSource objects with the same hash
-    /// are assumed to produce identical image data.
-    /// Default implementation returns 0 (no deduplication by content).
+    /// Returns a number that names the content of the image, or 0 for no number.
+    /// The loader does not call this function, and it does not compare two image
+    /// sources by it: see DemandTextureLoader::createTexture(). The default returns 0.
     virtual unsigned long long getHash( hipStream_t stream = 0 ) const
     {
         (void)stream;
