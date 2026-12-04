@@ -3267,6 +3267,67 @@ TEST_F(RegistrationErrors, AHipErrorOfTheOnlyObjectFreesThePixels) {
     EXPECT_EQ(stats.residentTextureBytes, 16u) << "the failed try left bytes in the total";
 }
 
+// A HIP error of the pixel memory of an image with three ids, on a thread of the pool. The pass has a request for
+// two ids of the image X and for the image Y, and the allocation of the array of X fails. Each id of X that the
+// pass requested counts 1 in numFailedRequests and has its one line "did not load". The third id of X, which no
+// request names, counts nothing and has no line. No id of X is resident, and Y loads. The next pass loads X for
+// its three ids, with no new line and no new count.
+TEST_F(RegistrationErrors, AHipErrorOfThePixelsOfASharedImageCountsEachRequestedId) {
+    ScopedFaults faults;
+    DemandTextureLoader loader(smallOptions(4));
+    // X has one level and Y has two: the load of Y allocates a mipmapped array, and makes no call of the
+    // operation that fails.
+    auto x = sourceWithLevels(false), y = sourceWithLevels(true);
+    const uint32_t a = loader.createTexture(x, singleLevel());
+    const uint32_t b = loader.createTexture(x, singleLevel());
+    const uint32_t c = loader.createTexture(x, singleLevel());
+    const uint32_t ofY = loader.createTexture(y, singleLevel());
+    faults.state->fail(HipOperation::AllocateArray, hipErrorInvalidValue);
+
+    const auto didNotLoad = [](uint32_t id) { return "texture " + std::to_string(id) + " did not load"; };
+    DeviceContextBlock block;
+    Ticket ticket;
+    {
+        LoaderLogCapture log(LogLevel::Warn);
+        ASSERT_NO_FATAL_FAILURE(recordRequests(loader, {a, b, ofY}, block));
+        EXPECT_NO_THROW(ticket = loader.processRequests(nullptr, block));
+        const std::string logged = log.stop();
+        EXPECT_EQ(countLines(logged, didNotLoad(a)), 1u) << logged;
+        EXPECT_EQ(countLines(logged, didNotLoad(b)), 1u) << logged;
+        EXPECT_EQ(countLines(logged, didNotLoad(c)), 0u) << "no request names this id: " << logged;
+        EXPECT_EQ(countLines(logged, "did not load"), 2u) << logged;
+        EXPECT_EQ(countLines(logged, hipGetErrorString(hipErrorInvalidValue)), 2u) << logged;
+    }
+    EXPECT_EQ(ticket.numTasksTotal(), 3);
+    EXPECT_EQ(ticket.numTasksRemaining(), 0);
+    loader.launchPrepare(nullptr, block);
+    ASSERT_EQ(hipDeviceSynchronize(), hipSuccess);
+    Statistics stats = loader.getStatistics();
+    EXPECT_EQ(stats.numFailedRequests, 2u) << "1 for each id of the image that the pass requested";
+    EXPECT_EQ(stats.numFailedReads, 0u);
+    EXPECT_EQ(stats.numResidentTextures, 1u);
+    EXPECT_EQ(stats.residentTextureBytes, 20u);
+    for (uint32_t id : {a, b, c}) {
+        EXPECT_FALSE(residentFlag(block, id)) << "the id " << id;
+        EXPECT_EQ(textureObject(block, id), hipTextureObject_t{}) << "the id " << id;
+    }
+    ASSERT_NO_FATAL_FAILURE(expectTexelsOfTheSource(block, ofY, true));
+    EXPECT_EQ(x->reads, 1u);
+
+    // The next pass, with no fault: the image X loads for its three ids.
+    LoaderLogCapture log(LogLevel::Warn);
+    request(loader, {a, b}, 3, block);
+    for (uint32_t id : {a, b, c})
+        ASSERT_NO_FATAL_FAILURE(expectTexelsOfTheSource(block, id));
+    const std::string logged = log.stop();
+    EXPECT_EQ(countLines(logged, "did not load"), 0u) << logged;
+    EXPECT_EQ(x->reads, 2u);
+    stats = loader.getStatistics();
+    EXPECT_EQ(stats.numFailedRequests, 2u);
+    EXPECT_EQ(stats.numResidentTextures, 4u);
+    EXPECT_EQ(stats.residentTextureBytes, 36u);
+}
+
 // HIP refuses a texture object with coordinates that are not normalized on a mipmapped array (measured on
 // gfx1201: the error 911). An id with such a descriptor on an image with mip levels gets no object. The other
 // ids of the image are resident. A request for that id throws the HIP error on the thread of the caller, as
