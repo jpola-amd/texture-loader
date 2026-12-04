@@ -47,16 +47,17 @@ struct Tile
 /// failed is resident and reads as zero. The loader logs the failure one time for each texture and counts it in
 /// Statistics::numFailedReads.
 ///  - Hardware backend: the whole texture reads as zero, also when one level alone failed. In a load, each call
-///    of the source is a part of the read: open(), isOpen(), getInfo() and readMipLevel(). An exception of each
-///    of them, a source that is not open after open(), and an info that is not valid are a read that fails.
+///    of the source is a part of the read: open(), isOpen(), getInfo() and readMipLevel(). Each of these is a
+///    read that fails: an exception of one of them, a source that is not open after open(), and an info that is
+///    not valid.
 ///  - VMM backend: the tile or the mip tail that failed reads as zero. Each other tile has its texels.
 /// unloadTexture() frees what reads as zero, and a later request reads the image again.
 ///
 /// Threads. Each function must be safe to call from more than one thread at the same time, also while another
 /// function of the same object runs.
 ///  - Hardware backend. createTexture() calls open() and isOpen() on the thread of its caller. processRequests()
-///    calls isOpen() and getInfo() on the thread of its caller. Then it loads: a pass that loads one texture loads
-///    it on the thread of the caller, and a pass that loads more gives each image to a thread of the pool of the
+///    calls isOpen() and getInfo() on the thread of its caller. Then it loads. A pass that loads one texture loads
+///    it on the thread of the caller. A pass that loads more gives each image to a thread of the pool of the
 ///    loader (Options::maxThreads). A load calls isOpen(), getInfo() and readMipLevel(), and open() for a source
 ///    that is not open. One thread at a time loads one pixel memory. A source that is not of
 ///    HIP_AD_FORMAT_UNSIGNED_INT8 has two: one for its ids with TextureDescriptor::sRGB, and one for its ids
@@ -72,7 +73,7 @@ struct Tile
 /// and it can return after abort() returned. A load of the hardware backend that is in work then still makes each
 /// call of the source that it has left. A worker of the VMM backend examines the abort before each open and each
 /// read, and starts none after it. After abort(), createTexture() of the hardware backend still opens a source
-/// that the loader does not have, and getStatistics() of the VMM backend still calls getInfo() and the three
+/// that the loader does not have. getStatistics() of the VMM backend still calls getInfo() and the three
 /// counters. An aborted loader keeps each source until the process ends: the destructor of the source does not
 /// run.
 class ImageSource
@@ -83,18 +84,18 @@ class ImageSource
     /// Opens the image, and writes its info to *info when info is not null. Throws when the image does not open.
     /// A call for a source that is open returns the info again: the loader calls open() also for a source that
     /// the client opened before. The loader gives a pointer that is not null, and it takes the info from *info.
-    /// An info that the loader serves has isValid set, a width and a height of 1 or more, 1 to 4 channels, and a
-    /// format that getBytesPerChannel() knows. The VMM backend also needs 1 mip level or more.
+    /// The loader serves an info with isValid set, a width and a height of 1 or more, and 1 to 4 channels. Its
+    /// format is one that getBytesPerChannel() knows. The VMM backend also needs 1 mip level or more.
     /// Hardware backend: the first createTexture() with the source calls open(), on the thread of its caller. A
     /// later createTexture() with the same object makes no call of the source. createTexture() throws
-    /// std::runtime_error when open() throws a std::exception or when the source is not open after it, and
+    /// std::runtime_error when open() throws a std::exception, or when the source is not open after it. It throws
     /// std::invalid_argument for an info that the loader does not serve. std::bad_alloc, and an exception that is
     /// no std::exception, leave createTexture() as they are. A load calls open() again when the source is not
     /// open then, for example after close(): there, an open that fails is a read that fails.
     /// VMM backend: createTexture() makes no call of the source. The loader calls open() one time for the life
     /// of the loader: on a worker thread when a launch first samples a texture of the image, or in launchPrepare()
-    /// with VmmOptions::preloadTextures. The image does not open when open() throws an exception of each type,
-    /// when the source is not open after it, or when the loader does not serve the info. Each texture of the image
+    /// with VmmOptions::preloadTextures. The image does not open in three cases: open() throws an exception of
+    /// each type, the source is not open after it, or the loader does not serve the info. Each texture of the image
     /// is then empty until the loader is destroyed: a lookup returns zero and says "resident". The loader then
     /// makes no call of the source but that of the three counters in getStatistics(). See
     /// Statistics::numFailedOpens.
@@ -131,10 +132,11 @@ class ImageSource
     /// Returns true when dest has the level. The read is complete when the function returns: the loader uses
     /// dest at once.
     /// Hardware backend: this is the one read function that the backend calls. A load reads level 0 and then
-    /// each other level of the texture, with one call for each. The loader gives no stream: stream is 0. The
-    /// thread is that of the caller of processRequests() when the pass loads one texture, and a thread of the
-    /// pool of the loader when it loads more. The loader reads the image when a launch first requests the texture,
-    /// and again after unloadTexture(), unloadAll(), an eviction, or a load that a HIP error ended.
+    /// each other level of the texture, with one call for each. The loader gives no stream: stream is 0. When
+    /// the pass loads one texture, the thread is that of the caller of processRequests(). When it loads more, the
+    /// thread is one of the pool of the loader. The loader reads the image when a launch first requests the
+    /// texture. It reads the image again after unloadTexture(), unloadAll(), an eviction, or a load that a HIP
+    /// error ended.
     /// VMM backend: only the default of readMipTail() calls it, with the thread and the stream of that call.
     virtual bool readMipLevel( char*        dest,
                                unsigned int mipLevel,
@@ -168,17 +170,17 @@ class ImageSource
     /// the width and the height of a level of the mip tail. The entries before mipTailFirstLevel are not set.
     /// Returns true when dest has each level.
     /// The function is optional. The default reads the levels one after the other with readMipLevel(), with the
-    /// stream of the call, and returns false at the first level that fails. It is correct for each source that
+    /// stream of the call. It returns false at the first level that fails. It is correct for each source that
     /// has readMipLevel(). A source can override it, for example to read the levels with one access of its file.
     /// Hardware backend: no call.
-    /// VMM backend: the mip tail is the last levels of the image, from the first level that fits into one page of
-    /// 65,536 bytes together with each smaller level. dest is that page, and the loader set it to zero. The loader
-    /// reads the levels before the mip tail with readTile(), and the mip tail with this function. An image can
-    /// have no mip tail, for example when its last level does not fit into a page: the loader then makes no call
-    /// of this function. A worker thread of the loader makes the call, with the stream of the request pass. With
-    /// VmmOptions::preloadTextures, launchPrepare() makes the call for a new texture, on the thread and with the
-    /// stream of its caller. The loader reads the mip tail one time for all the ids of the source, and again in
-    /// the cases of readTile(). A mip tail whose read fails reads as zero in each of its levels.
+    /// VMM backend: the mip tail is the last levels of the image. It starts at the first level that fits into one
+    /// page of 65,536 bytes together with each smaller level. dest is that page, and the loader set it to zero.
+    /// The loader reads the levels before the mip tail with readTile(), and the mip tail with this function. An
+    /// image can have no mip tail, for example when its last level does not fit into a page: the loader then makes
+    /// no call of this function. A worker thread of the loader makes the call, with the stream of the request
+    /// pass. With VmmOptions::preloadTextures, launchPrepare() makes the call for a new texture, on the thread and
+    /// with the stream of its caller. The loader reads the mip tail one time for all the ids of the source, and
+    /// again in the cases of readTile(). A mip tail whose read fails reads as zero in each of its levels.
     virtual bool readMipTail( char*        dest,
                               unsigned int mipTailFirstLevel,
                               unsigned int numMipLevels,
