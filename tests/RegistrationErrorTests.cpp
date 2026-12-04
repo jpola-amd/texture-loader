@@ -2882,6 +2882,45 @@ TEST_F(RegistrationErrors, TheBudgetCountsASharedImageOneTime) {
     }
 }
 
+// The estimate of a pass has the bytes of an image one time, and an image whose pixel memory is there adds
+// nothing to it. The budget is that of two images, and the image Z is resident.
+//  - A pass with both ids of the image X, which is not loaded: the estimate is the bytes of X one time, so the
+//    pass evicts nothing. With the bytes of X one time for each id, the pass evicts Z.
+//  - The image X is resident too, through one id. A pass with a new id of X: the estimate is zero, so the pass
+//    evicts nothing. With the bytes of X in the estimate, the pass evicts Z: X is no victim, because a request of
+//    the pass names it.
+TEST_F(RegistrationErrors, TheEstimateOfAPassCountsASharedImageOneTime) {
+    for (bool newId : {false, true}) {
+        SCOPED_TRACE(newId ? "a pass with a new id of an image whose pixels are there"
+                           : "a pass with both ids of an image that is not loaded");
+        ScopedFaults faults;
+        DemandTextureLoader loader(budgetOptions(4, 32));
+        auto x = std::make_shared<RegistrationSource>(), z = std::make_shared<RegistrationSource>();
+        const uint32_t ofZ = loader.createTexture(z, singleLevel());
+        const uint32_t a = loader.createTexture(x, singleLevel());
+        uint32_t b = InvalidTextureId;
+        DeviceContextBlock block;
+        if (newId) {
+            request(loader, {ofZ, a}, 2, block);
+            b = loader.createTexture(x, singleLevel());
+            ASSERT_NO_FATAL_FAILURE(requestWithEviction(loader, {b}, block));
+        } else {
+            b = loader.createTexture(x, singleLevel());
+            request(loader, {ofZ}, 1, block);
+            ASSERT_NO_FATAL_FAILURE(requestWithEviction(loader, {a, b}, block));
+        }
+        EXPECT_EQ(recordsOf(*faults.state, HipOperation::FreeArray), 0u) << "the pass evicted";
+        EXPECT_TRUE(residentFlag(block, ofZ)) << "the pass made room that the image X does not need";
+        EXPECT_TRUE(residentFlag(block, a));
+        EXPECT_TRUE(residentFlag(block, b));
+        EXPECT_EQ(x->reads, 1u);
+        EXPECT_EQ(z->reads, 1u);
+        const Statistics stats = loader.getStatistics();
+        EXPECT_EQ(stats.numResidentTextures, 3u);
+        EXPECT_EQ(stats.residentTextureBytes, 32u);
+    }
+}
+
 // An id that is registered after the pixels of its image loaded is not resident. Its request makes one texture
 // object and reads nothing: no allocation, no copy, no bytes more. The same for three late ids in one pass, and
 // for a late id of an image whose read failed: its texel of zero has 4 bytes before and after.
