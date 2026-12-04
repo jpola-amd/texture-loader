@@ -3585,6 +3585,63 @@ TEST_F(RegistrationErrors, AReadThatFailsForASharedImageMakesEachIdZero) {
     }
 }
 
+// A HIP error of the texel of zero of an image with two ids, for a request of one id: the allocation, and the
+// copy. The pass throws on the thread of the caller, and no id of the image is resident. The failed read has its
+// count, 1 for the load, and each id of the image has its log line from before the HIP call: also the id that
+// the pass did not request. That id gets no object in this pass, so no line comes with an object. The next pass
+// reads the image again, makes both ids resident on one texel of zero, and writes no second line.
+TEST_F(RegistrationErrors, AHipErrorOfTheTexelOfZeroOfASharedImageLeavesTheLineOfEachId) {
+    for (HipOperation operation : {HipOperation::AllocateArray, HipOperation::Upload}) {
+        SCOPED_TRACE(operation == HipOperation::AllocateArray ? "the allocation" : "the copy");
+        ScopedFaults faults;
+        DemandTextureLoader loader(smallOptions(4));
+        auto source = std::make_shared<RegistrationSource>();
+        source->failRead = true;
+        const uint32_t a = loader.createTexture(source, singleLevel());
+        const uint32_t b = loader.createTexture(source, singleLevel());
+        // The read of level 0 fails, so the first HIP call of each of these operations is for the texel of zero.
+        faults.state->fail(operation, hipErrorInvalidValue);
+
+        std::string text;
+        DeviceContextBlock block;
+        {
+            LoaderLogCapture log(LogLevel::Warn);
+            ASSERT_NO_FATAL_FAILURE(requestThrows(loader, {a}, text, block));
+            const std::string logged = log.stop();
+            EXPECT_EQ(countLines(logged, zeroLine(a)), 1u) << logged;
+            EXPECT_EQ(countLines(logged, zeroLine(b)), 1u) << "the id that the pass did not request has no line: " << logged;
+            EXPECT_EQ(countLines(logged, "reads as zero"), 2u) << logged;
+            EXPECT_EQ(countLines(logged, "did not load"), 0u) << logged;
+        }
+        EXPECT_TRUE(namesHipError(text, hipErrorInvalidValue)) << text;
+        EXPECT_NE(text.find("the read of the image failed"), std::string::npos) << text;
+        Statistics stats = loader.getStatistics();
+        EXPECT_EQ(stats.numResidentTextures, 0u);
+        EXPECT_EQ(stats.residentTextureBytes, 0u);
+        EXPECT_EQ(stats.numFailedReads, 1u) << "one load, one read";
+        EXPECT_EQ(stats.numFailedRequests, 0u);
+        for (uint32_t id : {a, b}) {
+            EXPECT_FALSE(residentFlag(block, id)) << "the id " << id;
+            EXPECT_EQ(textureObject(block, id), hipTextureObject_t{}) << "the id " << id;
+        }
+        EXPECT_EQ(source->reads, 1u);
+
+        // The next pass, with no fault: one read, and both ids on one texel of zero. No id gets a second line.
+        LoaderLogCapture log(LogLevel::Warn);
+        request(loader, {a}, 2, block);
+        ASSERT_NO_FATAL_FAILURE(expectTextureOfZeros(block, a));
+        ASSERT_NO_FATAL_FAILURE(expectTextureOfZeros(block, b));
+        const std::string logged = log.stop();
+        EXPECT_EQ(arrayOf(block, a), arrayOf(block, b));
+        EXPECT_EQ(source->reads, 2u);
+        stats = loader.getStatistics();
+        EXPECT_EQ(stats.numFailedReads, 2u);
+        EXPECT_EQ(stats.numResidentTextures, 2u);
+        EXPECT_EQ(stats.residentTextureBytes, 4u);
+        EXPECT_EQ(countLines(logged, "reads as zero"), 0u) << logged;
+    }
+}
+
 // The log line of a failed read comes one time for each id. An id that is registered after the failure gets its
 // line when it gets its object on the texel of zero. A second failed load counts again and writes no line. An
 // id that is registered after a load that passed gets no line.
