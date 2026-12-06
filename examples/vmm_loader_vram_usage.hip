@@ -97,7 +97,7 @@ __device__ void renderGridPixel( const hip_demand::vmm::DeviceContext& context, 
 
 }  // namespace
 
-extern "C" __global__ void renderVmmTextureRegion( hip_demand::vmm::DeviceContext context, uint8_t* output,
+extern "C" __global__ void renderVmmTextureRegion( hip_demand::DeviceContextBlock block, uint8_t* output,
                                                      uint32_t outputWidth, uint32_t outputHeight,
                                                      uint32_t textureCount, uint32_t columnCount, uint32_t rowCount,
                                                      uint32_t regionX, uint32_t regionY, uint32_t regionWidth,
@@ -107,6 +107,9 @@ extern "C" __global__ void renderVmmTextureRegion( hip_demand::vmm::DeviceContex
     const uint32_t localY = blockIdx.y * blockDim.y + threadIdx.y;
     if( localX >= regionWidth || localY >= regionHeight )
         return;
+
+    // The device context of the VMM backend, out of the block of the launch.
+    const hip_demand::vmm::DeviceContext& context = hip_demand::vmm::deviceContext( block );
 
     const uint32_t x = regionX + localX;
     const uint32_t y = regionY + localY;

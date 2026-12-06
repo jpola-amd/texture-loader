@@ -1,7 +1,8 @@
-#include <DemandLoading/VmmDemandTextureLoader.h>
-
 #define STB_IMAGE_WRITE_IMPLEMENTATION
 #include "vmm_loader_common.h"
+
+// The device context of the VMM backend. The host reads the residence bits of the tiles through it.
+#include <DemandLoading/VmmDeviceContext.h>
 
 #include <mempulse/mempulse.h>
 
@@ -117,7 +118,9 @@ class EvictionCounter
     {
     }
 
-    uint32_t synchronizeAndCount( const hip_demand::vmm::DeviceContext& context, hipStream_t stream )
+    // Counts the tiles that were resident after the last pass and are not resident now. The block is that of the
+    // launch: the loader filled it with the context of the VMM backend (requireVmmBlock()).
+    uint32_t synchronizeAndCount( const hip_demand::DeviceContextBlock& block, hipStream_t stream )
     {
         if( !enabled_ )
         {
@@ -125,6 +128,7 @@ class EvictionCounter
             return 0;
         }
 
+        const hip_demand::vmm::DeviceContext& context = hip_demand::vmm::deviceContext( block );
         if( currentResidence_.empty() )
         {
             currentResidence_.resize( context.residenceBits.len );
@@ -159,61 +163,59 @@ class EvictionCounter
     uint32_t              total_ = 0;
 };
 
-std::unique_ptr<hip_demand::vmm::DemandTextureLoader> createLoaderForImages( const hip_demand::vmm::Options& options,
-                                                                             const std::vector<fs::path>& imagePaths )
+std::unique_ptr<hip_demand::DemandTextureLoader> createLoaderForImages( const hip_demand::Options&   options,
+                                                                        const std::vector<fs::path>& imagePaths )
 {
-    using namespace hip_demand::vmm;
-
-    auto              loader = createDemandTextureLoader( options );
-    TextureDescriptor descriptor{};
+    auto                          loader = std::make_unique<hip_demand::DemandTextureLoader>( options );
+    hip_demand::TextureDescriptor descriptor{};
     descriptor.addressMode[0]   = hipAddressModeClamp;
     descriptor.addressMode[1]   = hipAddressModeClamp;
     descriptor.filterMode       = hipFilterModeLinear;
     descriptor.mipmapFilterMode = hipFilterModePoint;
     descriptor.normalizedCoords = true;
 
+    // The ids are 0, 1, 2 and so on, in the order of the calls. The kernel samples the textures by these ids.
     for( const fs::path& imagePath : imagePaths )
         loader->createTexture( readImage( imagePath ), descriptor );
     return loader;
 }
 
-TileRenderResult renderTileUntilResident( hip_demand::vmm::DemandTextureLoader& loader,
-                                          hipFunction_t                         kernel,
-                                          GpuResources&                         gpu,
-                                          TextureGrid                           textureGrid,
-                                          OutputTile                            tile,
-                                          dim3                                  block,
-                                          uint32_t                              maxPasses,
-                                          EvictionCounter&                      evictionCounter )
+TileRenderResult renderTileUntilResident( hip_demand::DemandTextureLoader& loader,
+                                          hipFunction_t                    kernel,
+                                          GpuResources&                    gpu,
+                                          TextureGrid                      textureGrid,
+                                          OutputTile                       tile,
+                                          dim3                             block,
+                                          uint32_t                         maxPasses,
+                                          EvictionCounter&                 evictionCounter )
 {
-    using namespace hip_demand::vmm;
-
     const uint32_t gridWidth  = ( tile.width + block.x - 1 ) / block.x;
     const uint32_t gridHeight = ( tile.height + block.y - 1 ) / block.y;
     uint32_t       evictions  = 0;
 
     for( uint32_t pass = 1; pass <= maxPasses; ++pass )
     {
-        DeviceContext context{};
-        loader.launchPrepare( gpu.stream, context );
+        // The loader fills the block. The kernel gets it by value and takes the device context out of it.
+        hip_demand::DeviceContextBlock contextBlock{};
+        loader.launchPrepare( gpu.stream, contextBlock );
+        requireVmmBlock( contextBlock );
 
-        DeviceContext mutableContext = context;
-        void*         arguments[]    = { &mutableContext,
-                                         &gpu.output,
-                                         &textureGrid.outputWidth,
-                                         &textureGrid.outputHeight,
-                                         &textureGrid.textureCount,
-                                         &textureGrid.columnCount,
-                                         &textureGrid.rowCount,
-                                         &tile.x,
-                                         &tile.y,
-                                         &tile.width,
-                                         &tile.height };
+        void* arguments[] = { &contextBlock,
+                              &gpu.output,
+                              &textureGrid.outputWidth,
+                              &textureGrid.outputHeight,
+                              &textureGrid.textureCount,
+                              &textureGrid.columnCount,
+                              &textureGrid.rowCount,
+                              &tile.x,
+                              &tile.y,
+                              &tile.width,
+                              &tile.height };
         HIP_CHECK( hipModuleLaunchKernel( kernel, gridWidth, gridHeight, 1, block.x, block.y, 1, 0, gpu.stream, arguments, nullptr ) );
 
-        Ticket ticket = loader.processRequests( gpu.stream, context );
+        hip_demand::Ticket ticket = loader.processRequests( gpu.stream, contextBlock );
         ticket.wait();
-        evictions += evictionCounter.synchronizeAndCount( context, gpu.stream );
+        evictions += evictionCounter.synchronizeAndCount( contextBlock, gpu.stream );
         if( ticket.numTasksTotal() == 0 )
             return { pass, evictions };
     }
@@ -224,8 +226,6 @@ TileRenderResult renderTileUntilResident( hip_demand::vmm::DemandTextureLoader& 
 
 void renderTextureGrid( const fs::path& executableDir, const std::vector<fs::path>& imagePaths, bool enableEviction )
 {
-    using namespace hip_demand::vmm;
-
     constexpr uint32_t outputWidth      = 3840;
     constexpr uint32_t outputHeight     = 2160;
     constexpr uint32_t channels         = 4;
@@ -234,12 +234,16 @@ void renderTextureGrid( const fs::path& executableDir, const std::vector<fs::pat
     constexpr double   bytesPerMiB      = 1024.0 * 1024.0;
     const dim3         block{ 16, 16 };
 
-    Options options{};
-    options.maxVirtualPages  = 64 * 1024;
-    options.maxPhysicalPages = 64 * 1024;
-    options.maxRequests      = 1024;
-    options.maxEvictedPages  = 1024;
-    options.enableEviction   = enableEviction;
+    // The memory budget is a number of bytes: here that of 64 * 1024 pages of the VMM backend.
+    // maxTextures is the default of the VMM interface of before the one loader class.
+    hip_demand::Options options{};
+    options.backend             = hip_demand::Backend::Vmm;
+    options.maxTextures         = 256 * 1024;
+    options.maxRequests         = 1024;
+    options.maxTextureBytes     = vmmPageBytes * 64 * 1024;
+    options.enableEviction      = enableEviction;
+    options.vmm.maxVirtualPages = 64 * 1024;
+    options.vmm.maxEvictedPages = 1024;
 
     const fs::path outputPath = enableEviction ? "vmm_loader_vram_usage_eviction.png" : "vmm_loader_vram_usage_no_eviction.png";
     const fs::path kernelPath = executableDir / "vmm_loader_vram_usage_kernel.co";
