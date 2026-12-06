@@ -297,6 +297,8 @@ endif()
 
 if(USE_OIIO)
 
+    # The device headers that the kernels of the examples with the VMM backend include. A kernel is
+    # compiled again when one of them changes.
     set(VMM_DEVICE_DEPS
         ${PROJECT_SOURCE_DIR}/include/DemandLoading/DeviceContext.h
         ${PROJECT_SOURCE_DIR}/include/DemandLoading/DeviceContextBlock.h
@@ -304,6 +306,8 @@ if(USE_OIIO)
         ${PROJECT_SOURCE_DIR}/include/DemandLoading/VmmDeviceUtils.h
         ${PROJECT_SOURCE_DIR}/include/DemandLoading/VmmTextureSampling.h
         ${PROJECT_SOURCE_DIR}/include/DemandLoading/SrgbDecoding.h
+        ${PROJECT_SOURCE_DIR}/include/DemandLoading/CubicFilter.h
+        ${PROJECT_SOURCE_DIR}/include/DemandLoading/LinearMipFootprint.h
     )
 
     hip_add_executable(
