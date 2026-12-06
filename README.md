@@ -141,86 +141,156 @@ See [BUILD.md](BUILD.md) for comprehensive build instructions including:
 
 ## Usage
 
-### Basic Example
+### The Client Code
+
+The client code is the same for both backends. `Options::backend` selects the backend.
 
 ```cpp
-#include "DemandLoading/DemandTextureLoader.h"
-#include "DemandLoading/TextureSampling.h"
+#include <hip/hip_runtime.h>  // Before the headers of the loader.
 
-// Create loader
-hip_demand::Options options;
-options.maxTextureBytes = 2ULL * 1024 * 1024 * 1024;  // 2 GB. The default is 0: no limit.
-hip_demand::DemandTextureLoader loader(options);
+#include <DemandLoading/DemandTextureLoader.h>
+#include <ImageSource/ImageSource.h>
 
-// Create textures (not loaded yet). createTexture() returns the id of the texture.
-uint32_t tex1 = loader.createTexture("texture1.png");
-uint32_t tex2 = loader.createTexture("texture2.png");
+#include <memory>
+#include <stdexcept>
 
-// Multi-pass rendering loop
-hipStream_t stream = nullptr;  // The default stream.
-while (true) {
-    // Prepare for launch. The loader fills the block.
-    hip_demand::DeviceContextBlock block;
-    loader.launchPrepare(stream, block);
-    if (!hip_demand::matches(block, hip_demand::Backend::HardwareTextures)) break;
-    
-    // Launch your kernel with the block. The kernel calls hip_demand::deviceContext(block).
-    myRenderKernel<<<grid, threads>>>(block, tex1, tex2, ...);
-    hipDeviceSynchronize();
-    
-    // Process missing texture requests. The pass does its work in the call.
-    hip_demand::Ticket ticket = loader.processRequests(stream, block);
-    
-    // Done when the launch asked for nothing
-    if (ticket.numTasksTotal() == 0) break;
+// The launch of the client. Its kernel gets the block by value and samples through it.
+void launchKernel( hipStream_t stream, const hip_demand::DeviceContextBlock& block, uint32_t textureId );
+
+void render( hip_demand::Backend backend, std::shared_ptr<hip_demand::ImageSource> image, hipStream_t stream )
+{
+    hip_demand::Options options;
+    options.backend         = backend;                    // Backend::HardwareTextures or Backend::Vmm.
+    options.maxTextureBytes = 2ull * 1024 * 1024 * 1024;  // The budget in bytes. The default is 0: no limit.
+    hip_demand::DemandTextureLoader loader( options );
+
+    // The call registers the image and returns the id of the texture. The loader loads no pixel here.
+    const uint32_t textureId = loader.createTexture( image, hip_demand::TextureDescriptor{} );
+
+    const int maxPasses = 16;
+    for( int pass = 0; pass < maxPasses; ++pass )
+    {
+        hip_demand::DeviceContextBlock block;
+        loader.launchPrepare( stream, block );  // The loader fills the block.
+        if( !hip_demand::matches( block, backend ) )
+            throw std::runtime_error( "the block does not hold the context of the backend of the kernel" );
+
+        launchKernel( stream, block, textureId );
+
+        // The request pass loads what the launch requested.
+        hip_demand::Ticket ticket = loader.processRequests( stream, block );
+        ticket.wait();  // Before the next launchPrepare().
+        if( ticket.numTasksTotal() == 0 )
+            break;  // The launch requested nothing.
+    }
+
+    // Before the destructor of the loader: each ticket is complete, and the stream is synchronized.
+    if( hipStreamSynchronize( stream ) != hipSuccess )
+        throw std::runtime_error( "the stream of the loader did not synchronize" );
 }
 ```
+
+- Include `<hip/hip_runtime.h>` before the headers of the loader.
+- The loader takes each image as a `hip_demand::ImageSource`. [docs/ImageSource.md](docs/ImageSource.md) describes the interface and has examples.
+- Use one stream for each `launchPrepare()` and each `processRequests()` of one loader.
+- Limit the number of passes. A request that fails with a HIP error comes again with each launch. With `VmmOptions::strictPhysicalLimit` a request can stay refused.
+- Synchronize the stream before the destructor of the loader. Do this also for an exception that leaves the loop. `examples::LaunchStream` in [examples/example_utils.h](examples/example_utils.h) does it in its destructor.
+
+### The Device Context Block
+
+`DeviceContextBlock` (`DemandLoading/DeviceContextBlock.h`) holds the device context of a loader for one launch, with a backend tag. The steps of the client for each launch are the same for both backends:
+
+1. Give a block to `launchPrepare()`. The loader fills it.
+2. Compare the block with `matches( block, backend )`. `backend` is the backend that the kernel was compiled for.
+3. Put the block into the launch parameters. The kernel takes the typed context out of it.
+4. After the launch, give the same block to `processRequests()` of the same loader.
+
+- The block has 256 bytes and holds device pointers. It is valid for the launch that follows its `launchPrepare()`, and for no other launch.
+- A kernel for the hardware backend calls `hip_demand::deviceContext( block )`. A kernel for the VMM backend calls `hip_demand::vmm::deviceContext( block )`. Each function is a cast and does no check, so the host does step 2.
+- The block has the textures that are registered at its `launchPrepare()`. Prepare the launch after the last `createTexture()`.
+- `processRequests()` refuses a block that is empty, that has another layout version, or that the other backend filled. It throws `std::invalid_argument` and reads no pointer of such a block.
+- The example `vmm_loader_sampler_benchmark` has many kernel launches between one `launchPrepare()` and one `processRequests()`. It takes them as one launch.
 
 ### Device-Side Sampling
 
+A kernel for the hardware backend samples with `DemandLoading/TextureSampling.h`:
+
 ```cpp
-__global__ void myKernel(hip_demand::DeviceContextBlock block, uint32_t texId) {
+#include <hip/hip_runtime.h>
+
+#include <DemandLoading/TextureSampling.h>
+
+// A kernel for Backend::HardwareTextures.
+extern "C" __global__ void shadeHardware( hip_demand::DeviceContextBlock block, uint32_t textureId, float4* output,
+                                          int width, int height )
+{
+    const int x = blockIdx.x * blockDim.x + threadIdx.x;
+    const int y = blockIdx.y * blockDim.y + threadIdx.y;
+    if( x >= width || y >= height )
+        return;
+
     // The typed context of the block: a cast, with no check.
-    const hip_demand::DeviceContext& ctx = hip_demand::deviceContext(block);
-    float u = ..., v = ...;
-    float4 color;
-    
-    // Sample texture (automatically handles missing textures)
-    bool resident = hip_demand::tex2D(ctx, texId, u, v, color);
-    
-    if (!resident) {
-        // Texture not loaded, color is set to fallback (magenta)
-        // Will be loaded and re-rendered in next pass
-    }
+    const hip_demand::DeviceContext& context = hip_demand::deviceContext( block );
+
+    float4     color;
+    const bool resident = hip_demand::tex2D( context, textureId, ( x + 0.5f ) / width, ( y + 0.5f ) / height, color );
+    // For a texture that is not resident, the lookup recorded a request, and color is the default color: magenta.
+    output[y * width + x] = resident ? color : make_float4( 0.0f, 0.0f, 0.0f, 1.0f );
 }
 ```
 
-### OpenImageIO Format Example
+A kernel for the VMM backend samples with `DemandLoading/VmmTextureSampling.h`:
 
-When built with `-DUSE_OIIO=ON`, an additional example demonstrates advanced format support:
+```cpp
+#include <hip/hip_runtime.h>
 
-```bash
-# Test various image formats
-.\build\Release\oiio_formats_example.exe texture.exr texture.hdr texture.tif
+#include <DemandLoading/VmmTextureSampling.h>
 
-# Example output:
-# ✓ OpenImageIO support ENABLED
-# Testing: texture.exr
-# Resolution:    2048 x 1024
-# Channels:      4
-# Mip Levels:    11
-# Pixel Format:  FLOAT32 (float)
-# Base Size:     8192 KB
-# ✓ Successfully read base mip level
-# Center pixel:  RGBA(128, 64, 32, 255)
+// A kernel for Backend::Vmm.
+extern "C" __global__ void shadeVmm( hip_demand::DeviceContextBlock block, uint32_t textureId, float4* output,
+                                     int width, int height )
+{
+    const int x = blockIdx.x * blockDim.x + threadIdx.x;
+    const int y = blockIdx.y * blockDim.y + threadIdx.y;
+    if( x >= width || y >= height )
+        return;
+
+    // The typed context of the block: a cast, with no check.
+    const hip_demand::vmm::DeviceContext& context = hip_demand::vmm::deviceContext( block );
+
+    bool         resident = false;
+    const float4 color =
+        hip_demand::vmm::tex2D<float4>( context, textureId, ( x + 0.5f ) / width, ( y + 0.5f ) / height, resident );
+    // If resident is false, the lookup recorded a request, and color is not the sample of the texture.
+    output[y * width + x] = resident ? color : make_float4( 0.0f, 0.0f, 0.0f, 1.0f );
+}
 ```
 
-See [examples/oiio_formats.cpp](examples/oiio_formats.cpp) for:
-- Loading EXR, HDR, TIFF 16/32-bit files
-- Format detection and statistics
-- Mip level access
-- Direct ImageSource API usage
-- DemandTextureLoader integration
+- Compile a kernel that includes `TextureSampling.h` with `-DHIP_ENABLE_WARP_SYNC_BUILTINS`, as the examples do. Without the definition the header gives a warning.
+- One kernel can serve both backends. [tests/LoaderContractTestKernel.hip](tests/LoaderContractTestKernel.hip) includes both headers and selects the lookup with `block.backend`.
+- "Device-Side API" in the API reference has the lookups of each header.
+
+### The Examples
+
+`BUILD_EXAMPLES=ON` builds the examples. [BUILD.md](BUILD.md#examples) has the commands.
+
+| Target | Source | Backend | Arguments | What it does |
+|---|---|---|---|---|
+| `texture_loader_example` | `examples/simple_render.cpp` | Hardware | None | Renders 16 textures in passes. It has the shortest client code of the one class |
+| `tiled_render_example` | `examples/tiled_render.cpp` | Hardware | None | Renders a grid of 4 x 4 screen tiles, with one texture for each tile |
+| `mega_texture_example` | `examples/mega_texture_render.cpp` | Hardware | None | Renders three textures of 8192 x 8192 texels with a budget of 256 MB |
+| `atlas_render_example` | `examples/atlas_render.cpp` | Hardware | None | Renders 128 textures of 512 x 512 texels with a budget of 96 MB |
+| `path_tracing_example` | `examples/path_tracing.cpp` | Hardware | `-w`, `-h`, `-s`, `-f`, `-b`, `-i`, each with a number. `--help` prints them | Samples the textures from the bounces of a path tracer |
+| `benchmark_suite` | `examples/benchmark_suite.cpp` | Hardware | `--debug`, `--requesters <number>` | Four benchmarks of `launchPrepare()`, of the request pass and of the load of 500 textures |
+| `oiio_formats_example` | `examples/oiio_formats.cpp` | Hardware | `<image1> [image2] ...` | Reads image files with `OIIOReader`, prints their info, and registers each file |
+| `vmm_loader_sampler_benchmark` | `examples/vmm_loader_sampler_benchmark.cpp` | VMM | None | Compares the time of `vmm::tex2DLod()` with the time of a native texture, for the images of `test_images` |
+| `vmm_loader_vram_usage` | `examples/vmm_loader_vram_usage.cpp` | VMM | None | Renders the images of `test_images/png` in tiles and samples the memory of the device |
+
+- `oiio_formats_example` and the two VMM examples are built only with `USE_OIIO=ON`: they read image files with OpenImageIO.
+- The first six examples make their pixels in memory. They give them to the loader in `examples::MemoryImage`, an image source in [examples/example_utils.h](examples/example_utils.h).
+- Three examples are not built: `streaming_scene_example`, `async_vs_sync_example` and `vmm_loader_udim`. Their sources use the interfaces of before the one class. The comments in [examples/CMakeLists.txt](examples/CMakeLists.txt) give the cause for each.
+- `vmm_loader_vram_usage` ends with exit code 1 now: it fails its own check for an eviction. Do not use it as an example of an eviction.
+- `mega_texture_example` and `atlas_render_example` set a budget that is smaller than their textures. Each of them holds more memory than its budget: see "The Memory Budget".
 
 ## API Reference
 
