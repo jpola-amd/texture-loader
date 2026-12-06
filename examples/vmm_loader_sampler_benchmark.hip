@@ -19,7 +19,7 @@ __device__ __forceinline__ void writePixel( uint8_t* output, size_t offset, uint
 
 }  // namespace
 
-extern "C" __global__ void renderVmmTex2DLodBenchmark( hip_demand::vmm::DeviceContext context,
+extern "C" __global__ void renderVmmTex2DLodBenchmark( hip_demand::DeviceContextBlock block,
                                                        uint8_t*                       output,
                                                        uint32_t                       outputWidth,
                                                        uint32_t                       outputHeight,
@@ -29,6 +29,9 @@ extern "C" __global__ void renderVmmTex2DLodBenchmark( hip_demand::vmm::DeviceCo
     const uint32_t y = blockIdx.y * blockDim.y + threadIdx.y;
     if( x >= outputWidth || y >= outputHeight )
         return;
+
+    // The device context of the VMM backend, out of the block of the launch.
+    const hip_demand::vmm::DeviceContext& context = hip_demand::vmm::deviceContext( block );
 
     const float  u            = ( static_cast<float>( x ) + 0.5f ) / static_cast<float>( outputWidth );
     const float  v            = ( static_cast<float>( y ) + 0.5f ) / static_cast<float>( outputHeight );

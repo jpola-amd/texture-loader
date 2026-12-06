@@ -1,5 +1,3 @@
-#include <DemandLoading/VmmDemandTextureLoader.h>
-
 #define STB_IMAGE_WRITE_IMPLEMENTATION
 #include "vmm_loader_common.h"
 
@@ -323,21 +321,20 @@ class HipMipmappedTexture
     hipTextureObject_t  texture_        = 0;
 };
 
+// Launches until a pass has no request: the texture is resident then for what the kernel samples.
+// Each pass is one launch of the loader: launchPrepare() fills the block, the kernel takes the device context out
+// of it, and processRequests() gets the same block.
 template <class Launch>
-void makeVmmTextureResident( hip_demand::vmm::DemandTextureLoader& loader,
-                             hipStream_t                           stream,
-                             hip_demand::vmm::DeviceContext&       context,
-                             uint32_t                              maxPasses,
-                             Launch&&                              launch )
+void makeVmmTextureResident( hip_demand::DemandTextureLoader& loader, hipStream_t stream, uint32_t maxPasses, Launch&& launch )
 {
-    using namespace hip_demand::vmm;
-
     for( uint32_t pass = 1; pass <= maxPasses; ++pass )
     {
-        loader.launchPrepare( stream, context );
-        launch( context );
+        hip_demand::DeviceContextBlock block{};
+        loader.launchPrepare( stream, block );
+        requireVmmBlock( block );
+        launch( block );
 
-        Ticket ticket = loader.processRequests( stream, context );
+        hip_demand::Ticket ticket = loader.processRequests( stream, block );
         ticket.wait();
         HIP_CHECK( hipStreamSynchronize( stream ) );
         if( ticket.numTasksTotal() == 0 )
@@ -383,19 +380,19 @@ BenchmarkTimes benchmarkTex2DLod( const fs::path&                               
                                   const fs::path&                                 vmmOutputPath,
                                   const fs::path&                                 nativeOutputPath )
 {
-    using namespace hip_demand::vmm;
-
     uint32_t renderWidth      = outputWidth;
     uint32_t renderHeight     = outputHeight;
     float    selectedMipLevel = mipLevel;
 
-    Options options{};
-    options.maxTextures      = 1;
-    options.maxVirtualPages  = 64 * 1024;
-    options.maxPhysicalPages = 64 * 1024;
-    options.maxRequests      = 8192;
-    options.enableEviction   = false;
-    options.maxEvictedPages  = 0;
+    // The memory budget is a number of bytes: here that of 64 * 1024 pages of the VMM backend. Eviction is off.
+    hip_demand::Options options{};
+    options.backend             = hip_demand::Backend::Vmm;
+    options.maxTextures         = 1;
+    options.maxRequests         = 8192;
+    options.maxTextureBytes     = vmmPageBytes * 64 * 1024;
+    options.enableEviction      = false;
+    options.vmm.maxVirtualPages = 64 * 1024;
+    options.vmm.maxEvictedPages = 0;
 
     const fs::path kernelPath = executableDir / "vmm_loader_sampler_benchmark_kernel.co";
     if( !fs::exists( kernelPath ) )
@@ -410,26 +407,36 @@ BenchmarkTimes benchmarkTex2DLod( const fs::path&                               
 
     BenchmarkTimes times{};
     {
-        auto              loader = createDemandTextureLoader( options );
-        TextureDescriptor descriptor{};
+        hip_demand::DemandTextureLoader loader( options );
+        // The stream lives longer than the loader. This object is declared after the loader, so the stream is
+        // synchronized before the destructor of the loader, also when an exception leaves this scope.
+        const StreamSynchronizer synchronizeBeforeLoaderEnds( gpu.stream );
+
+        hip_demand::TextureDescriptor descriptor{};
         descriptor.addressMode[0]   = hipAddressModeClamp;
         descriptor.addressMode[1]   = hipAddressModeClamp;
         descriptor.filterMode       = hipFilterModeLinear;
         descriptor.mipmapFilterMode = mipmapFilterMode;
         descriptor.normalizedCoords = true;
-        loader->createTexture( image, descriptor );
+        loader.createTexture( image, descriptor );
 
-        DeviceContext context{};
-        const auto    launchVmmKernel = [&]( const DeviceContext& deviceContext ) {
-            DeviceContext mutableContext = deviceContext;
-            void* arguments[] = { &mutableContext, &gpu.output, &renderWidth, &renderHeight, &selectedMipLevel };
+        // The kernel gets the block by value and takes the device context of the VMM backend out of it.
+        const auto launchVmmKernel = [&]( hip_demand::DeviceContextBlock& block ) {
+            void* arguments[] = { &block, &gpu.output, &renderWidth, &renderHeight, &selectedMipLevel };
             HIP_CHECK( hipModuleLaunchKernel( module.vmmTex2DLodKernel(), gridWidth, gridHeight, 1, blockWidth,
                                               blockHeight, 1, 0, gpu.stream, arguments, nullptr ) );
         };
-        makeVmmTextureResident( *loader, gpu.stream, context, maxWarmupPasses, launchVmmKernel );
+        makeVmmTextureResident( loader, gpu.stream, maxWarmupPasses, launchVmmKernel );
 
-        const auto launchVmm  = [&] { launchVmmKernel( context ); };
+        // The measured kernel launches are one launch of the loader: one launchPrepare() before them, and one
+        // processRequests() after them. A block is valid for the launch that follows its launchPrepare() only, so
+        // the measurement has a block of its own. The two calls of the loader are outside the measured time.
+        hip_demand::DeviceContextBlock block{};
+        loader.launchPrepare( gpu.stream, block );
+        requireVmmBlock( block );
+        const auto launchVmm  = [&] { launchVmmKernel( block ); };
         times.vmmMilliseconds = measureQueuedRenderCalls( gpu.stream, callCount, batchSize, launchVmm );
+        loader.processRequests( gpu.stream, block ).wait();
         if( saveOutputImages )
             saveGpuOutput( vmmOutputPath, gpu.stream, gpu.output, renderWidth, renderHeight, outputChannels );
     }
