@@ -436,7 +436,13 @@ BenchmarkTimes benchmarkTex2DLod( const fs::path&                               
         requireVmmBlock( block );
         const auto launchVmm  = [&] { launchVmmKernel( block ); };
         times.vmmMilliseconds = measureQueuedRenderCalls( gpu.stream, callCount, batchSize, launchVmm );
-        loader.processRequests( gpu.stream, block ).wait();
+
+        // A request of the measured launches says that they sampled a tile that was not resident: the time is then
+        // not that of the sampler with a resident texture.
+        hip_demand::Ticket measuredPass = loader.processRequests( gpu.stream, block );
+        measuredPass.wait();
+        if( measuredPass.numTasksTotal() != 0 )
+            throw std::runtime_error( "VMM benchmark texture was not resident in the measured launches" );
         if( saveOutputImages )
             saveGpuOutput( vmmOutputPath, gpu.stream, gpu.output, renderWidth, renderHeight, outputChannels );
     }
