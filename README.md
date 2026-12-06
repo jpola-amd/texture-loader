@@ -494,7 +494,7 @@ struct TextureDescriptor
 
 ### Device-Side API
 
-A kernel takes the typed context out of the block and gives it to a lookup. The two headers have the same lookups with other signatures.
+A kernel takes the typed context out of the block and gives it to a lookup. The two headers have lookups with the same names and with other signatures.
 
 | | `DemandLoading/TextureSampling.h` | `DemandLoading/VmmTextureSampling.h` |
 |---|---|---|
@@ -609,7 +609,7 @@ A launch and its request pass:
 - `processRequests()` throws `std::invalid_argument` for a block that it refuses.
 - `processRequests()` throws `std::runtime_error` for a HIP error or a limit on the thread of the caller.
 - A read that the image source failed does not throw, in each backend. What failed is resident and reads as zero, and `Statistics::numFailedReads` counts it. The loader logs it one time for the texture, at the level `Warn`. No launch requests it again, so the launches of a client come to their end.
-- A failed read is a read function of the image source that returns false or that throws an exception. The type of the exception makes no difference.
+- A read fails in two cases: the read function of the image source returns false, or it throws an exception. The type of the exception makes no difference.
 
 `unloadTexture()` ignores an id that no texture has. The call makes no HIP call, and the loader logs the first such id.
 
