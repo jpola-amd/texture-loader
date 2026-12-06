@@ -608,6 +608,44 @@ A launch and its request pass:
 
 By default the loader writes no log. After `hip_demand::setLogLevel( hip_demand::LogLevel::Error )` of `DemandLoading/Logging.h`, it writes its error lines. The log goes to the standard error stream.
 
+### Where the Backends Differ
+
+One class cannot hide each difference of the two backends. The table has the common rule for each case, and what each backend does.
+
+| Topic | The rule | Hardware backend | VMM backend |
+|---|---|---|---|
+| When an image is opened | In `createTexture()`, or later | The first `createTexture()` with the image source opens the image. A later call with the same image source makes no call of the source | The loader opens the image after the first launch that samples one of its textures, or in `launchPrepare()` with `vmm.preloadTextures`. It opens the image one time |
+| A source that cannot be opened | No endless loop | `createTexture()` throws, and it registers nothing | The texture is empty: a lookup returns zero and says "resident", and no launch requests the texture again. The loader logs the failure one time, and `Statistics::numFailedOpens` counts the texture |
+| A read that fails | No endless loop. What failed is resident and reads as zero | The whole texture reads as zero, also after a failed read of one mip level only | The tile or the mip tail that failed reads as zero |
+| Two calls with one image source | A new id for each call. The image is shared: the loader reads it and holds it on the device one time. Each id samples with its own descriptor | Each id has a texture object of its own on the pixels of the image. See the notes below for `sRGB` | The loader reads, copies and maps each tile and each mip tail one time. A tile that one id loaded is resident for the other |
+| When an unload frees memory | At the latest in the `launchPrepare()` of the next launch. Complete the ticket of the last pass before that call | In the call, with HIP calls. While another thread loads the image in a request pass, the memory goes at the end of that load | In the next `launchPrepare()`. The call makes no HIP call. While a ticket is not complete, the unload waits for a later `launchPrepare()` |
+| `abort()` | No HIP call. Nothing is called after it | No ticket is in work: a pass does its work in the call of `processRequests()` | `abort()` completes each ticket that is in work |
+| What a complete ticket means | The pass is at its end. It does not say that a texture is resident | `processRequests()` returns a complete ticket | The ticket completes at the end of the work of the loader threads |
+| The memory budget | One field in bytes, `Options::maxTextureBytes` | Bytes of whole textures | Bytes of tiles. See "The Memory Budget" |
+| What a request is | One entry of the request list of a launch | One texture | One resource: a tile, a mip tail, the metadata of a texture or a cascade |
+| More requests than `Options::maxRequests` | The requests that have no room are lost. A later launch records them again | `Statistics::requestOverflow` is true, and the loader logs a line at the level `Warn` | The statistics give no sign |
+| An error on a thread of the loader | The log, one time for each texture, and `Statistics::numFailedRequests` | Only for a pass that loads two or more textures | For each request of a pass |
+| What the device needs | - | HIP texture objects | HIP virtual memory management |
+| The kernels of the loader | The client deploys no kernels file for the loader | The loader has no kernel of its own | The kernels are inside the DLL. No file goes beside it |
+
+Notes:
+
+- The same image source is the same `ImageSource` object. `getHash()` has no part, and the loader does not call it. A wrapper around a source is another image source.
+- `unloadTexture()` of one id frees the memory of each id of its image source. The other ids request it again.
+- Hardware backend: a load of the pixels of an image makes each id resident that is registered for the image at that time. The first launch that samples a later id of the image requests that id, and the loader then reads nothing.
+- Hardware backend and `sRGB`: an image of `HIP_AD_FORMAT_UNSIGNED_INT8` shares its pixels between its ids with `TextureDescriptor::sRGB` and its ids without it. For another format the loader converts the pixels from sRGB itself. The ids of such an image with `sRGB` and its ids without it then have pixels of their own.
+- VMM backend: an image that did not open stays empty until the loader is destroyed. The loader does not open it again, also not after `unloadTexture()`.
+- Hardware backend: `unloadTexture()`, `unloadAll()` and an eviction free a texture that reads as zero, and the next request reads the image again.
+
+### Not in the Public Class Now
+
+These functions are not in the public class now. They come later:
+
+- **UDIM.** A function that registers a grid of images as one texture. The device header of the VMM backend has the lookup `vmm::tex2DGradUdim()` already.
+- **A texture from a file name.** In a build with OpenImageIO, `createImageSource( filename )` makes an image source for a file, and `createTexture()` takes it.
+- **A texture from pixels in memory.** The client gives the pixels in an image source of its own. [docs/ImageSource.md](docs/ImageSource.md) has an example of such a class.
+- **The controls of the eviction.** A priority for each texture. For a loader that exists: a change of the budget, and a switch for the eviction. `Options::maxTextureBytes` and `Options::enableEviction` set the budget and the switch for the life of the loader.
+
 ## Performance Considerations
 
 ### Request Buffer Sizing
