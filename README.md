@@ -1,6 +1,6 @@
 # HIP Demand Texture Loader
 
-**Efficient on-demand texture streaming for AMD GPUs using HIP/ROCm.** Inspired by NVIDIA OptiX Demand Loading but simplified for whole-texture loading. Features multi-pass rendering, LRU eviction, the mip levels of the image source, and Visual Studio 2022 support via HIP Module API.
+**On-demand texture loading for AMD GPUs with HIP and ROCm.** The demand loading library of the NVIDIA OptiX Toolkit is the model for the design. One loader class, `hip_demand::DemandTextureLoader`, has two backends. The hardware backend holds whole textures in HIP texture objects. The VMM backend holds tiles of 64 KiB in virtual memory. A client selects the backend in the options of the loader. The build supports Visual Studio 2022 through the HIP Module API.
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![ROCm](https://img.shields.io/badge/ROCm-6.4+-green.svg)](https://rocmdocs.amd.com/)
@@ -8,16 +8,17 @@
 
 ## Features
 
-- ✅ **On-Demand Loading**: Stream textures only when needed by shaders
-- ✅ **Memory Management**: LRU eviction keeps memory usage under control
+- ✅ **On-Demand Loading**: A registration reads no pixel. The loader reads the pixels that a launch requests
+- ✅ **One Class, Two Backends**: `Options::backend` selects the hardware backend or the VMM backend. The client code is the same for both
+- ✅ **Memory Budget**: `Options::maxTextureBytes` is one field in bytes. The hardware backend evicts whole textures, and the VMM backend evicts tiles
 - ✅ **Mip Levels**: A texture has the mip levels of its image source. `createMipMapImageSource()` builds a chain with a box filter for an image with one level
-- ✅ **Multi-Pass Rendering**: Automatically handles missing textures across passes
-- ✅ **Thread-Safe**: Concurrent texture loading and rendering
+- ✅ **Multi-Pass Rendering**: A launch records what is missing. The request pass loads it, and the next launch samples it
+- ✅ **Loader Threads**: The loader reads the images on threads of its own. `Options::maxThreads` sets their number
 - ✅ **Visual Studio 2022**: Full support via HIP Module API
-- ✅ **Error Handling**: Comprehensive HIP error checking on all API calls
-- ✅ **Request Overflow Detection**: Monitors and reports request buffer status
-- ✅ **Flexible Image Loading**: Built-in stb_image support with optional OpenImageIO for advanced formats (EXR, HDR, etc.)
-- ✅ **Unit Tests**: Comprehensive test suite using Google Test
+- ✅ **Errors**: A function reports an error with a standard exception. A failure on a thread of the loader goes to the log and into the statistics
+- ✅ **Request Overflow**: The hardware backend reports a launch with more requests than `Options::maxRequests` in `Statistics::requestOverflow`
+- ✅ **Image Sources**: The loader reads each image through the interface `hip_demand::ImageSource`. A build with OpenImageIO has an image source for files (EXR, HDR, TIFF and more)
+- ✅ **Unit Tests**: A test suite with Google Test
 
 ## Quick Start
 
@@ -32,7 +33,10 @@ cmake -B build -S . -G "Visual Studio 17 2022" -A x64 `
       -DBUILD_EXAMPLES=ON -DUSE_OIIO=ON
 cmake --build build --config Release
 cmake --build build --config Debug
-.\build\Release\texture_loader_example.exe
+# An example loads its kernels file from the current folder.
+Push-Location build\Release
+.\texture_loader_example.exe
+Pop-Location
 ```
 
 The pinned [vcpkg manifest](vcpkg.json) always supplies stb, adds OpenImageIO
@@ -53,7 +57,9 @@ cmake --build build --config Release
 # Build with examples
 cmake -S . -B build -G "Visual Studio 17 2022" -A x64 -DBUILD_EXAMPLES=ON
 cmake --build build --config Release
-.\build\Release\texture_loader_example.exe
+Push-Location build\Release
+.\texture_loader_example.exe
+Pop-Location
 ```
 
 **Advanced: Custom OpenImageIO Build**:
@@ -71,10 +77,10 @@ Copy-Item cmake_configure_vs17_oiio.cmd.example cmake_configure_vs17.cmd
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
 cmake --build build
 
-# With examples
+# With examples. An example loads its kernels file from the current folder.
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DBUILD_EXAMPLES=ON
 cmake --build build
-./build/texture_loader_example
+(cd build && ./texture_loader_example)
 
 # With unit tests
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTS=ON
@@ -96,38 +102,38 @@ See [BUILD.md](BUILD.md) for detailed build instructions.
 
 ### Core Components
 
-1. **DemandTextureLoader**: Main API for creating and managing demand-loaded textures
-2. **DeviceContext**: GPU-side data structure passed to kernels for texture access
-3. **TextureSampling.h**: Device-side sampling functions that check residency and record requests
-4. **Request Buffer**: Tracks which textures were requested during kernel execution
+1. **`DemandTextureLoader`**: The host class. It registers the images, prepares each launch and loads what a launch requested
+2. **`DeviceContextBlock`**: The device context of the loader for one launch, with a backend tag. The client gives it to its kernels
+3. **`TextureSampling.h` and `VmmTextureSampling.h`**: The device lookups of the hardware backend and of the VMM backend. A lookup examines the residence and records a request
+4. **`ImageSource`**: The interface through which the loader reads the pixels of an image
 
 ### How It Works
 
 ```
 ┌─────────────────┐
-│  Create Textures│  (Not loaded yet)
-│  (metadata only)│
+│ Create Textures │  (Not loaded yet)
+│ (register only) │
 └────────┬────────┘
          │
          ▼
 ┌─────────────────┐
-│ Launch Prepare  │  Update device context
+│ Launch Prepare  │  Fill the device context block
 └────────┬────────┘
          │
          ▼
 ┌─────────────────┐
 │  Render Kernel  │  Sample textures
-│                 │  → Record missing IDs
+│                 │  → Record what is missing
 └────────┬────────┘
          │
          ▼
 ┌─────────────────┐
-│Process Requests │  Load requested textures
-│                 │  → Create HIP texture objects
+│Process Requests │  Load what the launch requested:
+│                 │  whole textures, or tiles
 └────────┬────────┘
          │
          ▼
-    (Repeat until all textures resident)
+    (Repeat until a launch requests nothing)
 ```
 
 ## Building
@@ -137,6 +143,7 @@ See [BUILD.md](BUILD.md) for comprehensive build instructions including:
 - Windows Visual Studio 2022 setup
 - Linux build instructions  
 - HIP Module API configuration
+- The example programs
 - Troubleshooting guide
 
 ## Usage
@@ -648,44 +655,34 @@ These functions are not in the public class now. They come later:
 
 ## Performance Considerations
 
-### Request Buffer Sizing
+### The Request List
 
-The `maxRequests` parameter is critical for performance:
+`Options::maxRequests` is the most requests that one request pass takes from one launch.
+
+- If a launch records more requests, the requests that have no room are lost. A later launch records them again, so the render needs more passes.
+- Hardware backend: a request is one texture. With `HIP_ENABLE_WARP_SYNC_BUILTINS`, the lanes of one wave that sample one texture record one request.
+- Hardware backend: a kernel that samples one texture for each pixel records one request for each pixel at the most. This value then has room for each request of a launch:
 
 ```cpp
-// Worst case: every pixel requests a texture
 options.maxRequests = renderWidth * renderHeight;
-
-// Example for 1920×1080:
-options.maxRequests = 1920 * 1080;  // ~8 MB GPU memory
 ```
 
-**Too small** → Buffer overflow → Multiple passes to discover all textures  
-**Optimal** → width×height → Single pass texture discovery  
-**Too large** → Wastes GPU memory
+- Hardware backend: the request list has 4 bytes for each entry, on the device and in pinned host memory. `Statistics::requestOverflow` and `Statistics::numRequests` show a list that is too small.
+- VMM backend: a request is one resource. A resource is a tile, a mip tail, the metadata of a texture or a cascade.
 
-### Memory Management
+### Memory
 
-- `maxTextureBytes` is the memory budget in bytes. The default is 0, which is no limit. The number has another
-  meaning in each backend:
-  - Hardware loader: bytes of whole textures. The loader evicts whole textures. Set it to 50-70% of GPU memory.
-  - VMM loader: bytes of tiles. The loader rounds the value down to pages of 64 KiB. A value from 1 to 65,535 throws
-    `std::invalid_argument`. The tiles of one launch can go beyond the budget: see `VmmOptions::strictPhysicalLimit`.
-- Enable `enableEviction` for large texture sets
-- Disable eviction if working set fits in memory (faster)
-- Monitor with `getStatistics()`: `residentTextureBytes` and `numResidentTextures` (hardware loader),
-  `residentTileBytes` (VMM loader)
+- "The Memory Budget" says what `Options::maxTextureBytes` means in each backend.
+- With no budget (`maxTextureBytes` of 0) the loader evicts nothing.
+- Monitor the memory with `getStatistics()`: `residentTextureBytes` and `numResidentTextures` (hardware backend), `residentTileBytes` and `peakResidentTileBytes` (VMM backend).
 
 ### Mip Levels
 
-A texture has the mip levels of its image source. The loader builds no level.
+A texture has the mip levels of its image source. No backend builds a level.
 
 - An image source with the full chain gives a texture with that chain.
 - An image source with one level gives a texture with one level. Such a texture aliases when it is minified.
-- An image source with a part of the chain gives a texture with that part. A lookup beyond the last level reads
-  the last level.
-- `createTexture(filename)` gives one level. In a build with OpenImageIO it gives the levels of the file.
-- `createTextureFromMemory()` gives one level.
+- An image source with a part of the chain gives a texture with that part. A lookup beyond the last level reads the last level.
 
 For an image with one level and a full chain, give the image in a `MipMapImageSource`. It builds the chain with a
 box filter at the first read:
@@ -693,56 +690,32 @@ box filter at the first read:
 ```cpp
 #include "ImageSource/MipMapImageSource.h"
 
-auto image = hip_demand::createMipMapImageSource(source);
-uint32_t id = loader.createTexture(image, desc);
+auto image = hip_demand::createMipMapImageSource( source );
+uint32_t id = loader.createTexture( image, desc );
 ```
 
 A full chain increases the memory of a texture by about 33%.
 
 ## Implementation Notes
 
-### Architecture Comparison
+### The Two Backends and the OptiX Toolkit
 
-| Feature | OptiX Demand Loading | HIP Demand Loader |
-|---------|---------------------|-------------------|
-| Granularity | 64KB tiles | Whole textures |
-| Hardware | CUDA sparse textures | Standard HIP textures |
-| Memory Efficiency | Excellent (sub-texture) | Good (whole texture) |
-| Complexity | High | Low |
-| Best For | Huge textures (8K+) | Many medium textures |
-| AMD GPU Support | ❌ No | ✅ Yes |
+| | OptiX Toolkit Demand Loading | Hardware backend | VMM backend |
+|---------|---------------------|-------------------|-------------------|
+| What is loaded | 64KB tiles | Whole textures | Tiles of 64 KiB, and one mip tail for each texture |
+| Where the pixels are | CUDA sparse textures | HIP texture objects | Pages of virtual memory that the loader maps |
+| AMD GPU | ❌ No | ✅ Yes | ✅ Yes, on a device with HIP virtual memory management |
 
-### Key Differences from OptiX
+- The hardware backend needs the device memory of each whole texture that a launch samples.
+- The VMM backend needs the device memory of the tiles that a launch samples.
 
-**OptiX Approach**:
-- Tile-based sparse textures (requires hardware support)
-- 64KB tiles loaded on demand
-- Virtual texture addressing
-- CUDA-only
+### Image Sources
 
-**Our Approach**:
-- Whole-texture loading (simpler, more compatible)
-- LRU eviction manages memory
-- Standard HIP texture objects
-- Works on all AMD GPUs with HIP support
+The loader reads each image through `hip_demand::ImageSource`. [docs/ImageSource.md](docs/ImageSource.md) has the rules for an image source.
 
-### Image Loading Backends
-
-The loader supports two image loading backends:
-
-**Built-in (stb_image)**:
-- Default backend, always available
-- Supports: PNG, JPG, BMP, TGA, PSD, GIF
-- Lightweight, no external dependencies
-- UINT8 format only
-
-**Optional (OpenImageIO)**:
-- Enable with `-DUSE_OIIO=ON` during CMake configuration
-- Supports: EXR, HDR, TIFF (16/32-bit), and 100+ formats
-- Production-grade format handling
-- Automatic format detection and conversion
-- Thread-safe with statistics tracking
-- Used automatically when available, falls back to stb_image
+**With OpenImageIO** (`-DUSE_OIIO=ON`):
+- The library has `OIIOReader`, an image source for a file. `createImageSource( filename )` makes one.
+- OpenImageIO reads EXR, HDR, TIFF (16/32-bit) and more formats.
 
 ```bash
 # Build with OpenImageIO support
@@ -750,13 +723,9 @@ cmake -S . -B build -DUSE_OIIO=ON
 cmake --build build
 ```
 
-**When to use OpenImageIO**:
-- HDR/EXR workflows (VFX, film production)
-- 16/32-bit per channel textures
-- Advanced format requirements
-- Professional production pipelines
-
-The loader automatically tries OIIO first (if enabled), then falls back to stb_image if OIIO fails or isn't available.
+**Without OpenImageIO** (the default):
+- The library has no image source for a file. The client writes an image source of its own.
+- `MipMapImageSource` and `TiledImageSource` are in each build. They give a mip chain and tiles to an image source that has none.
 
 ### Visual Studio 2022 Support
 
@@ -764,59 +733,48 @@ This project uses the **HIP Module API** for Visual Studio compatibility:
 
 - Device code compiled separately with `hipcc` to `.co` files
 - Runtime loading via `hipModuleLoad` and `hipModuleLaunchKernel`
-- The kernels of the VMM loader are inside the library. A client deploys no `.co` file for the loader
+- The kernels of the VMM backend are inside the library. A client deploys no `.co` file for the loader
 - Works with any CMake generator (VS, Ninja, Make)
 - Custom `cmake/FindHIP.cmake` module handles compilation
 
 See [BUILD.md](BUILD.md) for details on the Module API approach.
 
-### Thread Safety
+### Threads
 
-- `processRequests()`: Fully thread-safe with mutex protection
-- Multiple loaders can coexist (use separate streams)
-- Texture loading gathers metadata under lock, loads outside lock
-- No race conditions in request processing
+- Use one stream for the launches of one loader. The loader is not made for more than one stream.
+- Complete the ticket of a pass before the next `launchPrepare()`.
+- The loader reads the images on threads of its own. An image source must be safe to call from more than one thread at the same time.
+- `abort()` can come from each thread, also while another thread is inside a function of the loader.
+- Before the destructor, make sure that no other thread is inside a function of the loader.
 
-### Error Handling
+### HIP Errors
 
-All HIP API calls are checked with progressive cleanup:
+What a HIP error leaves:
 
-```cpp
-hipError_t err = hipMallocArray(&array, ...);
-if (err != hipSuccess) {
-    // Clean up partial allocations
-    if (texObj) hipDestroyTextureObject(texObj);
-    return false;
-}
-```
-
-No memory leaks even on error paths.
+- A constructor that throws leaves no HIP resource and no thread.
+- A registration that throws registers nothing.
+- A load that fails with a HIP error leaves its texture not resident, and a later request loads it again.
 
 ## Project Status
 
 ### Completed Features
 
-- ✅ Core demand loading system
+- ✅ One loader class for the hardware backend and the VMM backend
 - ✅ Multi-pass rendering with request recording
-- ✅ LRU eviction with accurate memory tracking
+- ✅ A memory budget, with the eviction of whole textures (hardware backend) and of tiles (VMM backend)
 - ✅ Mip levels of the image source, and `MipMapImageSource` for an image with one level (box filter)
-- ✅ Thread-safe texture loading
-- ✅ Comprehensive HIP error checking
-- ✅ Request buffer overflow detection
+- ✅ Image reads on the threads of the loader
+- ✅ Standard exceptions for the errors of each function
+- ✅ Request overflow detection (hardware backend)
 - ✅ Visual Studio 2022 support (Module API)
-- ✅ File and memory-based texture creation
-- ✅ Flexible addressing and filtering modes
+- ✅ Address modes and filter modes for each texture
+- ✅ An image source for files, with OpenImageIO
 
 ### Future Enhancements
 
-- [ ] Parallel texture loading (multi-threaded CPU)
+- [ ] The functions of "Not in the Public Class Now"
 - [ ] Texture compression (BC/DXT formats)
-- [ ] OpenEXR/HDR texture support
 - [ ] Texture atlasing for small textures
-- [ ] Advanced eviction (frequency-based, priority-based)
-- [ ] Async texture creation (overlap with rendering)
-- [ ] UDIM texture support for production rendering
-- [ ] Preloading hints API
 
 ## License
 
@@ -827,7 +785,7 @@ MIT License - See [LICENSE](LICENSE) file for details.
 Inspired by **NVIDIA OptiX Toolkit Demand Loading**:  
 https://github.com/NVIDIA/optix-toolkit/tree/master/DemandLoading
 
-Reference implementation studied for architectural patterns, adapted for whole-texture loading on HIP/ROCm.
+Reference implementation studied for architectural patterns, adapted for HIP/ROCm.
 
 ## Contributing
 
