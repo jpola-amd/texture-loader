@@ -2,14 +2,13 @@
 #include "TextureSamplingTestData.h"
 #include <DemandLoading/TextureSampling.h>
 
-extern "C" __global__ void sampleLegacyTextures(
-    hip_demand::DeviceContext context, const hip_demand::test::SamplingInput* inputs,
-    hip_demand::test::SamplingResult* outputs, uint32_t count) {
+namespace {
+
+// One lookup through a typed context. Each kernel below inlines it.
+__device__ __forceinline__ void sampleOne(const hip_demand::DeviceContext& context,
+                                          const hip_demand::test::SamplingInput& input,
+                                          hip_demand::test::SamplingResult& output) {
     using namespace hip_demand::test;
-    const uint32_t index = blockIdx.x * blockDim.x + threadIdx.x;
-    if (index >= count)
-        return;
-    const auto& input = inputs[index];
     float4 value = input.defaultColor;
     bool resident = false;
     switch (input.path) {
@@ -84,7 +83,42 @@ extern "C" __global__ void sampleLegacyTextures(
         resident = hip_demand::tex2DGradLinearMip(context, input.textureId, input.u, input.v, input.ddx,
                                                   input.ddy, input.lod, value, input.defaultColor);
         break;
+    case SamplingPath::OtkCubic:
+        value = hip_demand::tex2DCubic<float4>(context, input.textureId, input.u, input.v, input.ddx, input.ddy,
+                                               static_cast<unsigned int>(input.lod), &resident);
+        break;
+    case SamplingPath::PagingAddress: {
+        const unsigned long long address = hip_demand::pagingMapOrRequest(context, input.textureId, &resident);
+        value = make_float4(__uint_as_float(static_cast<unsigned int>(address)),
+                            __uint_as_float(static_cast<unsigned int>(address >> 32)), 0, 0);
+        break;
     }
-    outputs[index].value = value;
-    outputs[index].resident = resident ? 1u : 0u;
+    }
+    output.value = value;
+    output.resident = resident ? 1u : 0u;
+}
+
+} // namespace
+
+// The lookups for a client whose kernel takes the typed context: the host takes it out of the block
+// of the launch. One test compares this kernel with the kernel below.
+extern "C" __global__ void sampleLegacyTextures(
+    hip_demand::DeviceContext context, const hip_demand::test::SamplingInput* inputs,
+    hip_demand::test::SamplingResult* outputs, uint32_t count) {
+    const uint32_t index = blockIdx.x * blockDim.x + threadIdx.x;
+    if (index >= count)
+        return;
+    sampleOne(context, inputs[index], outputs[index]);
+}
+
+// The kernel of the sampling tests. The lookups for a client whose kernel takes the block of a launch:
+// the kernel takes the typed context out of the block. hip_demand::deviceContext() is a cast of the
+// bytes at offset 16, with no check.
+extern "C" __global__ void sampleTexturesThroughBlock(
+    hip_demand::DeviceContextBlock block, const hip_demand::test::SamplingInput* inputs,
+    hip_demand::test::SamplingResult* outputs, uint32_t count) {
+    const uint32_t index = blockIdx.x * blockDim.x + threadIdx.x;
+    if (index >= count)
+        return;
+    sampleOne(hip_demand::deviceContext(block), inputs[index], outputs[index]);
 }

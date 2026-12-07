@@ -5,7 +5,7 @@ using namespace hip_demand;
 
 // Atlas stress: many tiles, each can switch textures per pass to churn residency.
 __device__ __forceinline__ void renderKernel(
-    DeviceContext ctx,
+    const DeviceContext& ctx,
     float4* output,
     int width, int height,
     const uint32_t* textureIds,
@@ -46,12 +46,13 @@ __device__ __forceinline__ void renderKernel(
 }
 
 extern "C" __global__ void renderKernelWrapper(
-    DeviceContext ctx,
+    DeviceContextBlock block,
     float4* output,
     int width, int height,
     const uint32_t* textureIds,
     int numTextures,
     int pass)
 {
-    renderKernel(ctx, output, width, height, textureIds, numTextures, pass);
+    // The device context of the hardware backend, out of the block of the launch.
+    renderKernel(hip_demand::deviceContext(block), output, width, height, textureIds, numTextures, pass);
 }

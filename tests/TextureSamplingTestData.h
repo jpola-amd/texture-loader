@@ -17,7 +17,11 @@ enum class SamplingPath : uint32_t {
     // Cubic samples with the gradients and uses lod as the filter mode (2 bicubic, 3 smart bicubic).
     Cubic,
     // Gradient sample with a software mip blend; lod is the anisotropy of the footprint.
-    LinearMip
+    LinearMip,
+    // The OptiX Toolkit-style template of Cubic.
+    OtkCubic,
+    // pagingMapOrRequest(): x and y hold the bits of the low and the high half of the returned address.
+    PagingAddress
 };
 
 struct SamplingInput {

@@ -14,6 +14,7 @@ discovery are unchanged.
 - [Prerequisites](#prerequisites)
 - [Windows Build](#windows-build-visual-studio-2022)
 - [Linux Build](#linux-build)
+- [Examples](#examples)
 - [HIP Module API](#hip-module-api)
 - [GPU Architecture](#gpu-architecture-configuration)
 - [Troubleshooting](#troubleshooting)
@@ -96,7 +97,10 @@ cmake --build build\oiio --config Debug --parallel
 ctest --test-dir build\oiio -C Release --output-on-failure
 ctest --test-dir build\oiio -C Debug --output-on-failure
 
-.\build\oiio\Release\texture_loader_example.exe
+# An example loads its kernels file from the current folder.
+Push-Location build\oiio\Release
+.\texture_loader_example.exe
+Pop-Location
 ```
 
 The standard `x64-windows` triplet provides both Release and Debug libraries.
@@ -125,8 +129,10 @@ cmake -S . -B build -G "Visual Studio 17 2022" -A x64 -DBUILD_EXAMPLES=ON
 cmake --build build --config Release
 cmake --build build --config Debug
 
-# 3. Run
-.\build\Release\texture_loader_example.exe
+# 3. Run. An example loads its kernels file from the current folder.
+Push-Location build\Release
+.\texture_loader_example.exe
+Pop-Location
 ```
 
 ### Custom HIP Path
@@ -218,6 +224,79 @@ With vcpkg disabled, stb defaults to the bundled `external/stb` headers unless
 overridden. Tests use an installed GTest package if available, otherwise the
 existing FetchContent fallback downloads GoogleTest.
 
+## Examples
+
+`BUILD_EXAMPLES=ON` builds the example programs. [README.md](README.md#the-examples) says what each example does.
+
+| Target | Built with | Kernels file |
+|--------|------------|--------------|
+| `texture_loader_example` | `BUILD_EXAMPLES=ON` | `render_kernel.co` |
+| `tiled_render_example` | `BUILD_EXAMPLES=ON` | `tiled_render_kernel.co` |
+| `mega_texture_example` | `BUILD_EXAMPLES=ON` | `mega_texture_kernel.co` |
+| `atlas_render_example` | `BUILD_EXAMPLES=ON` | `atlas_render_kernel.co` |
+| `path_tracing_example` | `BUILD_EXAMPLES=ON` | `path_tracing_kernel.co` |
+| `benchmark_suite` | `BUILD_EXAMPLES=ON` | `benchmark_kernel.co` |
+| `oiio_formats_example` | `BUILD_EXAMPLES=ON` and `USE_OIIO=ON` | None |
+| `vmm_loader_sampler_benchmark` | `BUILD_EXAMPLES=ON` and `USE_OIIO=ON` | `vmm_loader_sampler_benchmark_kernel.co` |
+| `vmm_loader_vram_usage` | `BUILD_EXAMPLES=ON` and `USE_OIIO=ON` | `vmm_loader_vram_usage_kernel.co` |
+
+- The first six examples use the hardware backend. `vmm_loader_sampler_benchmark` and `vmm_loader_vram_usage` use the VMM backend.
+- `oiio_formats_example` and the two VMM examples read image files with OpenImageIO. So the build has them only with `USE_OIIO=ON`.
+- `vmm_loader_vram_usage` uses MemPulse. The build downloads MemPulse from GitHub and builds it. On Linux, MemPulse needs the package `libdrm_amdgpu`.
+- The build puts each kernels file beside its program. The first five examples load the file from the current folder.
+- The two VMM examples read the images of `test_images` in the source tree. The build compiles that path into the programs.
+- Each example writes its output files into the current folder.
+
+```powershell
+# Windows
+cmake -S . -B build -G "Visual Studio 17 2022" -A x64 -DBUILD_EXAMPLES=ON -DUSE_OIIO=ON
+cmake --build build --config Release
+
+# Build one example only
+cmake --build build --config Release --target vmm_loader_sampler_benchmark
+
+# Run the examples from the folder of the programs
+Push-Location build\Release
+.\texture_loader_example.exe
+.\path_tracing_example.exe -w 800 -h 600 -s 4 -f 64 -b 4 -i 8
+.\benchmark_suite.exe --requesters 256
+.\oiio_formats_example.exe ..\..\test_images\checker.exr ..\..\test_images\gradient.hdr
+.\vmm_loader_sampler_benchmark.exe
+Pop-Location
+```
+
+```bash
+# Linux
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DBUILD_EXAMPLES=ON -DUSE_OIIO=ON
+cmake --build build
+(cd build && ./texture_loader_example)
+```
+
+- `path_tracing_example --help` prints the options of that example. The command above has their default values.
+- `benchmark_suite` takes `--debug` and `--requesters <number>`.
+- `oiio_formats_example` takes one image file or more.
+- The other examples take no argument.
+
+### Examples That Are Not Built
+
+Three examples use the interfaces of before the one loader class. Their sources do not compile now, and
+[examples/CMakeLists.txt](examples/CMakeLists.txt) does not build them:
+
+| Example | Sources | Cause |
+|---------|---------|-------|
+| `streaming_scene_example` | `examples/streaming_scene.cpp`, `examples/streaming_scene_kernel.hip` | It sets an eviction priority for each texture. The public class has no function for that now |
+| `async_vs_sync_example` | `examples/async_vs_sync.cpp` | It compared the two request passes of the class of before. The one class has one request pass |
+| `vmm_loader_udim` | `examples/vmm_loader_udim.cpp`, `examples/vmm_loader_udim.hip` | It registers a UDIM grid as one texture. The public class has no function for that now |
+
+`examples/CMakeLists.txt` has one variable for each of them, set to `OFF`: `BUILD_STREAMING_SCENE_EXAMPLE`,
+`BUILD_ASYNC_VS_SYNC_EXAMPLE` and `BUILD_VMM_LOADER_UDIM_EXAMPLE`. The variables are no cache options. Do not set
+one of them to `ON`: the sources of its example do not compile with the one class.
+
+### Known Results of the Examples
+
+- `vmm_loader_vram_usage` ends with exit code 1. It evicts no tile, and it fails its own check for an eviction.
+- `mega_texture_example` and `atlas_render_example` hold more texture memory than the budget that they set. Each of their textures stays resident.
+
 ## HIP Module API
 
 For a HIP-only cross-platform mip-filtering comparison, use the
@@ -260,6 +339,22 @@ hipFunction_t kernel;
 hipModuleGetFunction(&kernel, module, "myKernel");
 hipModuleLaunchKernel(kernel, ...);
 ```
+
+### Kernels of the VMM Loader
+
+The VMM loader has four kernels of its own, in `src/DemandLoading/vmm/VmmTextureLoaderKernels.hip`.
+These kernels are a part of the library:
+
+1. `hipcc` compiles them into `hip_demand_texture_kernels.co` in the build folder.
+2. `cmake/EmbedCodeObject.cmake` writes `generated/VmmKernelsCodeObject.cpp` in the build folder.
+   This file has the bytes of the code object as an array.
+3. The library compiles this file. The loader gives the array to `hipModuleLoadData()`.
+
+The loader reads no code object file at run time. An install has no
+`hip_demand_texture_kernels.co`, and a client does not deploy one. If a file with this name is
+beside the library, the loader ignores it.
+
+The examples and the tests load the code objects of their own kernels from files.
 
 ## GPU Architecture Configuration
 
@@ -380,10 +475,9 @@ ctest --test-dir build -C Release -N -R "^Registration|/Registration|SamplingTes
 ctest --test-dir build -C Release -R "^Registration|/Registration|SamplingTestUtils|LegacyTextureSamplingTest|SamplingHarnessDeviceTest" --output-on-failure
 ```
 
-The [item 01 evidence record](docs/implementation-plan/01-tests-and-registration-errors.md)
-documents the current Windows gfx1201 results. The two authored-mip tests run
-all checks, then report **skipped: expected incorrect behavior** only if their
-numerical differences match the known upstream mip-blend defect on that target.
+The two authored-mip tests run all checks. On Windows with gfx1201 they then
+report **skipped: expected incorrect behavior**. They report it only for
+numerical differences that match the known upstream mip-blend defect on that target.
 Different errors still fail; a corrected runtime passes normally. Expected
 pixels and tolerances are unchanged, and neither these skips nor descriptor
 readback count as filtering qualification. The standalone reproducer remains
@@ -398,11 +492,15 @@ ctest --test-dir build -C Release -N -R "ImageData|SamplingTestUtils|MipRounding
 ctest --test-dir build -C Release -R "ImageData|SamplingTestUtils|MipRoundingUploadTest|GeneratedByteRoundingKeeps" --output-on-failure
 ```
 
-Expected discovery is 82 tests (62 GPU-independent host tests and 20 device
-tests). See the [item 03 evidence record](docs/implementation-plan/03-byte-mip-rounding.md)
-for exact half-up semantics, sRGB/float preservation, runtime identity, and
-independent-platform qualification requirements. Base-only capability fallback
-does not pass the new multilevel preservation tests.
+The command finds 84 tests: 64 host tests that need no GPU, and 20 device
+tests. Base-only capability fallback does not pass the new multilevel
+preservation tests.
+
+The loader builds no mip level now: a texture has the mip levels of its image
+source. The device tests of this command give an image that needs a chain in a
+`MipMapImageSource`. The half-up rounding of item 03 is that of
+`internal::downsampleImage()`. The host tests of `image_data_tests` still hold
+it, and no code of the loader calls that function.
 
 The test suite covers:
 
@@ -410,12 +508,19 @@ The test suite covers:
 |------------|-------------|
 | `TextureInfoTests` | `TextureInfo` struct, `getBytesPerChannel()`, `getTextureSizeInBytes()` |
 | `DemandTextureLoaderTests` | Loader creation, texture creation, device context, statistics, abort |
+| `HardwareAbortTests` | `abort()` of the hardware loader (`VmmRunHardwareAbortTest`): `abort()`, each function after it and the destructor make no HIP call and free nothing. The tests count the HIP calls through the hook of the library |
+| `LoaderClassTests` | The one loader class: its constructor makes the backend of `Options::backend`, it refuses options with no backend and a client that was compiled with another header, and its destructor keeps an aborted implementation of each backend alive. `LoaderHeaderAlone.cpp` is the code of a client with the HIP header and `DemandTextureLoader.h` only |
+| `LoaderContractTests` | The contract of the one loader class. One test body runs for each backend, with the backend as its parameter (`HardwareTextures/LoaderContractTest.*` and `Vmm/LoaderContractTest.*`). The constructor: a loader of each backend, both backends in one process, and options that both refuse. A texture: from its registration to the texels of its image, and one image object through both backends. Two calls of `createTexture()` with one image source: each backend gives two ids that share the image, and each id samples with its own descriptor. An sRGB id and a linear id of one 8-bit image. An image that does not open: the hardware backend throws in `createTexture()`, and the VMM backend makes the texture empty. A read of the image that fails: in both backends what failed is resident and reads as zero. The launches of a client come to their end, the log has one line, and `Statistics::numFailedReads` counts. `unloadTexture()` and `unloadAll()`, and an id that no texture has. The block of the other backend, the option group of the other backend, and the end of a loader. `VmmRun/LoaderAbortContractTest.*` has the rules of `abort()` for both backends: what each function does after it, and that `wait( &event )` records nothing. `LoaderContractTestKernel.hip` is the launch of a client that serves both backends |
+| `TextureLevelsTests` | The mip levels of a texture of the hardware loader: one level, the full chain, a part of the chain, and an image in a `MipMapImageSource` |
 | `ThreadPoolTests` | Thread pool construction, task execution, concurrency, shutdown |
-| `MemoryPoolTests` | `PinnedMemoryPool` and `HipEventPool` allocation and reuse |
-| `TicketTests` | Async ticket construction and wait behavior |
-| `RegistrationErrorTests` | Invalid identities, all-overload capacity boundaries, transaction rollback, failure injection, and device non-aliasing |
+| `TicketTests` | A ticket with no pass, and the ticket of the request pass of the hardware loader: its counts, `wait()`, `abort()`, and no thread for a pass |
+| `VmmPassFailureTests` | The ends of a request pass of the VMM loader: a failure at each boundary of a pass, what it leaves, and its count in `Statistics::numFailedRequests` |
+| `VmmStatisticsTests` | `getStatistics()` of the VMM loader: each field that the loader fills, and the fields of the hardware loader at 0 |
+| `VmmSharedImageTests` | The ids of one image source share the image in the VMM loader (`VmmSharedImageTest`): the records of two ids have the same pages and their own descriptor, the statistics show one set of tiles and of mappings, the image is opened one time, a read that fails counts one time and is logged for each id, two objects with one hash are two images, two threads that register one object get one image, and the cells of a UDIM grid with one image source. The tests of two ids through the sampler are in `VmmSamplerTests`, those of the unload in `VmmLifecycleTests`, those of the budget in `VmmEvictionTests`, those of the cascades in `VmmCascadeTests`, and those of a registration whose allocation fails in `VmmTextureTests` |
+| `VmmTextureTests`, `VmmPreloadTests`, `VmmSamplerTests` | An image that does not open with the VMM loader, on a worker and in `launchPrepare()` with `VmmOptions::preloadTextures`: the texture is loaded and empty, each lookup of `VmmTextureSampling.h` returns zero and says "resident", the launches of a client come to their end, the log has one line, and `Statistics::numFailedOpens` counts the texture. `VmmSamplerTests` also holds the rule of each lookup for an id that no texture has, through the block of the loader and through an empty block |
+| `RegistrationErrorTests` | Invalid identities, all-overload capacity boundaries, transaction rollback, failure injection, and device non-aliasing. Also `getStatistics()` of the hardware loader (`HardwareStatisticsTest`): each field that the loader fills, the fields of the VMM loader at 0, and no HIP call. Also a read of the image that fails in a load of the hardware loader: the texture is resident with one texel of zero, `Statistics::numFailedReads` counts each such load and the log has one line for the texture, an unload and an eviction free it and the loader reads the image again, a HIP error of the texture of zeros is the HIP error of each load, and an allocation of the loader that fails is no failed read |
 | `SamplingTestUtilsTests` | GPU-independent authored mip/boundary fixtures and device/module selection |
-| `TextureSamplingTests` | Real HIP implicit/LOD/gradient sampling, native comparison, and fixture cleanup |
+| `TextureSamplingTests` | Real HIP implicit/LOD/gradient sampling, native comparison, and fixture cleanup. Also a texture of one texel of zero, and the texture of an image whose read failed, through each lookup of `TextureSampling.h` with each descriptor: each sample is zero and each lookup says "resident" |
 
 ### Test Requirements
 
@@ -491,6 +596,8 @@ providers; use a fresh build directory.
 ls build\Release\render_kernel.co
 ```
 
+`texture_loader_example` loads its kernels file from the current folder. Run it from the folder of the program.
+
 ### "Failed to get kernel function"
 
 **Solution**:
@@ -502,16 +609,13 @@ ls build\Release\render_kernel.co
 
 **Solution**: Increase buffer size:
 ```cpp
-options.maxRequestsPerLaunch = renderWidth * renderHeight;
+options.maxRequests = renderWidth * renderHeight;
 ```
 
 ### Slow Loading
 
-**Optimize**:
-```cpp
-desc.generateMipmaps = false;  // Disable if not needed
-desc.maxMipLevel = 4;          // Limit mip levels
-```
+**Optimize**: The loader reads each mip level of the image source of a texture. An image source with fewer levels
+loads faster. A `MipMapImageSource` builds its chain at the first read of a texture.
 
 ## Build Options
 

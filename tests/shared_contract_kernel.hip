@@ -15,6 +15,7 @@ extern "C" __global__ void evaluateContract(
     output->contributes = decision.contributesStrictSample();
 }
 
-extern "C" __global__ void sampleLegacyContract(hip_demand::DeviceContext context, float4* output) {
-    hip_demand::tex2DLod(context, 0, 0.5f, 0.5f, 0, *output);
+// The kernel of a client: it takes the block of the launch, and takes the typed context out of it.
+extern "C" __global__ void sampleLegacyContract(hip_demand::DeviceContextBlock block, float4* output) {
+    hip_demand::tex2DLod(hip_demand::deviceContext(block), 0, 0.5f, 0.5f, 0, *output);
 }

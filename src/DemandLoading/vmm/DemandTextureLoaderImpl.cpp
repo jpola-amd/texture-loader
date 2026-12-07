@@ -1,54 +1,16 @@
 #include "DemandTextureLoaderImpl.h"
+#include "../Internal/TextureDescriptorCheck.h"
+#include "KernelsCodeObject.h"
 #include "WhiteBlackTile.h"
 #include <DemandLoading/Logging.h>
 #include <ImageSource/TextureInfo.h>
 
 #include <algorithm>
 #include <array>
-#include <filesystem>
-#include <set>
-
-#if defined( _WIN32 )
-#define NOMINMAX
-#include <Windows.h>
-#else
-#include <dlfcn.h>
-#endif
 
 namespace hip_demand::vmm {
 
 namespace {
-
-std::filesystem::path getLibraryDirectory()
-{
-#if defined( _WIN32 )
-    HMODULE module = nullptr;
-    if( !GetModuleHandleExW( GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-                             reinterpret_cast<LPCWSTR>( &getLibraryDirectory ), &module ) )
-    {
-        throw std::runtime_error( "Failed to locate hip_demand_texture library" );
-    }
-
-    std::vector<wchar_t> path( MAX_PATH );
-    DWORD                pathLength = GetModuleFileNameW( module, path.data(), static_cast<DWORD>( path.size() ) );
-    if( pathLength == path.size() )
-    {
-        path.resize( 32768 );
-        pathLength = GetModuleFileNameW( module, path.data(), static_cast<DWORD>( path.size() ) );
-    }
-
-    if( pathLength == 0 || pathLength == path.size() )
-        throw std::runtime_error( "Failed to get hip_demand_texture library path" );
-
-    return std::filesystem::path( path.data(), path.data() + pathLength ).parent_path();
-#else
-    Dl_info libraryInfo{};
-    if( dladdr( reinterpret_cast<const void*>( &getLibraryDirectory ), &libraryInfo ) == 0 || !libraryInfo.dli_fname )
-        throw std::runtime_error( "Failed to locate hip_demand_texture library" );
-
-    return std::filesystem::path( libraryInfo.dli_fname ).parent_path();
-#endif
-}
 
 class HipCallback
 {
@@ -59,10 +21,18 @@ class HipCallback
         HIP_CHECK( hipLaunchHostFunc( stream, &staticCallback, callback ) );
     }
 
-    static void staticCallback( void* arg )
+    // The function that the stream calls, on a thread of the HIP runtime. No exception goes into the runtime.
+    static void staticCallback( void* arg ) noexcept
     {
-        std::unique_ptr<HipCallback> callback( static_cast<HipCallback*>( arg ) );
-        callback->callback();
+        try
+        {
+            std::unique_ptr<HipCallback> callback( static_cast<HipCallback*>( arg ) );
+            callback->callback();
+        }
+        catch( ... )
+        {
+            logMessage( LogLevel::Error, "vmm loader: a stream callback failed" );
+        }
     }
 
   protected:
@@ -89,30 +59,10 @@ class ProcessRequestCallback : public HipCallback
 constexpr uint32_t maxTexturesLimit = 1024 * 1024;
 constexpr uint32_t maxMipLevels = 32;
 
-ResourceTable createResourceTable( const Options& options )
-{
-    if( options.maxTextures == 0 || options.maxTextures > maxTexturesLimit )
-        throw std::invalid_argument( "maxTextures must be between 1 and " + std::to_string( maxTexturesLimit ) );
-
-    ResourceTable table{};
-    table.textureTiles = ResourceTable::Range( 0, options.maxVirtualPages );
-    table.textureInfos = ResourceTable::Range( table.textureTiles.end(), options.maxTextures );
-    const uint32_t cascadeCount = options.enableCascades ? options.maxTextures * MAX_TILED_MIP_LEVELS : 0;
-    table.cascades              = ResourceTable::Range( table.textureInfos.end(), cascadeCount );
-
-    uint32_t resourceCount = 0;
-    if( !safeAdd( table.textureTiles.count, table.textureInfos.count, resourceCount )
-        || !safeAdd( resourceCount, table.cascades.count, resourceCount ) )
-        throw std::overflow_error(
-            "Cannot create demand texture loader: total resource count exceeds the uint32_t limit" );
-
-    return table;
-}
-
 PageTable createPageTable( const Options& options )
 {
     PageTable pageTable{};
-    pageTable.textureTiles = PageTable::Range( 0, options.maxVirtualPages );
+    pageTable.textureTiles = PageTable::Range( 0, options.vmm.maxVirtualPages );
     return pageTable;
 }
 
@@ -161,38 +111,117 @@ void removeCompleteTickets( std::vector<std::shared_ptr<TicketImpl>>& tickets )
                    tickets.end() );
 }
 
+// Makes room for count more elements, so that these elements go into the vector with no allocation. A vector that
+// is full grows by a factor, as it does itself: a reserve of the exact size with each call copies the vector with
+// each call.
+template <class T>
+void reserveMore( std::vector<T>& values, size_t count )
+{
+    const size_t needed = values.size() + count;
+    if( needed > values.capacity() )
+        values.reserve( std::max( needed, values.capacity() + values.capacity() / 2 ) );
+}
+
 }  // namespace
 
+const Options& DemandTextureLoaderImpl::requireValidOptions( const Options& options )
+{
+    // Each function below makes no HIP call. The order is the order of the texts: the tag comes first.
+    requireVmmBackend( options );
+    budgetOf( options );
+    PageSystem::validateVirtualPageCount( options.vmm.maxVirtualPages );
+    resourceTableOf( options );
+    if( options.maxRequests == 0 )
+        throw std::invalid_argument( "Options::maxRequests must be 1 or more, got 0" );
+    return options;
+}
+
+const Options& DemandTextureLoaderImpl::requireVmmBackend( const Options& options )
+{
+    // This loader takes the options of the VMM backend only. Options with the tag of the hardware backend, which is
+    // the default tag, or with no backend came to the wrong loader.
+    if( options.backend != Backend::Vmm )
+        throw std::invalid_argument( "Options::backend must be Backend::Vmm for the VMM loader, got "
+                                     + std::to_string( static_cast<uint32_t>( options.backend ) ) );
+    return options;
+}
+
+DemandTextureLoaderImpl::Budget DemandTextureLoaderImpl::budgetOf( const Options& options )
+{
+    // The allowance of the workers is an int64_t. A page count of a size_t of bytes fits there, with room for the
+    // 32 bits that planEvictions() adds for the requests that go beyond the budget.
+    static_assert( std::numeric_limits<size_t>::max() / PageSystem::PAGE_BYTES
+                       <= static_cast<uint64_t>( std::numeric_limits<int64_t>::max() ) - std::numeric_limits<uint32_t>::max(),
+                   "the page count of a budget must fit the allowance" );
+
+    Budget budget{};
+    budget.limited = options.maxTextureBytes != 0;
+    budget.pages   = options.maxTextureBytes / PageSystem::PAGE_BYTES;
+    // Less than one page. Rounded down it is no page: that is no budget that the loader can keep, and it is not
+    // "no limit" either.
+    if( budget.limited && budget.pages == 0 )
+        throw std::invalid_argument( "Options::maxTextureBytes must be 0 (no limit) or " + std::to_string( PageSystem::PAGE_BYTES )
+                                     + " or more for the VMM loader, which keeps the budget in pages of 64 KiB, got "
+                                     + std::to_string( options.maxTextureBytes ) );
+    return budget;
+}
+
+ResourceTable DemandTextureLoaderImpl::resourceTableOf( const Options& options )
+{
+    if( options.maxTextures == 0 || options.maxTextures > maxTexturesLimit )
+        throw std::invalid_argument( "maxTextures must be between 1 and " + std::to_string( maxTexturesLimit ) );
+
+    ResourceTable table{};
+    table.textureTiles          = ResourceTable::Range( 0, options.vmm.maxVirtualPages );
+    table.textureInfos          = ResourceTable::Range( table.textureTiles.end(), options.maxTextures );
+    const uint32_t cascadeCount = options.vmm.enableCascades ? options.maxTextures * MAX_TILED_MIP_LEVELS : 0;
+    table.cascades              = ResourceTable::Range( table.textureInfos.end(), cascadeCount );
+
+    // The cause is an option, so the exception is that of a wrong option.
+    uint32_t resourceCount = 0;
+    if( !safeAdd( table.textureTiles.count, table.textureInfos.count, resourceCount )
+        || !safeAdd( resourceCount, table.cascades.count, resourceCount ) )
+        throw std::invalid_argument(
+            "Cannot create demand texture loader: the pages of VmmOptions::maxVirtualPages, the "
+            "textures of Options::maxTextures and their cascades need more resource ids than "
+            "the uint32_t limit" );
+
+    return table;
+}
+
 DemandTextureLoaderImpl::DemandTextureLoaderImpl( const Options& options )
-    : options_( options )
-    // The budget of options_.maxPhysicalPages is kept by planEvictions(), which may go beyond it.
-    , pageSystem_( options_.maxVirtualPages, ~0u )
-    , resourceTable_( createResourceTable( options_ ) )
+    // Each check of the options comes first, before the page system makes the first HIP call.
+    : options_( requireValidOptions( options ) )
+    , budget_( budgetOf( options_ ) )
+    // The budget is kept by planEvictions(), which may go beyond it. The second argument is not the budget: the page
+    // system has no limit of its own.
+    , pageSystem_( options_.vmm.maxVirtualPages, ~0u )
+    , resourceTable_( resourceTableOf( options_ ) )
     , pageTable_( createPageTable( options_ ) )
     , requestProcessor_( this, options_.maxThreads, options_.maxRequests )
-    , uploadPool_( requestProcessor_.threadCount() * 3 )
+    , uploadPool_( requestProcessor_.threadCount() * 3, &hipCalls_ )
     , bits_( resourceTable_.count() )
 {
     // Before the first pass has planned, preloadTextures() may map up to the budget.
-    if( options_.maxPhysicalPages != ~0u )
-        mapAllowance_.store( options_.maxPhysicalPages );
+    if( budget_.limited )
+        mapAllowance_.store( static_cast<int64_t>( budget_.pages ) );
 }
 
 void DemandTextureLoaderImpl::init()
 {
     assert( !kernels_.module );
+    // The constructor examined the options: requireValidOptions().
+    assert( options_.maxRequests != 0 );
 
-    if( options_.maxRequests == 0 )
-        throw std::invalid_argument( "maxRequests cannot be 0" );
-
-    const std::filesystem::path kernelsPath = getLibraryDirectory() / "hip_demand_texture_kernels.co";
-    HIP_CHECK( hipModuleLoad( &kernels_.module, kernelsPath.string().c_str() ) );
+    // The kernels are a part of the library. The loader reads no code object file, also not one beside the library.
+    logMessage( LogLevel::Debug, "vmm loader: kernels from the library, %zu bytes", kernelsCodeObjectSize );
+    HIP_CHECK( hipModuleLoadData( &kernels_.module, kernelsCodeObject ) );
     HIP_CHECK( hipModuleGetFunction( &kernels_.collectRequests, kernels_.module, "collectRequestsAndEvictionCandidates" ) );
     HIP_CHECK( hipModuleGetFunction( &kernels_.updateProcessedResources, kernels_.module, "updateProcessedResources" ) );
     HIP_CHECK( hipModuleGetFunction( &kernels_.updateEvictedPages, kernels_.module, "updateEvictedPages" ) );
     HIP_CHECK( hipModuleGetFunction( &kernels_.updateUnloadedResources, kernels_.module, "updateUnloadedResources" ) );
 
-    options_.enableEviction = options_.enableEviction && options_.maxEvictedPages > 0;
+    options_.enableEviction = options_.enableEviction && options_.vmm.maxEvictedPages > 0;
 
     hipStream_t stream                = nullptr;
     deviceContext_.resourceTable      = resourceTable_;
@@ -206,8 +235,8 @@ void DemandTextureLoaderImpl::init()
     deviceContext_.processedResources = deviceAllocArray<uint32_t>( options_.maxRequests, false, stream );
     if( options_.enableEviction )
     {
-        deviceContext_.requestIfResident  = true;
-        deviceContext_.evictionCandidates = deviceAllocArray<EvictionCandidate>( options_.maxEvictedPages, false, stream );
+        deviceContext_.requestIfResident = true;
+        deviceContext_.evictionCandidates = deviceAllocArray<EvictionCandidate>( options_.vmm.maxEvictedPages, false, stream );
         // 4 bits per resource, 8 values per uint32_t
         deviceContext_.lru = deviceAllocArray<uint32_t>( ceilDiv( resourceTable_.textureTiles.count, 8u ), true, stream );
     }
@@ -223,8 +252,21 @@ void DemandTextureLoaderImpl::init()
 
 DemandTextureLoaderImpl::~DemandTextureLoaderImpl()
 {
-    requestProcessor_.stop();
-    uploadPool_.drain();
+    // A destructor throws nothing. What follows frees with calls that only warn.
+    try
+    {
+        requestProcessor_.stop();
+        uploadPool_.drain();
+    }
+    catch( const std::exception& e )
+    {
+        logMessage( LogLevel::Error,
+                    "vmm loader: the end of the loader did not wait for its workers and its uploads: %s", e.what() );
+    }
+    catch( ... )
+    {
+        logMessage( LogLevel::Error, "vmm loader: the end of the loader did not wait for its workers and its uploads" );
+    }
 
     if( kernels_.module )
     {
@@ -248,8 +290,80 @@ DemandTextureLoaderImpl::~DemandTextureLoaderImpl()
     hostFreeArray( processed_.resources );
 }
 
-const DemandTexture& DemandTextureLoaderImpl::createTexture( std::shared_ptr<ImageSource> imageSource, const TextureDescriptor& descriptor )
+// The guard of a registration. It notes the entries that the call puts into the map of the image records, and its
+// destructor takes them back when the call throws. That destroys the new image records, and each one gives its
+// reference to the image source back. An image record that was there before the call is not in the guard: a call
+// that throws changed nothing of it.
+class DemandTextureLoaderImpl::NewImages
 {
+  public:
+    explicit NewImages( ImageMap& images )
+        : images_( images )
+    {
+    }
+    ~NewImages()
+    {
+        // The removal of an entry with a pointer as its key does not throw.
+        for( const ImageSource* key : keys_ )
+            images_.erase( key );
+    }
+    NewImages( const NewImages& )            = delete;
+    NewImages& operator=( const NewImages& ) = delete;
+
+    // Puts a new record into the map and returns it. A step that throws leaves the map as it was.
+    // The caller found no entry of this key, with the lock of the map held from that search to this call.
+    ImageRecord& add( const ImageSource* key, std::unique_ptr<ImageRecord> record )
+    {
+        // The place of the key first: the guard must know each entry that is in the map.
+        keys_.push_back( key );
+        try
+        {
+            const auto [entry, inserted] = images_.try_emplace( key, std::move( record ) );
+            assert( inserted );
+            // An entry that was there is not one of this call: the guard must not take it back.
+            if( !inserted )
+                keys_.pop_back();
+            return *entry->second;
+        }
+        catch( ... )
+        {
+            keys_.pop_back();
+            throw;
+        }
+    }
+
+    // The call registered its textures: the entries stay.
+    void keep() noexcept { keys_.clear(); }
+
+  private:
+    ImageMap&                       images_;
+    std::vector<const ImageSource*> keys_;
+};
+
+// The same image source is the same ImageSource object: the key is the address of the object. The loader makes
+// no call of the source here, also not getHash().
+ImageRecord& DemandTextureLoaderImpl::findOrMakeImage( const std::shared_ptr<ImageSource>& imageSource, NewImages& newImages )
+{
+    const auto found = images_.find( imageSource.get() );
+    if( found != images_.end() )
+        return *found->second;
+
+    hipCalls_.registrationCheckpoint( internal::HipOperation::VmmRegistration );
+    auto record = std::make_unique<ImageRecord>( imageSource );
+    hipCalls_.registrationCheckpoint( internal::HipOperation::VmmRegistration );
+    return newImages.add( imageSource.get(), std::move( record ) );
+}
+
+// A registration is all or nothing: a call that throws registers nothing and uses no id, also a call that throws
+// std::bad_alloc. So the steps that can throw come first. They change nothing that another thread or a later call
+// can see, or the guard of the call takes the change back: the new entries of the map of the image records, which
+// only a registration reads, with mutex_ held. The steps that publish the texture come last, and they do not
+// throw: the texture goes into textures_, and then into the list of its image record. So a worker that copies
+// that list never gets a texture of a call that throws.
+// Before each step that allocates is a place where a test makes the step throw std::bad_alloc.
+uint32_t DemandTextureLoaderImpl::createTexture( std::shared_ptr<ImageSource> imageSource, const TextureDescriptor& descriptor )
+{
+    internal::requireValidDescriptor( descriptor, "createTexture" );
     std::lock_guard lock( mutex_ );
 
     if( !imageSource )
@@ -258,17 +372,39 @@ const DemandTexture& DemandTextureLoaderImpl::createTexture( std::shared_ptr<Ima
     if( textures_.size() >= options_.maxTextures )
         throw std::runtime_error( "Maximum demand texture count exceeded" );
 
+    // The image record: the one of an image source that has a texture already, or a new one.
+    NewImages    newImages( images_ );
+    ImageRecord& image = findOrMakeImage( imageSource, newImages );
+
+    // The texture. A local owner holds it.
     const uint32_t textureId = static_cast<uint32_t>( textures_.size() );
-    textures_.emplace_back( std::make_unique<DemandTextureImpl>( textureId, imageSource, descriptor ) );
-    return *textures_.back();
+    hipCalls_.registrationCheckpoint( internal::HipOperation::VmmRegistration );
+    auto texture = std::make_unique<DemandTextureImpl>( textureId, &image, descriptor );
+
+    // The room in the two lists.
+    hipCalls_.registrationCheckpoint( internal::HipOperation::VmmRegistration );
+    reserveMore( textures_, 1 );
+    hipCalls_.registrationCheckpoint( internal::HipOperation::VmmRegistration );
+    std::lock_guard texturesLock( image.texturesMutex );
+    reserveMore( image.textures, 1 );
+
+    // No step from here on throws: the two lists have the room.
+    DemandTextureImpl* const registered = texture.get();
+    textures_.push_back( std::move( texture ) );
+    image.textures.push_back( registered );
+    newImages.keep();
+    return textureId;
 }
 
-const DemandTexture& DemandTextureLoaderImpl::createUdimTexture( const std::vector<std::shared_ptr<ImageSource>>& imageSources,
-                                                                 const std::vector<TextureDescriptor>& textureDescs,
-                                                                 uint32_t                              udim,
-                                                                 uint32_t                              vdim,
-                                                                 uint32_t                              numChannels )
+uint32_t DemandTextureLoaderImpl::createUdimTexture( const std::vector<std::shared_ptr<ImageSource>>& imageSources,
+                                                     const std::vector<TextureDescriptor>&            textureDescs,
+                                                     uint32_t                                         udim,
+                                                     uint32_t                                         vdim,
+                                                     uint32_t                                         numChannels )
 {
+    // Each descriptor that the call takes, also that of an empty cell.
+    for( const TextureDescriptor& descriptor : textureDescs )
+        internal::requireValidDescriptor( descriptor, "createUdimTexture" );
     std::scoped_lock lock( mutex_, metadataMutex_ );
 
     constexpr uint32_t maxGridDimension = 0xFFFF;  // DeviceTextureInfo::udimGrid packs udim and vdim into 16 bits each.
@@ -299,14 +435,61 @@ const DemandTexture& DemandTextureLoaderImpl::createUdimTexture( const std::vect
 
     const uint32_t                    startTextureId = static_cast<uint32_t>( textures_.size() );
     const DemandTextureImpl::UdimGrid grid{ startTextureId, udim, vdim, numChannels };
+
+    // The steps that can throw, as in createTexture(). A cell is a texture as each other: a cell whose image
+    // source has a texture already, in this grid or outside it, gets the image record of that source.
+    // The image record and the texture of each cell. Local owners hold the textures. The grid is a field of the
+    // texture from here on, so no texture is registered without it.
+    NewImages                                       newImages( images_ );
+    std::vector<std::unique_ptr<DemandTextureImpl>> cells;
+    cells.reserve( textureCount );
+    // The number of the cells of this call that each image record gets.
+    std::unordered_map<ImageRecord*, size_t> cellsOfImage;
     for( size_t i = 0; i < textureCount; ++i )
     {
-        const uint32_t textureId = startTextureId + static_cast<uint32_t>( i );
-        textures_.emplace_back( std::make_unique<DemandTextureImpl>( textureId, imageSources[i], textureDescs[i] ) );
-        textures_.back()->udim = grid;
+        // An empty cell has no image record.
+        ImageRecord* const image = imageSources[i] ? &findOrMakeImage( imageSources[i], newImages ) : nullptr;
+        hipCalls_.registrationCheckpoint( internal::HipOperation::VmmRegistration );
+        cells.push_back( std::make_unique<DemandTextureImpl>( startTextureId + static_cast<uint32_t>( i ), image, textureDescs[i] ) );
+        cells.back()->udim = grid;
+        if( image )
+            ++cellsOfImage[image];
     }
 
-    return *textures_[startTextureId];
+    // The room in textures_, and in the list of each image record of the call.
+    hipCalls_.registrationCheckpoint( internal::HipOperation::VmmRegistration );
+    reserveMore( textures_, textureCount );
+    for( const auto& [image, cellCount] : cellsOfImage )
+    {
+        hipCalls_.registrationCheckpoint( internal::HipOperation::VmmRegistration );
+        std::lock_guard texturesLock( image->texturesMutex );
+        reserveMore( image->textures, cellCount );
+    }
+
+    // No step from here on throws: each list has the room, and the lock of a mutex that the thread does not hold
+    // does not fail. In the order of the ids.
+    for( std::unique_ptr<DemandTextureImpl>& cell : cells )
+    {
+        DemandTextureImpl* const registered = cell.get();
+        textures_.push_back( std::move( cell ) );
+        if( registered->image )
+        {
+            std::lock_guard texturesLock( registered->image->texturesMutex );
+            registered->image->textures.push_back( registered );
+        }
+    }
+    newImages.keep();
+    return startTextureId;
+}
+
+uint32_t DemandTextureLoaderImpl::sharedIdCount( uint32_t textureId ) const
+{
+    std::lock_guard lock( mutex_ );
+    if( textureId >= textures_.size() || textures_[textureId]->isEmpty() )
+        return 0;
+    ImageRecord&    image = *textures_[textureId]->image;
+    std::lock_guard texturesLock( image.texturesMutex );
+    return static_cast<uint32_t>( image.textures.size() );
 }
 
 void DemandTextureLoaderImpl::setUdimFields( DeviceTextureInfo& info, const DemandTextureImpl::UdimGrid& udim ) const
@@ -315,8 +498,9 @@ void DemandTextureLoaderImpl::setUdimFields( DeviceTextureInfo& info, const Dema
         info.setUdimGrid( udim.startTexture, udim.udim, udim.vdim, udim.channels );
 }
 
-void DemandTextureLoaderImpl::launchPrepare( hipStream_t stream, DeviceContext& deviceContext )
+void DemandTextureLoaderImpl::launchPrepare( hipStream_t stream, DeviceContextBlock& block )
 {
+    // An aborted loader leaves the block as it is.
     if( aborted_.load() )
         return;
 
@@ -324,11 +508,19 @@ void DemandTextureLoaderImpl::launchPrepare( hipStream_t stream, DeviceContext& 
     if( aborted_.load() )
         return;
 
+    // What a last publication that failed left in the list of the loaded resources. They are resident on the host
+    // only, and beginLoading() refuses such a resource: no request loads it again. This call publishes them, on the
+    // stream of the caller, so that the next launch finds them resident. A HIP error throws to the caller, and the
+    // list stays. With a pass in work the list is that of the pass, and its last worker publishes it.
+    // Before the unloads: an unload of such a resource then finds it resident on the device and on the host.
+    if( passesInWork() == 0 )
+        updateProcessedResources( stream );
+
     // Before the preload, which can use the room.
     unloadPendingTextures( stream );
 
     const uint32_t textureCount = static_cast<uint32_t>( textures_.size() );
-    if( options_.preloadTextures && preloadedTextureCount_ < textureCount )
+    if( options_.vmm.preloadTextures && preloadedTextureCount_ < textureCount )
     {
         const uint32_t firstTexture = preloadedTextureCount_;
         preloadedTextureCount_      = textureCount;
@@ -338,32 +530,48 @@ void DemandTextureLoaderImpl::launchPrepare( hipStream_t stream, DeviceContext& 
     if( aborted_.load() )
         return;
 
-    deviceContext              = deviceContext_;
-    deviceContext.textureInfos = deviceContext.textureInfos.subspan( 0, textures_.size() );
+    DeviceContext deviceContext = deviceContext_;
+    deviceContext.textureInfos  = deviceContext.textureInfos.subspan( 0, textures_.size() );
     clearEvictedPages( stream );
     memset( deviceContext.referenceBits, 0, stream );
+    internal::fillBlock( block, deviceContext );
 }
 
-Ticket DemandTextureLoaderImpl::processRequests( hipStream_t stream, const DeviceContext& deviceContext )
+Ticket DemandTextureLoaderImpl::processRequests( hipStream_t stream, const DeviceContextBlock& block )
 {
     if( aborted_.load() )
-        return TicketImpl::createCancelled( stream );
+        return TicketImpl::createCancelled( stream, abortState_ );
 
     std::lock_guard lock( mutex_ );
 
-    Ticket ticket = TicketImpl::create( stream );
+    Ticket ticket          = TicketImpl::create( stream, abortState_ );
+    bool   otherPassInWork = false;
     {
         std::lock_guard ticketsLock( tickets_.mutex );
         // abort() sets its flag before it takes the tickets under this lock: a ticket that it does not find here
         // finds the flag set.
         if( aborted_.load() )
-            return TicketImpl::createCancelled( stream );
+            return TicketImpl::createCancelled( stream, abortState_ );
         removeCompleteTickets( tickets_.inWork );
+        otherPassInWork = !tickets_.inWork.empty();
         tickets_.inWork.push_back( TicketImpl::getImpl( ticket ) );
     }
 
     try
     {
+        // Refuse a block that is not of this loader before a pointer of it is read: its context bytes can be those
+        // of the other backend, or of no backend. The ticket of the pass is in the list of the loader here, so the
+        // pass that this exception ends has a complete ticket.
+        const std::string refusal = internal::blockRefusal( block, Backend::Vmm );
+        if( !refusal.empty() )
+            throw std::invalid_argument( "vmm loader: processRequests: " + refusal );
+        const DeviceContext& deviceContext = vmm::deviceContext( block );
+
+        // What a last publication that failed left in the list: see launchPrepare(). It goes to the device before
+        // the workers of this pass add to the list, which has room for the resources of one pass.
+        if( !otherPassInWork )
+            updateProcessedResources( stream );
+
         memset( deviceContext.counters, 0, stream );
 
         const uint32_t resourcesPerThread = std::max( 32U, roundUpToMultipleOf32( resourceTable_.count() / 65536U ) );
@@ -376,7 +584,9 @@ Ticket DemandTextureLoaderImpl::processRequests( hipStream_t stream, const Devic
         launchNum_++;
         uint32_t lruThreshold = lruEvictable;
         void*    arguments[]  = { &deviceContext_, &launchNum_, &lruThreshold };
-        HIP_CHECK( hipModuleLaunchKernel( kernels_.collectRequests, gridSize, 1, 1, blockSize, 1, 1, 0, stream, arguments, nullptr ) );
+        HIP_CHECK( hipCalls_.call( internal::HipOperation::VmmStartPass, [&] {
+            return hipModuleLaunchKernel( kernels_.collectRequests, gridSize, 1, 1, blockSize, 1, 1, 0, stream, arguments, nullptr );
+        } ) );
         memcpyDtoH( requestedResources_, deviceContext.requestedResources, stream );
         memcpyDtoH( counters_, deviceContext.counters, stream );
         if( eviction_.candidates.len > 0 )
@@ -385,7 +595,9 @@ Ticket DemandTextureLoaderImpl::processRequests( hipStream_t stream, const Devic
     }
     catch( ... )
     {
-        // The stream callback, which starts the pass, was not queued: the pass has no request.
+        // The thread of the caller: the call throws and returns no ticket, and the failure does not count. The
+        // stream callback, which starts the pass, was not queued: the pass has no request, and its ticket, which is
+        // in the list of the loader, is complete.
         TicketImpl::getImpl( ticket )->initialize( 0 );
         throw;
     }
@@ -397,6 +609,12 @@ uint32_t DemandTextureLoaderImpl::passesInWork()
     std::lock_guard lock( tickets_.mutex );
     removeCompleteTickets( tickets_.inWork );
     return static_cast<uint32_t>( tickets_.inWork.size() );
+}
+
+std::shared_ptr<TicketImpl> DemandTextureLoaderImpl::lastPassTicket()
+{
+    std::lock_guard lock( tickets_.mutex );
+    return tickets_.inWork.empty() ? nullptr : tickets_.inWork.back();
 }
 
 void DemandTextureLoaderImpl::abort()
@@ -429,15 +647,59 @@ void DemandTextureLoaderImpl::throwIfAborted() const
         throw std::runtime_error( "the loader is aborted" );
 }
 
-void DemandTextureLoaderImpl::processRequestsCallback( Ticket ticket )
+void DemandTextureLoaderImpl::processRequestsCallback( Ticket ticket ) noexcept
 {
     // abort() completed the ticket. The stream of a healthy device still comes here.
     if( aborted_.load() )
         return;
 
+    // The number of requests of the launch. This step cannot fail: it is two reads of host memory. So a pass that
+    // fails after it still knows its total.
     // The device counters may exceed the list sizes; clamping here avoids an atomicMin on the device.
-    const uint32_t requestCount   = std::min( static_cast<uint32_t>( requestedResources_.len ),
-                                              counters_.ptr[static_cast<uint32_t>( CounterIndex::RequestedResources )] );
+    const uint32_t requestCount = std::min( static_cast<uint32_t>( requestedResources_.len ),
+                                            counters_.ptr[static_cast<uint32_t>( CounterIndex::RequestedResources )] );
+    try
+    {
+        planAndSubmitPass( requestCount, ticket );
+    }
+    catch( const std::exception& e )
+    {
+        failPass( ticket, requestCount, e.what() );
+    }
+    catch( ... )
+    {
+        failPass( ticket, requestCount, "an exception that is no std::exception" );
+    }
+}
+
+// Ends a pass whose stream callback failed before its requests went to a worker. The total of the ticket is the
+// number of requests that the callback read, and none remains: a total of 0 says that the launch asked for
+// nothing, and that is not the case here. The requests count as failed. The launch requests them again.
+void DemandTextureLoaderImpl::failPass( Ticket& ticket, uint32_t requestCount, const char* message ) noexcept
+{
+    // abort() completed the ticket, and a pass that abort() ended is no failure.
+    if( aborted_.load() )
+        return;
+    try
+    {
+        bool first = false;
+        {
+            std::lock_guard lock( stats_.mutex );
+            stats_.failedRequests += requestCount;
+            first                      = !stats_.passFailureReported;
+            stats_.passFailureReported = true;
+        }
+        logMessage( first ? LogLevel::Error : LogLevel::Debug,
+                    "vmm loader: a request pass failed before a worker got its %u requests: %s", requestCount, message );
+    }
+    catch( ... )
+    {
+    }
+    TicketImpl::getImpl( ticket )->finish( requestCount );
+}
+
+void DemandTextureLoaderImpl::planAndSubmitPass( uint32_t requestCount, Ticket ticket )
+{
     const uint32_t evictableCount = options_.enableEviction ? counters_.ptr[static_cast<uint32_t>( CounterIndex::EvictionCandidates )] : 0;
 
     {
@@ -455,6 +717,7 @@ void DemandTextureLoaderImpl::processRequestsCallback( Ticket ticket )
     if( aborted_.load() )
         return;
 
+    hipCalls_.faultPoint( internal::HipOperation::VmmPlanPass );
     planPageRuns( requestCount );
     requestProcessor_.submit( requestedResources_.ptr, requestCount, std::move( ticket ) );
 }
@@ -466,7 +729,7 @@ void DemandTextureLoaderImpl::planPageRuns( uint32_t requestCount )
     // The memory of a run is freed only when all of its pages are evicted, which would keep a budget from making
     // room, so the pages get a mapping each when there is a budget. Without one, no page is evicted.
     // A white or black tile may join a shared page, which a page of a run cannot.
-    if( options_.maxPhysicalPages != ~0u || options_.coalesceWhiteBlackTiles )
+    if( budget_.limited || options_.vmm.coalesceWhiteBlackTiles )
         return;
 
     std::vector<uint32_t> pageIds;
@@ -484,34 +747,37 @@ void DemandTextureLoaderImpl::planPageRuns( uint32_t requestCount )
 // eviction_.victims, to make room for the requests that have to wait.
 uint32_t DemandTextureLoaderImpl::planEvictions( uint32_t requestCount, uint32_t evictableCount )
 {
-    const uint32_t budget = options_.maxPhysicalPages;
-    if( budget == ~0u )
+    if( !budget_.limited )
     {
         mapAllowance_.store( std::numeric_limits<int64_t>::max() );
         return 0;
     }
+    // The budget has 64 bits, and so has the arithmetic with it. The counts of the device and of the page system have
+    // 32 bits.
+    const uint64_t budget = budget_.pages;
 
     // A tile or a mip tail takes one page, unless it joins a shared white or black page.
-    uint32_t pageRequests = 0;
+    uint64_t pageRequests = 0;
     for( uint32_t i = 0; i < requestCount; ++i )
         pageRequests += resourceTable_.textureTiles.contains( requestedResources_.ptr[i] ) ? 1u : 0u;
 
-    const uint32_t inUse     = pageSystem_.pagesInUseAfterEvictions();
-    const uint32_t freePages = budget > inUse ? budget - inUse : 0;
-    const uint32_t shortfall = pageRequests > freePages ? pageRequests - freePages : 0;
+    const uint64_t inUse     = pageSystem_.pagesInUseAfterEvictions();
+    const uint64_t freePages = budget > inUse ? budget - inUse : 0;
+    const uint64_t shortfall = pageRequests > freePages ? pageRequests - freePages : 0;
     // What eviction cannot make room for: every other resident tile was read by the last launch.
-    const uint32_t pinned     = shortfall > evictableCount ? shortfall - evictableCount : 0;
-    const uint32_t overBudget = options_.strictPhysicalLimit ? 0 : pinned;
-    mapAllowance_.store( static_cast<int64_t>( freePages ) + overBudget );
+    const uint64_t pinned     = shortfall > evictableCount ? shortfall - evictableCount : 0;
+    const uint64_t overBudget = options_.vmm.strictPhysicalLimit ? 0 : pinned;
+    // The sum fits: freePages is not more than the budget, overBudget has 32 bits, and budgetOf() has the assert.
+    mapAllowance_.store( static_cast<int64_t>( freePages + overBudget ) );
     {
         std::lock_guard statsLock( stats_.mutex );
-        stats_.budgetExhausted = options_.strictPhysicalLimit && pinned > 0;
+        stats_.budgetExhausted = options_.vmm.strictPhysicalLimit && pinned > 0;
     }
 
     // An excess over the budget, mapped when nothing could be evicted, goes as soon as its tiles are no longer read.
-    const uint32_t excess      = inUse > budget ? inUse - budget : 0;
+    const uint64_t excess      = inUse > budget ? inUse - budget : 0;
     const uint32_t listedCount = std::min( static_cast<uint32_t>( eviction_.candidates.len ), evictableCount );
-    const uint32_t victimCount = std::min( shortfall + excess, listedCount );
+    const uint32_t victimCount = static_cast<uint32_t>( std::min<uint64_t>( shortfall + excess, listedCount ) );
     if( victimCount == 0 )
         return 0;
 
@@ -556,6 +822,59 @@ void DemandTextureLoaderImpl::reportOnce( uint32_t resourceId, const char* messa
             return;
     }
     logMessage( LogLevel::Error, "vmm loader: resource %u: %s", resourceId, message );
+}
+
+// Counts a request that a thread of the loader left with an error that is no failed read, and logs it the first
+// time for its resource. The caller leaves the resource not resident, so the next launch requests it again.
+void DemandTextureLoaderImpl::failRequest( uint32_t resourceId, const char* message ) noexcept
+{
+    // A request that abort() ended is no failure.
+    if( aborted_.load() )
+        return;
+    try
+    {
+        {
+            std::lock_guard lock( stats_.mutex );
+            stats_.failedRequests++;
+        }
+        reportOnce( resourceId, message );
+    }
+    catch( ... )
+    {
+    }
+}
+
+// Counts the resources of a last publication that failed on a worker. They stay in the list: they are resident on
+// the host, and the next launchPrepare() or processRequests() tells the device.
+void DemandTextureLoaderImpl::failPublication( const char* message ) noexcept
+{
+    if( aborted_.load() )
+        return;
+    try
+    {
+        uint32_t count = 0;
+        {
+            std::lock_guard lock( processed_.mutex );
+            count = processed_.count;
+        }
+        // The workers loaded nothing: the publication had nothing to tell the device.
+        if( count == 0 )
+            return;
+        bool first = false;
+        {
+            std::lock_guard lock( stats_.mutex );
+            stats_.failedRequests += count;
+            first                      = !stats_.passFailureReported;
+            stats_.passFailureReported = true;
+        }
+        logMessage( first ? LogLevel::Error : LogLevel::Debug,
+                    "vmm loader: the device update at the end of a request pass failed, %u resources wait for the next "
+                    "launchPrepare(): %s",
+                    count, message );
+    }
+    catch( ... )
+    {
+    }
 }
 
 void DemandTextureLoaderImpl::addTransferredBytes( size_t bytes )
@@ -624,6 +943,8 @@ void DemandTextureLoaderImpl::preloadTextures( hipStream_t stream, uint32_t firs
     loaded.reserve( 2 * static_cast<size_t>( endTexture - firstTexture ) );
 
     // A resource that fails here is not resident: a launch that samples its texture requests it, and a worker tries again.
+    // An image that does not open is no failure here: processTextureInfo() makes its texture loaded and empty, and
+    // its record is resident with the records of the other textures. The log has the failed open one time.
     const auto load = [&]( uint32_t resourceId, auto&& process ) {
         if( !beginLoading( resourceId ) )
             return false;
@@ -636,6 +957,11 @@ void DemandTextureLoaderImpl::preloadTextures( hipStream_t stream, uint32_t firs
         catch( const std::exception& e )
         {
             reportOnce( resourceId, e.what() );
+        }
+        catch( ... )
+        {
+            // Each type ends here: the claim of the resource must end below.
+            reportOnce( resourceId, "an exception that is no std::exception" );
         }
         endLoading( resourceId, resident );
         if( resident )
@@ -655,8 +981,9 @@ void DemandTextureLoaderImpl::preloadTextures( hipStream_t stream, uint32_t firs
             } ) )
             continue;
 
-        // An empty UDIM cell and a texture without a level that fits in a page have no mip tail.
-        const uint32_t mipTailPage = textureInfo( texture ).mipTailPage;
+        // An empty UDIM cell, a texture whose image did not open and an image without a level that fits in a
+        // page have no mip tail. The mip tail is a page of the image.
+        const uint32_t mipTailPage = texture.isEmpty() ? INVALID_PAGE : imageLayout( *texture.image ).mipTailPage;
         if( mipTailPage == INVALID_PAGE )
             continue;
 
@@ -666,7 +993,7 @@ void DemandTextureLoaderImpl::preloadTextures( hipStream_t stream, uint32_t firs
                 return false;
             try
             {
-                processMipTail( stream, texture, mipTailPage );
+                processMipTail( stream, *texture.image, mipTailPage );
             }
             catch( ... )
             {
@@ -689,10 +1016,12 @@ void DemandTextureLoaderImpl::preloadTextures( hipStream_t stream, uint32_t firs
         auto           upload = uploadPool_.acquire<uint32_t>( chunkSize, stream );
         std::copy_n( loaded.data() + first, count, upload.span().ptr );
         publishResources( stream, upload.span(), count );
+        // On the thread of the caller: a retirement that fails throws to the caller of launchPrepare().
+        upload.retire();
     }
 }
 
-void DemandTextureLoaderImpl::processRequest( hipStream_t stream, uint32_t resourceId )
+void DemandTextureLoaderImpl::processRequest( hipStream_t stream, uint32_t resourceId ) noexcept
 {
     if( aborted_.load() )
         return;
@@ -704,6 +1033,7 @@ void DemandTextureLoaderImpl::processRequest( hipStream_t stream, uint32_t resou
     bool acquired = false;
     try
     {
+        hipCalls_.faultPoint( internal::HipOperation::VmmRequest );
         const Resource resource   = decodeResource( resourceId );
         const bool     needsPage  = resource.type == Resource::Type::Tile || resource.type == Resource::Type::MipTail;
         bool           mappedPage = needsPage;
@@ -725,7 +1055,7 @@ void DemandTextureLoaderImpl::processRequest( hipStream_t stream, uint32_t resou
                     mappedPage = processTile( stream, resource.tile );
                     break;
                 case Resource::Type::MipTail:
-                    processMipTail( stream, getTexture( resource.mipTail.textureId ), resource.mipTail.pageId );
+                    processMipTail( stream, *resource.mipTail.image, resource.mipTail.pageId );
                     break;
                 case Resource::Type::Cascade:
                     processCascade( stream, resource.cascade );
@@ -740,17 +1070,31 @@ void DemandTextureLoaderImpl::processRequest( hipStream_t stream, uint32_t resou
 
             {
                 std::lock_guard lock( processed_.mutex );
-                assert( processed_.count < processed_.resources.len );
+                // The list has room for the resources of one pass. A list that is full fails the request, and
+                // writes nothing beyond the list: that needs two passes in work at one time, which the loader does
+                // not support.
+                if( processed_.count >= processed_.resources.len )
+                    throw std::runtime_error( "the list of the loaded resources of the pass is full" );
                 processed_.resources.ptr[processed_.count++] = resourceId;
             }
             success = true;
         }
     }
+    // The request owns its failures: each type of exception ends here, so that the worker ends the task of the
+    // ticket. The resource stays not resident. A read that the image source failed does not come here: the
+    // resource is then resident and reads as zero. An image that does not open does not come here either: its
+    // texture is then loaded and empty.
     catch( const std::exception& e )
     {
         if( acquired )
             releasePage();
-        reportOnce( resourceId, e.what() );
+        failRequest( resourceId, e.what() );
+    }
+    catch( ... )
+    {
+        if( acquired )
+            releasePage();
+        failRequest( resourceId, "an exception that is no std::exception" );
     }
 
     endLoading( resourceId, success );
@@ -762,138 +1106,295 @@ DemandTextureImpl& DemandTextureLoaderImpl::getTexture( uint32_t textureId )
     return *textures_.at( textureId );
 }
 
-DeviceTextureInfo DemandTextureLoaderImpl::textureInfo( const DemandTextureImpl& texture ) const
+DeviceTextureInfo DemandTextureLoaderImpl::imageLayout( const ImageRecord& image ) const
 {
     std::lock_guard lock( metadataMutex_ );
-    return texture.info;
+    return image.layout;
+}
+
+// The open fails in three ways: open() throws, the source is not open after it, or its info is not valid. Each
+// type of exception is a failed open, as each type is a failed read in readOrReport().
+// The loader opens an image one time, and the result is for good. A later request for the record of a texture
+// makes no call of the image source: the record of a texture can fail after the open, at its upload, and the next
+// request for it does not open the image again.
+// Two workers that need one image do not open it at the same time. The second one waits for the first one and
+// then takes its result.
+bool DemandTextureLoaderImpl::openImage( ImageRecord& image, TextureInfo& info, std::string& error )
+{
+    std::lock_guard lock( image.openMutex );
+    // The worker can come here after a wait for the open of another worker. After abort() it starts no call of
+    // an image source.
+    throwIfAborted();
+    switch( image.openState.load() )
+    {
+        case ImageRecord::OpenState::Open:
+            info = image.info;
+            return true;
+        case ImageRecord::OpenState::Failed:
+            error = image.openError;
+            return false;
+        case ImageRecord::OpenState::NotOpened:
+            break;
+    }
+
+    try
+    {
+        image.source->open( &info );
+        if( !image.source->isOpen() )
+            error = "the image source is not open after open()";
+        else
+            validateImage( info );
+    }
+    catch( const std::exception& e )
+    {
+        error = e.what();
+    }
+    catch( ... )
+    {
+        error = "an exception that is no std::exception";
+    }
+    // The open can take long. A request that abort() ended is no failed open, and it stores no result.
+    throwIfAborted();
+    if( error.empty() )
+    {
+        image.info = info;
+        image.openState.store( ImageRecord::OpenState::Open );
+        return true;
+    }
+    image.openError = error;
+    image.openState.store( ImageRecord::OpenState::Failed );
+    return false;
 }
 
 void DemandTextureLoaderImpl::processTextureInfo( hipStream_t stream, DemandTextureImpl& texture )
 {
     throwIfAborted();
-    const uint32_t textureId = texture.id;
-    auto           upload    = uploadPool_.acquire<DeviceTextureInfo>( 1, stream );
+    auto upload = uploadPool_.acquire<DeviceTextureInfo>( 1, stream );
 
-    // An empty UDIM cell has no image and no pages: its descriptor only marks it loaded and empty, with the grid.
-    if( texture.isEmpty() )
+    // A texture with no texel is loaded and empty. Its record has these two bits and the grid, and it has no level
+    // and no page: a lookup returns zero and says "resident". There are two such textures:
+    //  - An empty UDIM cell, which has no image.
+    //  - A texture whose image does not open. Its record is resident, so no launch requests the texture again, and
+    //    a client that launches until nothing is requested comes to its end.
+    TextureInfo imageInfo{};
+    bool        open = false;
+    if( !texture.isEmpty() )
     {
-        DeviceTextureInfo info{};
-        info.setLoaded( true );
-        info.setEmpty( true );
-        setUdimFields( info, texture.udim );
-
-        std::lock_guard lock( metadataMutex_ );
-        texture.info = info;
-        *upload      = info;
-        memcpyHtoD( deviceContext_.textureInfos.subspan( textureId, 1 ), upload.span(), stream );
-        return;
+        std::string error;
+        open = openImage( *texture.image, imageInfo, error );
+        // The log has an image that did not open one time for the texture.
+        if( !open && !texture.openFailureReported.exchange( true ) )
+            logMessage( LogLevel::Error, "vmm loader: texture %u: the image did not open, and the texture is empty: %s",
+                        texture.id, error.c_str() );
     }
 
-    TextureInfo image{};
-    texture.image->open( &image );
-    throwIfAborted();
-    validateImage( image );
-    image.numMipLevels = std::min( image.numMipLevels, maxMipLevels );
+    {
+        std::lock_guard lock( metadataMutex_ );
+        // The levels of an image get their pages one time. A request that fails after this step keeps them: the
+        // next request for the record builds it from the layout and takes no new page.
+        if( open && !texture.image->layout.isLoaded() )
+            buildLayout( *texture.image, imageInfo );
+        queueRecord( stream, texture, upload.span() );
+    }
+    // The end of the normal path. A retirement that fails is a failure of this request.
+    upload.retire();
 
-    const uint32_t bytesPerTexel = getBytesPerChannel( image.format ) * image.numChannels;
-    const uint2    tileShape     = tileShapeForPageBytes( pageSystem_.pageBytes(), bytesPerTexel );
-    uint32_t       mipTailFirstLevel = computeMipTailFirstLevel( image, bytesPerTexel, pageSystem_.pageBytes() );
+    // A texture that was registered after a read of its image failed has no line in the log for that read. It
+    // reads the zeros too, so it gets its line here, one time, with the text of the first read that failed. The
+    // read does not count again. No lock of the image is held at the log line.
+    if( !texture.isEmpty() )
+    {
+        std::string readFailure;
+        {
+            std::lock_guard lock( texture.image->texturesMutex );
+            readFailure = texture.image->readFailure;
+        }
+        if( !readFailure.empty() )
+            reportFailedRead( { texture.id }, readFailure );
+    }
+}
 
-    // Only the tiled levels have a word in DeviceTextureInfo::mips; the tail holds any number of levels. A texture
+void DemandTextureLoaderImpl::buildLayout( ImageRecord& image, TextureInfo info )
+{
+    info.numMipLevels = std::min( info.numMipLevels, maxMipLevels );
+
+    const uint32_t bytesPerTexel     = getBytesPerChannel( info.format ) * info.numChannels;
+    const uint2    tileShape         = tileShapeForPageBytes( pageSystem_.pageBytes(), bytesPerTexel );
+    uint32_t       mipTailFirstLevel = computeMipTailFirstLevel( info, bytesPerTexel, pageSystem_.pageBytes() );
+
+    // Only the tiled levels have a word in DeviceTextureInfo::mips; the tail holds any number of levels. An image
     // with more tiled levels than words keeps the finest ones and loses its tail.
     if( mipTailFirstLevel > MAX_TILED_MIP_LEVELS )
-        image.numMipLevels = mipTailFirstLevel = MAX_TILED_MIP_LEVELS;
+        info.numMipLevels = mipTailFirstLevel = MAX_TILED_MIP_LEVELS;
 
+    DeviceTextureInfo layout{};
+    layout.setTexel( info.format, info.numChannels, bytesPerTexel );
+    layout.setLayout( powerOfTwoExponent( tileShape.x ), powerOfTwoExponent( tileShape.y ), info.numMipLevels, mipTailFirstLevel );
+    layout.width  = info.width;
+    layout.height = info.height;
+
+    const uint32_t firstLevel = options_.vmm.enableCascades ? std::min( mipTailFirstLevel, layout.mipCount() - 1 ) : 0;
+    assignLevelPages( image, layout, firstLevel, layout.mipCount() );
+
+    // The image has its layout only now: a step above that throws leaves it with none, and the next request for a
+    // record of the image builds the layout again.
+    layout.setLoaded( true );
+    image.layout = layout;
+}
+
+DeviceTextureInfo DemandTextureLoaderImpl::buildRecord( const DemandTextureImpl& texture ) const
+{
     DeviceTextureInfo info{};
-    info.setAddressMode( 0, texture.descriptor.addressMode[0] );
-    info.setAddressMode( 1, texture.descriptor.addressMode[1] );
-    info.setFilterMode( texture.descriptor.filterMode );
-    info.setMipmapFilterMode( texture.descriptor.mipmapFilterMode );
-    info.setNormalizedCoords( texture.descriptor.normalizedCoords );
-    info.setMaxAnisotropy( std::clamp( texture.descriptor.maxAnisotropy, 1u, 16u ) );
-    // The sampler decodes 8-bit unsigned channels only.
-    info.setSRGB( texture.descriptor.sRGB && image.format == HIP_AD_FORMAT_UNSIGNED_INT8 );
-    info.setTexel( image.format, image.numChannels, bytesPerTexel );
-    info.setLayout( powerOfTwoExponent( tileShape.x ), powerOfTwoExponent( tileShape.y ), image.numMipLevels, mipTailFirstLevel );
-    info.width  = image.width;
-    info.height = image.height;
+    if( !texture.isEmpty() && texture.image->layout.isLoaded() )
+    {
+        // The fields of the image, and then the fields of this texture.
+        info = texture.image->layout;
+        info.setAddressMode( 0, texture.descriptor.addressMode[0] );
+        info.setAddressMode( 1, texture.descriptor.addressMode[1] );
+        info.setFilterMode( texture.descriptor.filterMode );
+        info.setMipmapFilterMode( texture.descriptor.mipmapFilterMode );
+        info.setNormalizedCoords( texture.descriptor.normalizedCoords );
+        // createTexture() refused a value outside 1 to 16. The record holds the value in 5 bits.
+        info.setMaxAnisotropy( texture.descriptor.maxAnisotropy );
+        // The sampler decodes 8-bit unsigned channels only.
+        info.setSRGB( texture.descriptor.sRGB && info.format() == HIP_AD_FORMAT_UNSIGNED_INT8 );
+    }
+    else
+        info.setEmpty( true );
     info.setLoaded( true );
 
     // The grid fields are set at creation, before any request for the texture can arrive.
     setUdimFields( info, texture.udim );
-
-    std::lock_guard lock( metadataMutex_ );
-    texture.info = info;
-
-    const uint32_t firstLevel = options_.enableCascades ? std::min( mipTailFirstLevel, info.mipCount() - 1 ) : 0;
-    assignLevelPages( texture, firstLevel, info.mipCount() );
-
-    *upload = texture.info;
-    memcpyHtoD( deviceContext_.textureInfos.subspan( textureId, 1 ), upload.span(), stream );
+    return info;
 }
 
-void DemandTextureLoaderImpl::assignLevelPages( DemandTextureImpl& texture, uint32_t firstLevel, uint32_t endLevel )
+void DemandTextureLoaderImpl::queueRecord( hipStream_t stream, DemandTextureImpl& texture, HostSpan<DeviceTextureInfo> buffer )
 {
-    DeviceTextureInfo& info = texture.info;
-    assert( firstLevel < endLevel && endLevel <= info.mipCount() );
+    texture.info = buildRecord( texture );
+    *buffer.ptr  = texture.info;
+    // The place where a test makes the copy fail. The copy is then not queued, and the device keeps the record
+    // of before.
+    hipCalls_.faultPoint( internal::HipOperation::VmmRecordUpload );
+    memcpyHtoD( deviceContext_.textureInfos.subspan( texture.id, 1 ), buffer, stream );
+}
 
-    const uint32_t tailFirstLevel = info.mipTailFirstLevel();
+void DemandTextureLoaderImpl::assignLevelPages( ImageRecord& image, DeviceTextureInfo& layout, uint32_t firstLevel, uint32_t endLevel )
+{
+    assert( firstLevel < endLevel && endLevel <= layout.mipCount() );
+
+    const uint32_t tailFirstLevel = layout.mipTailFirstLevel();
     const uint32_t tiledEndLevel  = std::min( endLevel, tailFirstLevel );
     const bool     withTail       = endLevel > tailFirstLevel;
 
     uint32_t pageCount = withTail ? 1 : 0;
     for( uint32_t level = firstLevel; level < tiledEndLevel; ++level )
-        pageCount += info.getMipLevel( level ).pageCount();
+        pageCount += layout.getMipLevel( level ).pageCount();
 
     // TODO_BS: how to handle it?
     PageTable::Range& pages = pageTable_.textureTiles;
     if( pageCount > pages.startPage + pages.pageCount - pages.nextAvailablePage )
         throw std::runtime_error( "Maximum demand virtual page count exceeded" );
 
+    // The room for the ranges first: no step after it throws, so the levels get their pages all or none.
+    const size_t rangeCount = ( firstLevel < tiledEndLevel ? tiledEndLevel - firstLevel : 0 ) + ( withTail ? 1 : 0 );
+    reserveMore( pageRanges_, rangeCount );
+
     uint32_t page = pages.nextAvailablePage;
     for( uint32_t level = firstLevel; level < tiledEndLevel; ++level )
     {
-        info.mips[level] = page;
-        pageRanges_.push_back( { page, level, &texture } );
-        page += info.getMipLevel( level ).pageCount();
+        layout.mips[level] = page;
+        pageRanges_.push_back( { page, level, &image } );
+        page += layout.getMipLevel( level ).pageCount();
     }
     if( withTail )
     {
-        info.mipTailPage = page;
-        pageRanges_.push_back( { page, tailFirstLevel, &texture } );
+        layout.mipTailPage = page;
+        pageRanges_.push_back( { page, tailFirstLevel, &image } );
         page++;
     }
     pages.nextAvailablePage = page;
-    info.cascadeLevel       = firstLevel;
+    layout.cascadeLevel     = firstLevel;
 
     // The sampler addresses texels with 32-bit offsets from a level's first page unless a level is larger than that.
     // The finest level has the most pages.
     if( firstLevel < tiledEndLevel
-        && static_cast<uint64_t>( info.getMipLevel( firstLevel ).pageCount() ) * pageSystem_.pageBytes() > ( uint64_t( 1 ) << 32 ) )
-        info.setWideOffsets( true );
+        && static_cast<uint64_t>( layout.getMipLevel( firstLevel ).pageCount() ) * pageSystem_.pageBytes() > ( uint64_t( 1 ) << 32 ) )
+        layout.setWideOffsets( true );
 }
 
 void DemandTextureLoaderImpl::processCascade( hipStream_t stream, const Resource::Cascade& cascade )
 {
     throwIfAborted();
     DemandTextureImpl& texture = getTexture( cascade.textureId );
-    assert( texture.info.isLoaded() );
 
     auto upload = uploadPool_.acquire<DeviceTextureInfo>( 1, stream );
 
     std::lock_guard lock( metadataMutex_ );
+    assert( texture.info.isLoaded() );
 
-    // The requests of one pass are processed in any order: a coarser one may find the texture extended already.
-    if( cascade.level >= texture.info.cascadeLevel )
+    // A lookup sends a cascade request only through a record that is loaded and has levels. A texture with no
+    // image and a texture with no record have none: such a request has nothing to do.
+    if( texture.isEmpty() || !texture.image->layout.isLoaded() || !texture.info.isLoaded() )
+    {
+        upload.retire();
         return;
+    }
+    ImageRecord& image = *texture.image;
 
-    assignLevelPages( texture, cascade.level, texture.info.cascadeLevel );
-    *upload = texture.info;
-    memcpyHtoD( deviceContext_.textureInfos.subspan( cascade.textureId, 1 ), upload.span(), stream );
+    // The cascade level is one value of the image. The requests of one pass are processed in any order: a coarser
+    // one, or one of another texture of the image, may find the image extended already. The levels get their
+    // pages one time.
+    std::vector<DemandTextureImpl*> textures;
+    if( cascade.level < image.layout.cascadeLevel )
+    {
+        // The textures of the image, before the layout changes: a texture that is registered now has no record yet.
+        {
+            std::lock_guard texturesLock( image.texturesMutex );
+            textures = image.textures;
+        }
+        assignLevelPages( image, image.layout, cascade.level, image.layout.cascadeLevel );
+    }
+
+    // The record of the texture of the request goes to the device in each case, also when the image has the level
+    // already, and it is the first copy. The lookup of that texture found the level missing in its device record,
+    // and the device record can be older than the layout: a copy of it failed in an extension, here or in the
+    // request of another texture of the image. Without this copy such a texture would never get the level: its
+    // cascade resource becomes resident, and the device then sends no request for it any more.
+    queueRecord( stream, texture, upload.span() );
+
+    // After an extension, the new levels go into the record of each other texture of the image that has a record,
+    // in the order of their registration. Each record is built from the layout and from the descriptor of its own
+    // texture: no field of one texture goes into the record of another. A texture with no record yet gets its
+    // record later, from the layout. A copy that fails here leaves the records after it as they were: each of
+    // these textures sends its own cascade request when it samples the level, and that request does the copy.
+    for( DemandTextureImpl* other : textures )
+    {
+        if( other == &texture || !other->info.isLoaded() )
+            continue;
+        auto otherUpload = uploadPool_.acquire<DeviceTextureInfo>( 1, stream );
+        queueRecord( stream, *other, otherUpload.span() );
+        otherUpload.retire();
+    }
+    upload.retire();
+}
+
+// Logs a read of an image that failed, one time for each of these textures until the loader is destroyed.
+void DemandTextureLoaderImpl::reportFailedRead( const std::vector<uint32_t>& textureIds, const std::string& text )
+{
+    for( const uint32_t textureId : textureIds )
+    {
+        bool first = false;
+        {
+            std::lock_guard lock( stats_.mutex );
+            first = stats_.reportedTextures.insert( textureId ).second;
+        }
+        if( first )
+            logMessage( LogLevel::Warn, "vmm loader: texture %u: %s", textureId, text.c_str() );
+    }
 }
 
 template <class Read>
-bool DemandTextureLoaderImpl::readOrReport( uint32_t textureId, const char* what, Read&& read )
+bool DemandTextureLoaderImpl::readOrReport( ImageRecord& image, const char* what, Read&& read )
 {
     std::string error;
     try
@@ -905,16 +1406,33 @@ bool DemandTextureLoaderImpl::readOrReport( uint32_t textureId, const char* what
     {
         error = e.what();
     }
+    catch( ... )
+    {
+        error = "an exception that is no std::exception";
+    }
 
-    bool first = false;
     {
         std::lock_guard lock( stats_.mutex );
         stats_.failedReads++;
-        first = stats_.reportedTextures.insert( textureId ).second;
     }
-    if( first )
-        logMessage( LogLevel::Warn, "vmm loader: texture %u: a %s could not be read and reads as zero%s%s", textureId,
-                    what, error.empty() ? "" : ": ", error.c_str() );
+
+    // The read is one, and it counts one time. Each texture of the image reads the zeros, so the log has the
+    // failure for each of them: the textures that are in the list of the image now. The image keeps the text of
+    // its first read that failed, for a texture that comes into the list later: processTextureInfo() logs its
+    // line. The text and the copy of the list are one step under the lock, so no texture is without its line.
+    // No lock of the image is held at a log line.
+    const std::string text =
+        std::string( "a " ) + what + " could not be read and reads as zero" + ( error.empty() ? "" : ": " ) + error;
+    std::vector<uint32_t> textureIds;
+    {
+        std::lock_guard lock( image.texturesMutex );
+        if( image.readFailure.empty() )
+            image.readFailure = text;
+        textureIds.reserve( image.textures.size() );
+        for( const DemandTextureImpl* texture : image.textures )
+            textureIds.push_back( texture->id );
+    }
+    reportFailedRead( textureIds, text );
     return false;
 }
 
@@ -922,8 +1440,8 @@ bool DemandTextureLoaderImpl::readOrReport( uint32_t textureId, const char* what
 bool DemandTextureLoaderImpl::processTile( hipStream_t stream, const Resource::Tile& t )
 {
     throwIfAborted();
-    const DemandTextureImpl& texture = getTexture( t.textureId );
-    const DeviceTextureInfo  info    = textureInfo( texture );
+    ImageRecord&            image = *t.image;
+    const DeviceTextureInfo info  = imageLayout( image );
 
     Tile tile{};
     tile.x      = t.tileX;
@@ -936,8 +1454,8 @@ bool DemandTextureLoaderImpl::processTile( hipStream_t stream, const Resource::T
 
     auto                   pageBuffer = uploadPool_.acquire<uint8_t>( pageSystem_.pageBytes(), stream );
     const HostSpan<uint8_t> tileSpan   = pageBuffer.span().subspan( 0, tileBytes );
-    const bool              read       = readOrReport( t.textureId, "tile", [&] {
-        return texture.image->readTile( reinterpret_cast<char*>( tileSpan.ptr ), t.mipLevel, tile, stream );
+    const bool              read       = readOrReport( image, "tile", [&] {
+        return image.source->readTile( reinterpret_cast<char*>( tileSpan.ptr ), t.mipLevel, tile, stream );
     } );
     if( !read )
         std::memset( tileSpan.ptr, 0, tileBytes );
@@ -950,7 +1468,7 @@ bool DemandTextureLoaderImpl::processTile( hipStream_t stream, const Resource::T
     const bool     insideLevel   = visibleTileWidth == tile.width && visibleTileHeight == tile.height;
 
     std::string key;
-    if( options_.coalesceWhiteBlackTiles
+    if( options_.vmm.coalesceWhiteBlackTiles
         && whiteBlackTileKey( tileSpan.ptr, tile.width, visibleTileWidth, visibleTileHeight, info.format(), info.numChannels(), key ) )
     {
         std::lock_guard lock( whiteBlack_.mutex );
@@ -958,6 +1476,7 @@ bool DemandTextureLoaderImpl::processTile( hipStream_t stream, const Resource::T
         if( shared != whiteBlack_.pages.end() )
         {
             pageSystem_.mapAlias( t.pageId, shared->second );
+            pageBuffer.retire();
             return false;
         }
 
@@ -971,6 +1490,7 @@ bool DemandTextureLoaderImpl::processTile( hipStream_t stream, const Resource::T
             memcpyHtoD( pageSystem_.page( t.pageId ).subspan( 0, tileBytes ), tileSpan, stream );
             addTransferredBytes( tileBytes );
             whiteBlack_.pages.emplace( std::move( key ), physicalPageId );
+            pageBuffer.retire();
             return true;
         }
     }
@@ -979,13 +1499,16 @@ bool DemandTextureLoaderImpl::processTile( hipStream_t stream, const Resource::T
     throwIfAborted();
     memcpyHtoD( pageSystem_.page( t.pageId ).subspan( 0, tileBytes ), tileSpan, stream );
     addTransferredBytes( tileBytes );
+    // The end of the normal path. A retirement that fails is a failure of this request: the tile stays not
+    // resident, with its page mapped, and the next request for it uses that page.
+    pageBuffer.retire();
     return true;
 }
 
-void DemandTextureLoaderImpl::processMipTail( hipStream_t stream, const DemandTextureImpl& texture, uint32_t pageId )
+void DemandTextureLoaderImpl::processMipTail( hipStream_t stream, ImageRecord& image, uint32_t pageId )
 {
     throwIfAborted();
-    const DeviceTextureInfo info = textureInfo( texture );
+    const DeviceTextureInfo info = imageLayout( image );
     assert( info.mipTailFirstLevel() < info.mipCount() );
 
     assert( info.mipTailLevelOffset( info.mipCount() ) <= pageSystem_.pageBytes() );
@@ -996,9 +1519,9 @@ void DemandTextureLoaderImpl::processMipTail( hipStream_t stream, const DemandTe
 
     auto pageBuffer = uploadPool_.acquire<uint8_t>( pageSystem_.pageBytes(), stream );
     std::memset( pageBuffer.span().ptr, 0, pageBuffer.span().sizeInBytes() );
-    const bool read = readOrReport( texture.id, "mip tail", [&] {
-        return texture.image->readMipTail( reinterpret_cast<char*>( pageBuffer.span().ptr ), info.mipTailFirstLevel(),
-                                           info.mipCount(), levelDims.data(), stream );
+    const bool read = readOrReport( image, "mip tail", [&] {
+        return image.source->readMipTail( reinterpret_cast<char*>( pageBuffer.span().ptr ), info.mipTailFirstLevel(),
+                                          info.mipCount(), levelDims.data(), stream );
     } );
     if( !read )
         std::memset( pageBuffer.span().ptr, 0, pageBuffer.span().sizeInBytes() );
@@ -1008,6 +1531,7 @@ void DemandTextureLoaderImpl::processMipTail( hipStream_t stream, const DemandTe
     throwIfAborted();
     memcpyHtoD( pageSystem_.page( pageId ), pageBuffer.span(), stream );
     addTransferredBytes( pageBuffer.span().sizeInBytes() );
+    pageBuffer.retire();
 }
 
 Statistics DemandTextureLoaderImpl::getStatistics() const
@@ -1020,6 +1544,7 @@ Statistics DemandTextureLoaderImpl::getStatistics() const
         stats.bytesTransferredToDevice = stats_.bytesTransferredToDevice;
         stats.numDeniedRequests        = stats_.deniedRequests;
         stats.numFailedReads           = stats_.failedReads;
+        stats.numFailedRequests        = stats_.failedRequests;
         stats.numUnloadedPages         = stats_.unloadedPages;
         stats.budgetExhausted          = stats_.budgetExhausted;
         stats.peakResidentTileBytes    = static_cast<size_t>( stats_.peakPagesInUse ) * pageSystem_.pageBytes();
@@ -1032,21 +1557,26 @@ Statistics DemandTextureLoaderImpl::getStatistics() const
                              + deviceContext_.evictionCandidates.sizeInBytes() + deviceContext_.processedResources.sizeInBytes()
                              + deviceContext_.lru.sizeInBytes() + deviceContext_.counters.sizeInBytes();
 
-    std::set<const ImageSource*> images;
     for( const auto& texture : textures_ )
     {
         if( texture->isEmpty() )
             continue;
         stats.numTextures++;
-
-        const ImageSource* image = texture->image.get();
-        if( !images.insert( image ).second )
-            continue;
-        stats.numTilesRead += image->getNumTilesRead();
-        stats.numBytesRead += image->getNumBytesRead();
-        stats.readTime += image->getTotalReadTime();
-        stats.virtualTextureBytes += getTextureSizeInBytes( image->getInfo() );
+        // The open is one for the image. Each texture of an image that did not open counts.
+        stats.numFailedOpens += texture->image->openState.load() == ImageRecord::OpenState::Failed ? 1 : 0;
     }
+    // The image sources: each one has one record, so each one counts one time, also with two textures.
+    for( const auto& [source, image] : images_ )
+    {
+        stats.numTilesRead += source->getNumTilesRead();
+        stats.numBytesRead += source->getNumBytesRead();
+        stats.readTime += source->getTotalReadTime();
+        // The loader does not read the info of an image that did not open.
+        if( image->openState.load() != ImageRecord::OpenState::Failed )
+            stats.virtualTextureBytes += getTextureSizeInBytes( source->getInfo() );
+    }
+    stats.numImageSources = images_.size();
+    // The fields of the hardware backend stay 0 and false.
     return stats;
 }
 
@@ -1107,20 +1637,39 @@ void DemandTextureLoaderImpl::unloadPendingTextures( hipStream_t stream )
         return;
     }
 
-    // A level has pages when it has a page range: a texture whose metadata is not loaded has none, and a texture
-    // with cascades has them for its coarser levels only.
+    // A level has pages when it has a page range: an image with no layout has none, and an image with cascades
+    // has them for its coarser levels only.
+    // The pages belong to the image, and no texture owns them. So the unload of a texture frees the pages of its
+    // image, for each texture of that image.
     std::vector<uint32_t> pageIds;
     {
-        std::vector<bool> unloaded( textures_.size(), false );
+        // The marks of the images of the list. They go at the end of this block, also when a step throws.
+        struct Marks
+        {
+            std::vector<ImageRecord*> images;
+            ~Marks()
+            {
+                for( ImageRecord* image : images )
+                    image->unloadMarked = false;
+            }
+        } marks;
+        marks.images.reserve( unload_.textures.size() );
         for( const uint32_t textureId : unload_.textures )
-            unloaded[textureId] = true;
+        {
+            // An empty cell of a UDIM grid has no image.
+            ImageRecord* const image = textures_[textureId]->image;
+            if( !image || image->unloadMarked )
+                continue;
+            image->unloadMarked = true;
+            marks.images.push_back( image );
+        }
 
         std::scoped_lock locks( metadataMutex_, bits_.mutex );
         for( const PageRange& range : pageRanges_ )
         {
-            if( !unloaded[range.texture->id] )
+            if( !range.image->unloadMarked )
                 continue;
-            const DeviceTextureInfo& info      = range.texture->info;
+            const DeviceTextureInfo& info      = range.image->layout;
             const bool               isMipTail = range.level >= info.mipTailFirstLevel();
             const uint32_t           pageCount = isMipTail ? 1 : info.getMipLevel( range.level ).pageCount();
             for( uint32_t pageId = range.startPage; pageId < range.startPage + pageCount; ++pageId )
@@ -1151,6 +1700,8 @@ void DemandTextureLoaderImpl::unloadPendingTextures( hipStream_t stream )
             void*          args[]             = { &deviceContext_, &count };
             memcpyHtoD( deviceContext_.processedResources, upload.span(), count, stream );
             HIP_CHECK( hipModuleLaunchKernel( kernels_.updateUnloadedResources, gridSize, 1, 1, blockSize, 1, 1, 0, stream, args, nullptr ) );
+            // On the thread of the caller: a retirement that fails throws to the caller of launchPrepare().
+            upload.retire();
         }
         // The pages go in this call, so the device must not see them resident when it returns.
         HIP_CHECK( hipStreamSynchronize( stream ) );
@@ -1165,10 +1716,10 @@ void DemandTextureLoaderImpl::unloadPendingTextures( hipStream_t stream )
         pageSystem_.unmapPages( pageIds );
 
         // The pages are room for preloadTextures(). The next pass computes the allowance again.
-        if( options_.maxPhysicalPages != ~0u )
+        if( budget_.limited )
         {
-            const uint32_t inUse = pageSystem_.pagesInUseAfterEvictions();
-            mapAllowance_.store( options_.maxPhysicalPages > inUse ? options_.maxPhysicalPages - inUse : 0 );
+            const uint64_t inUse = pageSystem_.pagesInUseAfterEvictions();
+            mapAllowance_.store( static_cast<int64_t>( budget_.pages > inUse ? budget_.pages - inUse : 0 ) );
         }
 
         std::lock_guard statsLock( stats_.mutex );
@@ -1199,25 +1750,25 @@ Resource DemandTextureLoaderImpl::decodeResource( uint32_t resourceId ) const
         throw std::out_of_range( "Cannot decode resourceId " + std::to_string( resourceId )
                                  + ": it does not belong to any registered texture" );
 
-    const PageRange&         range   = *std::prev( next );
-    const DemandTextureImpl& texture = *range.texture;
-    const DeviceTextureInfo& info    = texture.info;
+    const PageRange&         range = *std::prev( next );
+    ImageRecord&             image = *range.image;
+    const DeviceTextureInfo& info  = image.layout;
     if( range.level >= info.mipTailFirstLevel() )
     {
         if( pageId == info.mipTailPage )
-            return Resource( Resource::MipTail{ texture.id, pageId } );
+            return Resource( Resource::MipTail{ &image, pageId } );
     }
     else
     {
         const DeviceMipLevel mip         = info.getMipLevel( range.level );
         const uint32_t       pageInLevel = pageId - mip.startPage;
         if( pageInLevel < mip.pageCount() )
-            return Resource( Resource::Tile{ texture.id, range.level, pageInLevel % mip.tilesX, pageInLevel / mip.tilesX, pageId } );
+            return Resource( Resource::Tile{ &image, range.level, pageInLevel % mip.tilesX, pageInLevel / mip.tilesX, pageId } );
     }
 
     // we should never be here!
     throw std::out_of_range( "Cannot decode resourceId " + std::to_string( resourceId )
-                             + ": it is outside the mip ranges of texture " + std::to_string( texture.id ) );
+                             + ": it is outside the mip ranges of its image" );
 }
 
 void DemandTextureLoaderImpl::updateProcessedResources( hipStream_t stream )
@@ -1229,6 +1780,8 @@ void DemandTextureLoaderImpl::updateProcessedResources( hipStream_t stream )
     if( processed_.count == 0 )
         return;
 
+    // A failure leaves the list as it is: the count goes to 0 only after each HIP call of the publication.
+    hipCalls_.faultPoint( internal::HipOperation::VmmPublish );
     publishResources( stream, processed_.resources, processed_.count );
     processed_.count = 0;
 }
@@ -1244,13 +1797,6 @@ void DemandTextureLoaderImpl::publishResources( hipStream_t stream, const HostSp
 
     memcpyHtoD( deviceContext_.processedResources, resourceIds, count, stream );
     HIP_CHECK( hipModuleLaunchKernel( kernels_.updateProcessedResources, gridSize, 1, 1, blockSize, 1, 1, 0, stream, args, nullptr ) );
-}
-
-std::unique_ptr<DemandTextureLoader> createDemandTextureLoader( const Options& options )
-{
-    auto loader = std::make_unique<DemandTextureLoaderImpl>( options );
-    loader->init();
-    return std::make_unique<DemandTextureLoaderOwner>( std::move( loader ) );
 }
 
 }  // namespace hip_demand::vmm

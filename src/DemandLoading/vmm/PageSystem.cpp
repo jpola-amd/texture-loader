@@ -33,7 +33,7 @@ std::string PageSystem::reservationError( uint32_t maxVirtualPages, hipError_t e
 {
     std::ostringstream message;
     message << "Cannot reserve " << addressGiB( maxVirtualPages ) << " GiB of virtual addresses for " << maxVirtualPages
-            << " pages of 64 KiB (Options::maxVirtualPages): hipMemAddressReserve returned "
+            << " pages of 64 KiB (VmmOptions::maxVirtualPages): hipMemAddressReserve returned "
             << hipGetErrorString( error ) << " (code " << static_cast<int>( error ) << ")";
     return message.str();
 }
@@ -88,9 +88,21 @@ PageSystem::~PageSystem()
         unmappedPages = true;
     }
     // The address space may be reserved again, by another page system, while the device still holds translations of
-    // these mappings.
+    // these mappings. A destructor throws nothing: a failure goes to the log.
     if( unmappedPages )
-        invalidateDeviceTlb();
+    {
+        try
+        {
+            invalidateDeviceTlb();
+        }
+        catch( const std::exception& e )
+        {
+            std::cerr << "WARN the page system did not invalidate the device TLB: " << e.what() << std::endl;
+        }
+        catch( ... )
+        {
+        }
+    }
 
     for( PhysicalPage& physicalPage : physical_.pages )
     {

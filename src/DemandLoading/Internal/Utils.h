@@ -14,6 +14,7 @@
 #include <limits>
 #include <optional>
 #include <stdexcept>
+#include <string>
 #include <vector>
 
 namespace hip_demand {
@@ -288,5 +289,51 @@ inline void memset( const DeviceSpan<T>& dst, int value, hipStream_t stream = nu
 {
     HIP_CHECK( hipMemsetAsync( dst.ptr, value, dst.sizeInBytes(), stream ) );
 }
+
+namespace internal {
+
+// Writes each byte of the block: the header, the context, and zeros after the context.
+inline void fillBlockBytes( DeviceContextBlock& block, Backend backend, const void* context, size_t contextBytes )
+{
+    DeviceContextBlock filled{};
+    filled.layoutVersion = DeviceContextBlockLayoutVersion;
+    filled.backend       = backend;
+    filled.contextBytes  = static_cast<uint32_t>( contextBytes );
+    std::memcpy( filled.context, context, contextBytes );
+    block = filled;
+}
+
+// Fills the block of a launch with the context of a loader. Only a loader calls these functions: see
+// DeviceContextBlock.h. The type of the context selects the tag.
+inline void fillBlock( DeviceContextBlock& block, const DeviceContext& context )
+{
+    fillBlockBytes( block, Backend::HardwareTextures, &context, sizeof( context ) );
+}
+
+inline void fillBlock( DeviceContextBlock& block, const vmm::DeviceContext& context )
+{
+    fillBlockBytes( block, Backend::Vmm, &context, sizeof( context ) );
+}
+
+// Says why the loader of a backend refuses a block. The text is empty for a block that the loader accepts.
+// The function reads the four fields of the header. It reads no byte of the context.
+inline std::string blockRefusal( const DeviceContextBlock& block, Backend backend )
+{
+    if( matches( block, backend ) )
+        return {};
+    const std::string name = "the device context block ";
+    if( block.layoutVersion == 0 )
+        return name + "is empty";
+    if( block.layoutVersion != DeviceContextBlockLayoutVersion )
+        return name + "has the layout version " + std::to_string( block.layoutVersion )
+               + ", and this loader has the layout version " + std::to_string( DeviceContextBlockLayoutVersion );
+    if( block.backend != backend )
+        return name + "has the backend tag " + std::to_string( static_cast<uint32_t>( block.backend ) )
+               + ", and this loader has the tag " + std::to_string( static_cast<uint32_t>( backend ) );
+    return name + "has a context of " + std::to_string( block.contextBytes )
+           + " bytes, and the context of this loader has " + std::to_string( contextBytesOf( backend ) ) + " bytes";
+}
+
+}  // namespace internal
 
 }  // namespace hip_demand

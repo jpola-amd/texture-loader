@@ -3,6 +3,7 @@
 #include "ImageDataTestUtils.h"
 #include "TextureSamplingHarness.h"
 #include <DemandLoading/DeviceContext.h>
+#include <ImageSource/MipMapImageSource.h>
 #include <chrono>
 #include <fstream>
 #include <tuple>
@@ -11,17 +12,27 @@ namespace hip_demand {
 namespace test {
 namespace {
 
-void loadRequestedTexture(DemandTextureLoader& loader, const TextureHandle& handle,
-                            hipTextureObject_t& texture) {
-    ASSERT_TRUE(handle.valid);
-    auto context = loader.getDeviceContext();
+// Prepares a launch, requests the texture as that launch does, loads it, and prepares the next launch. The
+// block is then that of the next launch.
+void loadRequestedTexture(DemandTextureLoader& loader, uint32_t handle,
+                            hipTextureObject_t& texture, DeviceContextBlock& block) {
+    ASSERT_NE(handle, InvalidTextureId);
+    loader.launchPrepare(nullptr, block);
+    ASSERT_TRUE(matches(block, Backend::HardwareTextures));
+    const DeviceContext& context = deviceContext(block);
     const uint32_t count = 1;
-    ASSERT_EQ(hipMemcpy(context.requests, &handle.id, sizeof(handle.id), hipMemcpyHostToDevice), hipSuccess);
+    ASSERT_EQ(hipMemcpy(context.requests, &handle, sizeof(handle), hipMemcpyHostToDevice), hipSuccess);
     ASSERT_EQ(hipMemcpy(context.requestCount, &count, sizeof(count), hipMemcpyHostToDevice), hipSuccess);
-    ASSERT_EQ(loader.processRequests(nullptr, context), 1u);
-    loader.launchPrepare(nullptr);
-    ASSERT_EQ(hipMemcpy(&texture, context.textures + handle.id, sizeof(texture), hipMemcpyDeviceToHost), hipSuccess);
+    ASSERT_EQ(loadedByPass(loader, nullptr, block), 1u);
+    loader.launchPrepare(nullptr, block);
+    ASSERT_EQ(hipMemcpy(&texture, context.textures + handle, sizeof(texture), hipMemcpyDeviceToHost), hipSuccess);
     ASSERT_NE(texture, hipTextureObject_t{});
+}
+
+void loadRequestedTexture(DemandTextureLoader& loader, uint32_t handle,
+                            hipTextureObject_t& texture) {
+    DeviceContextBlock block;
+    loadRequestedTexture(loader, handle, texture, block);
 }
 
 TEST_F(LoaderTestFixture, ImageSourceFormatsUseCorrectGpuStorage) {
@@ -30,8 +41,7 @@ TEST_F(LoaderTestFixture, ImageSourceFormatsUseCorrectGpuStorage) {
         for (unsigned int channels = 1; channels <= 4; ++channels) {
             SCOPED_TRACE(::testing::Message() << "format=" << formatIndex << " channels=" << channels);
             auto source = std::make_shared<TypedImageSource>(makeSource(formatIndex, channels));
-            TextureDesc desc;
-            desc.generateMipmaps = false;
+            TextureDescriptor desc;
             desc.filterMode = hipFilterModePoint;
             const auto handle = loader_->createTexture(source, desc);
             hipTextureObject_t texture = 0;
@@ -67,10 +77,10 @@ TEST_F(LoaderTestFixture, ImageSourceFormatsUseCorrectGpuStorage) {
                 }
             }
             expectedMemory += pixels.size();
-            EXPECT_EQ(loader_->getTotalTextureMemory(), expectedMemory);
+            EXPECT_EQ(loader_->getStatistics().residentTextureBytes, expectedMemory);
         }
     }
-    EXPECT_EQ(loader_->getResidentTextureCount(), 32u);
+    EXPECT_EQ(loader_->getStatistics().numResidentTextures, 32u);
 }
 
 TEST_F(LoaderTestFixture, FloatMipUploadPreservesHdrValues) {
@@ -80,9 +90,9 @@ TEST_F(LoaderTestFixture, FloatMipUploadPreservesHdrValues) {
     const std::vector<float> colors = {-2, 2, 6, .5f, 2, 6, 10, .5f, 6, 10, 14, .5f, 10, 14, 18, .5f};
     source->pixels.resize(colors.size() * sizeof(float));
     std::memcpy(source->pixels.data(), colors.data(), source->pixels.size());
-    TextureDesc desc;
-    desc.generateMipmaps = true;
-    auto handle = loader_->createTexture(source, desc);
+    // The source has one level. The MipMapImageSource gives the chain: the loader builds no level.
+    TextureDescriptor desc;
+    auto handle = loader_->createTexture(createMipMapImageSource(source), desc);
     hipTextureObject_t texture = 0;
     loadRequestedTexture(*loader_, handle, texture);
     ASSERT_NE(texture, hipTextureObject_t{});
@@ -90,7 +100,7 @@ TEST_F(LoaderTestFixture, FloatMipUploadPreservesHdrValues) {
     ASSERT_EQ(hipGetTextureObjectResourceDesc(&resource, texture), hipSuccess);
     if (resource.resType == hipResourceTypeArray) {
         // Keep coverage of the supported non-mip fallback on older devices.
-        EXPECT_EQ(loader_->getTotalTextureMemory(), 4u * 16);
+        EXPECT_EQ(loader_->getStatistics().residentTextureBytes, 4u * 16);
         std::vector<float> pixels(colors.size());
         ASSERT_EQ(hipMemcpy2DFromArray(pixels.data(), 4 * 16, resource.res.array.array,
                                           0, 0, 4 * 16, 1, hipMemcpyDeviceToHost), hipSuccess);
@@ -103,7 +113,7 @@ TEST_F(LoaderTestFixture, FloatMipUploadPreservesHdrValues) {
         ASSERT_EQ(hipMemcpy2DFromArray(pixels.data(), 2 * 16, level, 0, 0, 2 * 16, 1,
                                           hipMemcpyDeviceToHost), hipSuccess);
         EXPECT_EQ(pixels, (std::vector<float>{0, 4, 8, .5f, 8, 12, 16, .5f}));
-        EXPECT_EQ(loader_->getTotalTextureMemory(), (4u + 2u + 1u) * 16);
+        EXPECT_EQ(loader_->getStatistics().residentTextureBytes, (4u + 2u + 1u) * 16);
     }
 }
 
@@ -111,9 +121,8 @@ TEST_F(LoaderTestFixture, NativeChannelMemoryTextureCanReloadAfterUnload) {
     for (unsigned int channels = 1; channels <= 3; ++channels) {
         SCOPED_TRACE(channels);
         auto source = makeSource(0, channels);
-        TextureDesc desc;
-        desc.generateMipmaps = false;
-        auto handle = loader_->createTextureFromMemory(source.pixels.data(), 3, 2, channels, desc);
+        TextureDescriptor desc;
+        auto handle = hardware_->createTextureFromMemory(source.pixels.data(), 3, 2, channels, desc);
         for (unsigned int pass = 0; pass < 2; ++pass) {
             hipTextureObject_t texture{};
             loadRequestedTexture(*loader_, handle, texture);
@@ -127,13 +136,13 @@ TEST_F(LoaderTestFixture, NativeChannelMemoryTextureCanReloadAfterUnload) {
                 for (size_t c = 0; c < 4; ++c)
                     EXPECT_EQ(pixels[i * 4 + c], c < channels ? source.pixels[i * channels + c]
                                                              : (c == 3 ? 255 : 0));
-            loader_->unloadTexture(handle.id);
-            EXPECT_EQ(loader_->getTotalTextureMemory(), 0u);
+            loader_->unloadTexture(handle);
+            EXPECT_EQ(loader_->getStatistics().residentTextureBytes, 0u);
         }
     }
 }
 
-TEST_F(LoaderTestFixture, SuppliedMipLevelsSurviveUploadAndLargeMipLimit) {
+TEST_F(LoaderTestFixture, SuppliedMipLevelsSurviveUpload) {
     auto source = std::make_shared<TypedImageSource>(makeSource(7, 4));
     source->info.width = source->info.height = 4;
     source->info.numMipLevels = 3;
@@ -142,9 +151,7 @@ TEST_F(LoaderTestFixture, SuppliedMipLevelsSurviveUploadAndLargeMipLimit) {
     const auto authored = packed<float>({9, -2, .125f, .25f});
     for (size_t i = 0; i < 4; ++i)
         std::memcpy(source->mipPixels[1].data() + i * 16, authored.data(), 16);
-    TextureDesc desc;
-    desc.generateMipmaps = true;
-    desc.maxMipLevel = std::numeric_limits<unsigned int>::max();
+    TextureDescriptor desc;
     auto handle = loader_->createTexture(source, desc);
     hipTextureObject_t texture{};
     loadRequestedTexture(*loader_, handle, texture);
@@ -163,7 +170,7 @@ TEST_F(LoaderTestFixture, SuppliedMipLevelsSurviveUploadAndLargeMipLimit) {
                                           width * 16, width, hipMemcpyDeviceToHost), hipSuccess);
         EXPECT_EQ(pixels, source->mipPixels[index]);
     }
-    EXPECT_EQ(loader_->getTotalTextureMemory(), (16u + 4u + 1u) * 16);
+    EXPECT_EQ(loader_->getStatistics().residentTextureBytes, (16u + 4u + 1u) * 16);
 }
 
 TEST_F(LoaderTestFixture, FilenameHdrAnd16BitPixelsKeepTheirPrecision) {
@@ -193,9 +200,8 @@ TEST_F(LoaderTestFixture, FilenameHdrAnd16BitPixelsKeepTheirPrecision) {
                 file.write(reinterpret_cast<const char*>(values), sizeof(values));
             }
         }
-        TextureDesc desc;
-        desc.generateMipmaps = false;
-        auto handle = loader_->createTexture(path.string(), desc);
+        TextureDescriptor desc;
+        auto handle = hardware_->createTexture(path.string(), desc);
         hipTextureObject_t texture{};
         loadRequestedTexture(*loader_, handle, texture);
         hipResourceDesc resource{};
@@ -218,21 +224,42 @@ TEST_F(LoaderTestFixture, FilenameHdrAnd16BitPixelsKeepTheirPrecision) {
     }
 }
 
+// The levels that the hardware loader gives a texture: those of the image source, and not more
+// than the full chain of its size. The loader builds no level.
 std::vector<internal::ImageData> expectedMipChain(const TypedImageSource& source, bool srgb) {
     std::vector<internal::ImageData> chain;
-    const unsigned int count = calculateNumMipLevels(source.info.width, source.info.height);
+    const unsigned int count = std::clamp(source.info.numMipLevels, 1u,
+                                          calculateNumMipLevels(source.info.width, source.info.height));
     for (unsigned int level = 0; level < count; ++level) {
-        if (level < source.info.numMipLevels) {
-            TextureInfo info = source.info;
-            info.width = std::max(1u, info.width >> level);
-            info.height = std::max(1u, info.height >> level);
-            const auto& pixels = source.mipPixels.empty() ? source.pixels : source.mipPixels.at(level);
-            chain.push_back(internal::decodeImagePixels(pixels.data(), info));
-            if (srgb)
-                internal::linearizeFloatSRGB(chain.back());
-        } else {
-            chain.push_back(internal::downsampleImage(chain.back(), srgb));
-        }
+        TextureInfo info = source.info;
+        info.width = std::max(1u, info.width >> level);
+        info.height = std::max(1u, info.height >> level);
+        const auto& pixels = source.mipPixels.empty() ? source.pixels : source.mipPixels.at(level);
+        chain.push_back(internal::decodeImagePixels(pixels.data(), info));
+        if (srgb)
+            internal::linearizeFloatSRGB(chain.back());
+    }
+    return chain;
+}
+
+// The levels of a MipMapImageSource around a copy of the source. They are the reference for a
+// texture whose image is in such a wrapper. The copy leaves the counters of the source as they are.
+std::vector<internal::ImageData> wrappedMipChain(const TypedImageSource& source, bool srgb) {
+    MipMapImageSource wrapper(std::make_shared<TypedImageSource>(source));
+    TextureInfo info;
+    wrapper.open(&info);
+    std::vector<internal::ImageData> chain;
+    for (unsigned int level = 0; level < info.numMipLevels; ++level) {
+        TextureInfo levelInfo = info;
+        levelInfo.width = std::max(1u, info.width >> level);
+        levelInfo.height = std::max(1u, info.height >> level);
+        std::vector<char> pixels(static_cast<size_t>(levelInfo.width) * levelInfo.height * info.numChannels *
+                                 getBytesPerChannel(info.format));
+        if (!wrapper.readMipLevel(pixels.data(), level, levelInfo.width, levelInfo.height))
+            throw std::runtime_error("The MipMapImageSource of the reference did not read a level");
+        chain.push_back(internal::decodeImagePixels(pixels.data(), levelInfo));
+        if (srgb)
+            internal::linearizeFloatSRGB(chain.back());
     }
     return chain;
 }
@@ -250,27 +277,39 @@ protected:
         EXPECT_EQ(harness_.close(), hipSuccess);
         LoaderTestFixture::TearDown();
     }
-    TextureDesc descriptor(bool srgb = false) const {
-        TextureDesc desc;
+    TextureDescriptor descriptor(bool srgb = false) const {
+        TextureDescriptor desc;
         desc.filterMode = std::get<0>(GetParam()) ? hipFilterModeLinear : hipFilterModePoint;
         desc.mipmapFilterMode = std::get<1>(GetParam()) ? hipFilterModeLinear : hipFilterModePoint;
         desc.addressMode[0] = desc.addressMode[1] = hipAddressModeClamp;
         desc.sRGB = srgb;
         return desc;
     }
-    void verifyChain(const std::vector<internal::ImageData>& chain, const TextureDesc& desc,
-                     const TextureHandle& handle, hipTextureObject_t texture) {
+    // The texture of the last loadRequestedTexture() with block_.
+    void verifyChain(const std::vector<internal::ImageData>& chain, const TextureDescriptor& desc,
+                     uint32_t handle, hipTextureObject_t texture) {
         ASSERT_EQ(hipDeviceSynchronize(), hipSuccess);
         hipResourceDesc resource{};
         hipTextureDesc sampler{};
         ASSERT_EQ(hipGetTextureObjectResourceDesc(&resource, texture), hipSuccess);
         ASSERT_EQ(hipGetTextureObjectTextureDesc(&sampler, texture), hipSuccess);
         ASSERT_EQ(resource.resType, chain.size() > 1 ? hipResourceTypeMipmappedArray : hipResourceTypeArray)
-            << "Base-only fallback cannot pass generated-mip preservation";
+            << "The texture must have the levels of the image source";
         EXPECT_EQ(sampler.filterMode, desc.filterMode);
         EXPECT_EQ(sampler.sRGB, desc.sRGB && !chain.front().isFloat() ? 1 : 0);
-        if (chain.size() > 1)
+        if (chain.size() > 1) {
             EXPECT_EQ(sampler.mipmapFilterMode, desc.mipmapFilterMode);
+            // The texture has the levels of the chain, and no level after them.
+            EXPECT_FLOAT_EQ(sampler.maxMipmapLevelClamp, static_cast<float>(chain.size() - 1));
+            hipArray_t extra{};
+            EXPECT_NE(hipGetMipmappedArrayLevel(&extra, resource.res.mipmap.mipmap,
+                                                static_cast<unsigned int>(chain.size())), hipSuccess)
+                << "The loader built a level that the image source does not have";
+        }
+        TextureSampler record{};
+        ASSERT_EQ(hipMemcpy(&record, deviceContext(block_).samplers + handle, sizeof(record),
+                            hipMemcpyDeviceToHost), hipSuccess);
+        EXPECT_EQ(record.desc.numMipLevels, chain.size());
         size_t bytes = 0;
         float maximumError = 0;
         for (unsigned int level = 0; level < chain.size(); ++level) {
@@ -303,7 +342,7 @@ protected:
             for (unsigned int y = 0; y < expected.height; ++y) {
                 for (unsigned int x = 0; x < expected.width; ++x) {
                     SamplingInput input;
-                    input.textureId = handle.id;
+                    input.textureId = handle;
                     input.path = SamplingPath::Lod;
                     input.lod = static_cast<float>(level);
                     input.u = (x + .5f) / expected.width;
@@ -313,7 +352,7 @@ protected:
             }
             ASSERT_LE(inputs.size(), TextureSamplingHarness::MaxSamples);
             std::vector<SamplingResult> results;
-            ASSERT_EQ(harness_.sample(loader_->getDeviceContext(), inputs, results), hipSuccess);
+            ASSERT_EQ(harness_.sample(block_, inputs, results), hipSuccess);
             ASSERT_EQ(results.size(), inputs.size());
             for (size_t pixel = 0; pixel < results.size(); ++pixel) {
                 EXPECT_EQ(results[pixel].resident, 1u);
@@ -333,32 +372,44 @@ protected:
                 }
             }
         }
-        EXPECT_EQ(loader_->getTotalTextureMemory(), bytes);
+        EXPECT_EQ(loader_->getStatistics().residentTextureBytes, bytes);
         std::cout << "Mip rounding payload=" << bytes << " max channel error=" << maximumError << '\n';
     }
-    void checkReloads(const std::shared_ptr<TypedImageSource>& source, bool srgb = false) {
+    // wrapped: the image goes into a MipMapImageSource, which gives the chain of an image with one
+    // level. The reference is then the levels of a second MipMapImageSource.
+    void checkReloads(const std::shared_ptr<TypedImageSource>& source, bool srgb = false, bool wrapped = false) {
         const auto desc = descriptor(srgb);
-        const auto chain = expectedMipChain(*source, srgb);
-        const auto handle = loader_->createTexture(source, desc);
-        ASSERT_TRUE(handle.valid);
+        const auto chain = wrapped ? wrappedMipChain(*source, srgb) : expectedMipChain(*source, srgb);
+        const std::shared_ptr<ImageSource> image = wrapped ? createMipMapImageSource(source) : source;
+        const auto handle = loader_->createTexture(image, desc);
+        ASSERT_NE(handle, InvalidTextureId);
         std::vector<unsigned int> reads;
         for (unsigned int pass = 0; pass < 3; ++pass) {
             SCOPED_TRACE(pass);
             hipTextureObject_t texture{};
-            ASSERT_NO_FATAL_FAILURE(loadRequestedTexture(*loader_, handle, texture));
+            ASSERT_NO_FATAL_FAILURE(loadRequestedTexture(*loader_, handle, texture, block_));
             ASSERT_NO_FATAL_FAILURE(verifyChain(chain, desc, handle, texture));
-            for (unsigned int level = 0; level < source->info.numMipLevels; ++level)
-                reads.push_back(level);
+            if (wrapped) {
+                // The wrapper reads level 0 of its image one time, and keeps its chain.
+                reads = {0};
+            } else {
+                for (unsigned int level = 0; level < chain.size(); ++level)
+                    reads.push_back(level);
+            }
             EXPECT_EQ(source->readLevels, reads);
             EXPECT_EQ(source->baseColorReads, 0u);
-            loader_->unloadTexture(handle.id);
-            EXPECT_EQ(loader_->getResidentTextureCount(), 0u);
-            EXPECT_EQ(loader_->getTotalTextureMemory(), 0u);
+            loader_->unloadTexture(handle);
+            EXPECT_EQ(loader_->getStatistics().numResidentTextures, 0u);
+            EXPECT_EQ(loader_->getStatistics().residentTextureBytes, 0u);
         }
     }
     TextureSamplingHarness harness_;
+    // The block of the last launchPrepare() of loadRequestedTexture(): the block of the launch that follows.
+    DeviceContextBlock block_;
 };
 
+// An image with one level in a MipMapImageSource: the texture has each level of the wrapper, for
+// odd and thin sizes too. The loader builds no level of its own.
 TEST_P(MipRoundingUploadTest, GeneratedByteOddThinAndRecursiveChains) {
     for (const auto& shape : {std::pair{4u, 4u}, {7u, 4u}, {5u, 3u}, {9u, 1u}, {1u, 9u}, {1u, 1u}}) {
         SCOPED_TRACE(::testing::Message() << shape.first << "x" << shape.second);
@@ -369,17 +420,20 @@ TEST_P(MipRoundingUploadTest, GeneratedByteOddThinAndRecursiveChains) {
         for (size_t i = 0; i < source->pixels.size(); ++i)
             source->pixels[i] = shape.first == 4 ? (i < 16 ? 1 : 0)
                 : static_cast<unsigned char>((i * 47 + i / 4 * 13) % 256);
-        ASSERT_NO_FATAL_FAILURE(checkReloads(source));
+        ASSERT_EQ(wrappedMipChain(*source, false).size(), calculateNumMipLevels(shape.first, shape.second));
+        ASSERT_NO_FATAL_FAILURE(checkReloads(source, false, true));
     }
 }
 
-TEST_P(MipRoundingUploadTest, AuthoredAndMixedChainsRetainTheirPixels) {
+// A source with the full chain, and a source with a part of the chain (2 of the 4 levels of 8 x 8).
+// The texture of each has exactly the levels of its source.
+TEST_P(MipRoundingUploadTest, AuthoredAndPartialChainsRetainTheirPixels) {
     for (bool floating : {false, true}) {
-        for (bool mixed : {false, true}) {
+        for (bool partial : {false, true}) {
             for (bool srgb : {false, true}) {
-                SCOPED_TRACE(::testing::Message() << "float=" << floating << " mixed=" << mixed << " srgb=" << srgb);
+                SCOPED_TRACE(::testing::Message() << "float=" << floating << " partial=" << partial << " srgb=" << srgb);
                 auto source = std::make_shared<TypedImageSource>(makeAuthoredMipSource(floating));
-                if (mixed) {
+                if (partial) {
                     source->info.numMipLevels = 2;
                     source->mipPixels.resize(2);
                     if (!floating) {
@@ -387,6 +441,7 @@ TEST_P(MipRoundingUploadTest, AuthoredAndMixedChainsRetainTheirPixels) {
                         std::fill_n(source->mipPixels[1].begin(), 16, 1);
                     }
                 }
+                ASSERT_EQ(expectedMipChain(*source, srgb).size(), partial ? 2u : 4u);
                 ASSERT_NO_FATAL_FAILURE(checkReloads(source, srgb));
             }
         }
@@ -396,68 +451,106 @@ TEST_P(MipRoundingUploadTest, AuthoredAndMixedChainsRetainTheirPixels) {
 TEST_P(MipRoundingUploadTest, FloatHalfIntegerHDRAndSRGBPreservation) {
     for (unsigned int format = 0; format < formats.size(); ++format) {
         for (bool srgb : {false, true}) {
-            SCOPED_TRACE(::testing::Message() << "format=" << format << " srgb=" << srgb);
-            auto source = std::make_shared<TypedImageSource>(makeSource(format, 4));
-            ASSERT_NO_FATAL_FAILURE(checkReloads(source, srgb));
+            for (bool wrapped : {false, true}) {
+                SCOPED_TRACE(::testing::Message() << "format=" << format << " srgb=" << srgb << " wrapped=" << wrapped);
+                auto source = std::make_shared<TypedImageSource>(makeSource(format, 4));
+                // 3 x 2 texels: one level alone, and two levels in a MipMapImageSource.
+                ASSERT_EQ((wrapped ? wrappedMipChain(*source, srgb) : expectedMipChain(*source, srgb)).size(),
+                          wrapped ? 2u : 1u);
+                ASSERT_NO_FATAL_FAILURE(checkReloads(source, srgb, wrapped));
+            }
         }
     }
+    // An sRGB byte image in a MipMapImageSource. The wrapper averages the stored bytes, and the loader
+    // copies them: it does not average again in linear light.
     auto source = std::make_shared<TypedImageSource>(makeSource(0, 4));
     source->info.width = source->info.height = 2;
     source->pixels = {0, 0, 0, 0, 0, 0, 0, 0, 255, 255, 255, 1, 255, 255, 255, 1};
-    const auto expected = expectedMipChain(*source, true);
-    ASSERT_EQ(expected.back().bytes, (std::vector<unsigned char>{188, 188, 188, 0}));
-    ASSERT_NO_FATAL_FAILURE(checkReloads(source, true));
+    const auto expected = wrappedMipChain(*source, true);
+    ASSERT_EQ(expected.back().bytes, (std::vector<unsigned char>{127, 127, 127, 0}));
+    ASSERT_NO_FATAL_FAILURE(checkReloads(source, true, true));
 }
 
-TEST_P(MipRoundingUploadTest, FailedSourceLevelNeverPublishesGeneratedMipsAndCanRetry) {
+// The source has 3 of the 4 levels of 8 x 8. A level that fails makes the whole texture zero: a
+// texture object of one texel, and each lookup gives zero and "resident". After unloadTexture(),
+// with reads that pass, the next load gives the 3 levels of the source.
+TEST_P(MipRoundingUploadTest, AFailedSourceLevelMakesTheTextureZeroAndAnUnloadReadsAgain) {
     for (unsigned int failedLevel : {0u, 1u, 2u}) {
         SCOPED_TRACE(failedLevel);
         auto source = std::make_shared<TypedImageSource>(makeAuthoredMipSource(false));
         source->info.numMipLevels = 3;
         source->mipPixels.resize(3);
         const auto chain = expectedMipChain(*source, false);
+        ASSERT_EQ(chain.size(), 3u);
         const auto desc = descriptor();
         source->failReadLevel = failedLevel;
         const auto handle = loader_->createTexture(source, desc);
-        ASSERT_TRUE(handle.valid);
-        loader_->launchPrepare();
+        ASSERT_NE(handle, InvalidTextureId);
+        const size_t failedReadsBefore = loader_->getStatistics().numFailedReads;
+        DeviceContextBlock block;
+        loader_->launchPrepare(nullptr, block);
         ASSERT_EQ(hipDeviceSynchronize(), hipSuccess);
-        const auto context = loader_->getDeviceContext();
+        ASSERT_TRUE(matches(block, Backend::HardwareTextures));
+        const DeviceContext& context = deviceContext(block);
         const uint32_t count = 1;
-        ASSERT_EQ(hipMemcpy(context.requests, &handle.id, sizeof(handle.id), hipMemcpyHostToDevice), hipSuccess);
+        ASSERT_EQ(hipMemcpy(context.requests, &handle, sizeof(handle), hipMemcpyHostToDevice), hipSuccess);
         ASSERT_EQ(hipMemcpy(context.requestCount, &count, sizeof(count), hipMemcpyHostToDevice), hipSuccess);
-        EXPECT_EQ(loader_->processRequests(nullptr, context), 0u);
-        EXPECT_EQ(loader_->getLastError(), LoaderError::ImageLoadFailed);
-        EXPECT_EQ(loader_->getResidentTextureCount(), 0u);
-        EXPECT_EQ(loader_->getTotalTextureMemory(), 0u);
-        loader_->launchPrepare();
+        // A read that the image source failed does not throw. The pass makes the texture resident
+        // with one texel of zero, and the log of the loader has the failure of the texture.
+        LoaderLogCapture log(LogLevel::Warn);
+        size_t loaded = 0;
+        EXPECT_NO_THROW(loaded = loadedByPass(*loader_, nullptr, block));
+        const std::string logged = log.stop();
+        EXPECT_EQ(loaded, 1u);
+        EXPECT_EQ(countLines(logged, "texture " + std::to_string(handle) +
+                                         ": the image could not be read and reads as zero"), 1u) << logged;
+        EXPECT_EQ(countLines(logged, "did not load"), 0u) << logged;
+        EXPECT_EQ(loader_->getStatistics().numResidentTextures, 1u);
+        EXPECT_EQ(loader_->getStatistics().residentTextureBytes, 4u);
+        EXPECT_EQ(loader_->getStatistics().numFailedReads, failedReadsBefore + 1);
+        loader_->launchPrepare(nullptr, block);
         ASSERT_EQ(hipDeviceSynchronize(), hipSuccess);
         hipTextureObject_t texture{};
-        ASSERT_EQ(hipMemcpy(&texture, context.textures + handle.id, sizeof(texture), hipMemcpyDeviceToHost), hipSuccess);
-        EXPECT_EQ(texture, hipTextureObject_t{});
+        ASSERT_EQ(hipMemcpy(&texture, context.textures + handle, sizeof(texture), hipMemcpyDeviceToHost), hipSuccess);
+        ASSERT_NE(texture, hipTextureObject_t{});
+        // The texture object is a plain array of 1 x 1 texels, and not the mipmapped array of the image.
+        hipResourceDesc resource{};
+        ASSERT_EQ(hipGetTextureObjectResourceDesc(&resource, texture), hipSuccess);
+        ASSERT_EQ(resource.resType, hipResourceTypeArray);
+        hipChannelFormatDesc channel{};
+        hipExtent extent{};
+        unsigned int flags = 0;
+        ASSERT_EQ(hipArrayGetInfo(&channel, &extent, &flags, resource.res.array.array), hipSuccess);
+        EXPECT_EQ(extent.width, 1u);
+        EXPECT_EQ(extent.height, 1u);
         SamplingInput input;
-        input.textureId = handle.id;
+        input.textureId = handle;
         input.path = SamplingPath::Lod;
         input.lod = 3;
         std::vector<SamplingResult> results;
-        ASSERT_EQ(harness_.sample(context, {input}, results), hipSuccess);
+        ASSERT_EQ(harness_.sample(block, {input}, results), hipSuccess);
         ASSERT_EQ(results.size(), 1u);
-        EXPECT_EQ(results[0].resident, 0u);
-        EXPECT_EQ(results[0].value.x, input.defaultColor.x);
-        EXPECT_EQ(results[0].value.y, input.defaultColor.y);
-        EXPECT_EQ(results[0].value.z, input.defaultColor.z);
-        EXPECT_EQ(results[0].value.w, input.defaultColor.w);
+        EXPECT_EQ(results[0].resident, 1u);
+        EXPECT_EQ(results[0].value.x, 0.f);
+        EXPECT_EQ(results[0].value.y, 0.f);
+        EXPECT_EQ(results[0].value.z, 0.f);
+        EXPECT_EQ(results[0].value.w, 0.f);
         std::vector<unsigned int> reads;
         for (unsigned int level = 0; level <= failedLevel; ++level)
             reads.push_back(level);
         EXPECT_EQ(source->readLevels, reads);
+        // The texture is resident, so no launch requests it. After an unload the next request reads
+        // the image again: with reads that pass, the texture has the 3 levels of the source.
         source->failReadLevel = std::numeric_limits<unsigned int>::max();
-        ASSERT_NO_FATAL_FAILURE(loadRequestedTexture(*loader_, handle, texture));
+        loader_->unloadTexture(handle);
+        EXPECT_EQ(loader_->getStatistics().residentTextureBytes, 0u);
+        ASSERT_NO_FATAL_FAILURE(loadRequestedTexture(*loader_, handle, texture, block_));
         ASSERT_NO_FATAL_FAILURE(verifyChain(chain, desc, handle, texture));
         reads.insert(reads.end(), {0, 1, 2});
         EXPECT_EQ(source->readLevels, reads);
-        loader_->unloadTexture(handle.id);
-        EXPECT_EQ(loader_->getTotalTextureMemory(), 0u);
+        EXPECT_EQ(loader_->getStatistics().numFailedReads, failedReadsBefore + 1);
+        loader_->unloadTexture(handle);
+        EXPECT_EQ(loader_->getStatistics().residentTextureBytes, 0u);
     }
 }
 

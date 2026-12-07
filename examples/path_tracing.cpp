@@ -7,6 +7,7 @@
 
 #include "DemandLoading/DemandTextureLoader.h"
 #include "DemandLoading/Logging.h"
+#include "example_utils.h"
 #include "hip_check.h"
 #include <iostream>
 #include <iomanip>
@@ -46,8 +47,8 @@ struct KernelModule {
     }
 };
 
-// Generate procedural textures for materials
-static void generateMaterialTexture(const std::string& filename, int size, int materialType) {
+// Generate procedural textures for materials. Saves the pixels as a PNG file and returns them.
+static std::vector<uint8_t> generateMaterialTexture(const std::string& filename, int size, int materialType) {
     std::vector<uint8_t> data(size * size * 4);
     
     for (int y = 0; y < size; ++y) {
@@ -151,6 +152,7 @@ static void generateMaterialTexture(const std::string& filename, int size, int m
     
     stbi_write_png(filename.c_str(), size, size, 4, data.data(), size * 4);
     std::cout << "  Generated material texture: " << filename << " (" << size << "x" << size << ")\n";
+    return data;
 }
 
 void printUsage(const char* program) {
@@ -165,7 +167,7 @@ void printUsage(const char* program) {
     std::cout << "  --help          Show this help\n";
 }
 
-int main(int argc, char** argv) {
+int main(int argc, char** argv) try {
     // Create output subfolder
     const std::string outputDir = "path_tracing_output";
     fs::create_directories(outputDir);
@@ -228,10 +230,11 @@ int main(int argc, char** argv) {
 
     // Configure demand texture loader
     // Use a smaller memory budget to force paging and demonstrate demand loading
-    hip_demand::LoaderOptions options;
-    options.maxTextureMemory = 64 * 1024 * 1024;  // 64 MB - tight budget
+    hip_demand::Options options;
+    options.backend = hip_demand::Backend::HardwareTextures;
+    options.maxTextureBytes = 64 * 1024 * 1024;  // 64 MB - tight budget
     options.maxTextures = 64;
-    options.maxRequestsPerLaunch = width * height;  // One request per pixel max
+    options.maxRequests = width * height;  // One request per pixel max
     options.enableEviction = true;
 
     hip_demand::setLogLevel(hip_demand::LogLevel::Info);
@@ -244,42 +247,37 @@ int main(int argc, char** argv) {
     std::cout << "Preparing material textures...\n";
     std::vector<uint32_t> textureIds;
     
-    hip_demand::TextureDesc desc;
+    hip_demand::TextureDescriptor desc;
     desc.addressMode[0] = hipAddressModeWrap;
     desc.addressMode[1] = hipAddressModeWrap;
     desc.filterMode = hipFilterModeLinear;
-    desc.generateMipmaps = true;
     
+    // The loader takes its pixels from an image source, and it builds no mip level: the image
+    // source gives the full mip chain.
     for (int i = 0; i < numMaterials; ++i) {
         char filename[256];
         sprintf(filename, "%s/material_%02d.png", outputDir.c_str(), i);
         
-        hip_demand::TextureHandle handle;
-        
-        if (fs::exists(filename)) {
-            handle = loader.createTexture(filename, desc);
-            if (handle.valid) {
+        try {
+            std::shared_ptr<hip_demand::ImageSource> image = examples::openExistingImage(filename);
+            if (image) {
                 std::cout << "  Loaded existing: " << filename << "\n";
+            } else {
+                image = examples::makeMipMappedImage(generateMaterialTexture(filename, texSize, i), texSize, texSize);
             }
-        } else {
-            generateMaterialTexture(filename, texSize, i);
-            handle = loader.createTexture(filename, desc);
-        }
-        
-        if (!handle.valid) {
-            std::cerr << "Failed to create texture: " << filename << ": "
-                      << hip_demand::getErrorString(handle.error) << "\n";
+            textureIds.push_back(loader.createTexture(image, desc));
+        } catch (const std::exception& e) {
+            std::cerr << "Failed to create texture: " << filename << ": " << e.what() << "\n";
             return 1;
         }
-        
-        textureIds.push_back(handle.id);
     }
     
     std::cout << "\nCreated " << textureIds.size() << " material textures\n\n";
 
     // Create HIP stream
-    hipStream_t stream;
-    HIP_CHECK(hipStreamCreate(&stream));
+    // The stream is declared after the loader: it is synchronized and destroyed before the loader.
+    examples::LaunchStream launchStream;
+    hipStream_t stream = launchStream.stream;
 
     // Allocate GPU buffers
     float4* d_output = nullptr;
@@ -313,8 +311,11 @@ int main(int argc, char** argv) {
         // Camera angle - slowly orbit around the scene
         float cameraAngle = static_cast<float>(frame) * 0.05f;
         
-        // Get device context for this launch
-        hip_demand::DeviceContext ctx = loader.getDeviceContext();
+        // Prepare the launch. The loader fills the block, and the kernel takes the device
+        // context out of it.
+        hip_demand::DeviceContextBlock block;
+        loader.launchPrepare(stream, block);
+        examples::requireHardwareBlock(block);
         
         // Launch path tracing kernel
         int numTexturesArg = static_cast<int>(textureIds.size());
@@ -328,7 +329,7 @@ int main(int argc, char** argv) {
             &numTexturesArg,
             &maxBounces,
             &cameraAngle,
-            &ctx
+            &block
         };
         
         HIP_CHECK(hipModuleLaunchKernel(
@@ -342,7 +343,9 @@ int main(int argc, char** argv) {
         HIP_CHECK(hipStreamSynchronize(stream));
         
         // Process texture requests
-        size_t requestCount = loader.processRequests(stream, ctx);
+        hip_demand::Ticket ticket = loader.processRequests(stream, block);
+        ticket.wait();
+        size_t requestCount = loader.getStatistics().numRequests;
         totalRequests += static_cast<int>(requestCount);
         totalSamples += width * height * samplesPerPixel;
         
@@ -421,8 +424,10 @@ int main(int argc, char** argv) {
     HIP_WARN(hipFree(d_output));
     HIP_WARN(hipFree(d_accumulator));
     HIP_WARN(hipFree(d_textureIds));
-    HIP_WARN(hipStreamDestroy(stream));
 
     std::cout << "\nDone!\n";
     return 0;
+} catch (const std::exception& e) {
+    std::cerr << "Error: " << e.what() << "\n";
+    return 1;
 }

@@ -11,6 +11,7 @@
 #include <cstring>
 #include <limits>
 #include <stdexcept>
+#include <string>
 #include <vector>
 
 namespace hip_demand {
@@ -220,13 +221,44 @@ inline ImageData decodeImagePixels(const void* pixels, const TextureInfo& info) 
     return image;
 }
 
-inline bool readImageSource(ImageSource& source, ImageData& image, unsigned int mipLevel = 0) {
+// One call of the image source in the load of a texture. An exception that the call throws makes
+// the read fail: each type, also std::bad_alloc. The function then returns false, and `failure`
+// gets the text of the exception. Only the call of the image source goes into this function: an
+// exception of the loader itself, as the std::bad_alloc of one of its buffers, is not caught here.
+template<class Call> inline bool guardedSourceCall(std::string* failure, Call&& call) {
+    try {
+        return call();
+    } catch (const std::exception& e) {
+        if (failure)
+            *failure = e.what();
+    } catch (...) {
+        if (failure)
+            *failure = "an exception that is no std::exception";
+    }
+    return false;
+}
+
+// Reads one mip level of the image source into the upload representation. Returns false for a
+// read that failed: the source is not open and does not open, its info is not valid, it does not
+// have the level, readMipLevel() returns false, or a call of the source throws. `failure` gets the
+// text of an exception of the source, and stays as it is for each other failed read.
+// The checks and the buffers of the loader are outside the guard of the source calls. So the
+// function throws what they throw: std::invalid_argument and std::overflow_error for a size or a
+// format that the loader does not take, and std::bad_alloc for a buffer of the loader.
+inline bool readImageSource(ImageSource& source, ImageData& image, unsigned int mipLevel = 0,
+                            std::string* failure = nullptr) {
     TextureInfo info;
-    if (!source.isOpen())
-        source.open(&info);
-    else
-        info = source.getInfo();
-    if (!source.isOpen() || !info.isValid)
+    bool open = false;
+    if (!guardedSourceCall(failure, [&] {
+            if (!source.isOpen())
+                source.open(&info);
+            else
+                info = source.getInfo();
+            open = source.isOpen();
+            return true;
+        }))
+        return false;
+    if (!open || !info.isValid)
         return false;
     if (mipLevel > 0) {
         if (mipLevel >= info.numMipLevels || mipLevel >= 32)
@@ -241,13 +273,17 @@ inline bool readImageSource(ImageSource& source, ImageData& image, unsigned int 
         image.reset(info.width, info.height, info.format == HIP_AD_FORMAT_FLOAT);
         char* destination = image.isFloat() ? reinterpret_cast<char*>(image.floats.data())
                                              : reinterpret_cast<char*>(image.bytes.data());
-        return source.readMipLevel(destination, mipLevel, info.width, info.height);
+        return guardedSourceCall(failure, [&] {
+            return source.readMipLevel(destination, mipLevel, info.width, info.height);
+        });
     }
     // This buffer must match the source's native channel width, even when the
     // upload representation later changes. Arnold can write FLOAT RGBA here.
     std::vector<unsigned char> native(size);
-    if (!source.readMipLevel(reinterpret_cast<char*>(native.data()), mipLevel,
-                              info.width, info.height))
+    if (!guardedSourceCall(failure, [&] {
+            return source.readMipLevel(reinterpret_cast<char*>(native.data()), mipLevel,
+                                       info.width, info.height);
+        }))
         return false;
     image = decodeImagePixels(native.data(), info);
     return true;

@@ -3,12 +3,12 @@
 #include <hip/hip_runtime.h>
 #include "DemandTextureLoaderImpl.h"
 #include "Internal/HipCheck.h"
+#include "Internal/TextureDescriptorCheck.h"
 #include "Internal/TextureMetadata.h"
 #include "Internal/Utils.h"
 #include "Internal/ImageData.h"
 
 #include <DemandLoading/Logging.h>
-#include <DemandLoading/Ticket.h>
 #include <ImageSource/ImageSource.h>
 #include <ImageSource/TextureInfo.h>
 
@@ -22,11 +22,14 @@
 #include <cstring>
 #include <fstream>
 #include <limits>
+#include <stdexcept>
+#include <string>
 #include <tuple>
 #include <unordered_set>
 
 namespace hip_demand {
 
+using internal::ImageRecord;
 using internal::TextureMetadata;
 using internal::RequestStats;
 using internal::HipOperation;
@@ -46,38 +49,41 @@ void swapSampleBytes16(void* samples, size_t count) {
         std::swap(bytes[2 * i], bytes[2 * i + 1]);
 }
 
-bool validDescriptor(const TextureDesc& desc) {
-    const auto validAddress = [](hipTextureAddressMode mode) {
-        return mode == hipAddressModeWrap || mode == hipAddressModeClamp ||
-               mode == hipAddressModeMirror || mode == hipAddressModeBorder;
-    };
-    const auto validFilter = [](hipTextureFilterMode mode) {
-        return mode == hipFilterModePoint || mode == hipFilterModeLinear;
-    };
-    return validAddress(desc.addressMode[0]) && validAddress(desc.addressMode[1]) &&
-           validFilter(desc.filterMode) && validFilter(desc.mipmapFilterMode) &&
-           (desc.evictionPriority == EvictionPriority::Normal || desc.evictionPriority == EvictionPriority::Low ||
-            desc.evictionPriority == EvictionPriority::High || desc.evictionPriority == EvictionPriority::KeepResident);
+// The number of mip levels of a texture: that of its image source. The loader builds no level.
+// A source that names more levels than the full chain of the size gives the full chain. Pixels in
+// memory, and a file that the loader reads with no image source, have one level.
+int textureMipLevels(const ImageSource* source, int width, int height) {
+    if (!source || !source->isOpen() || width <= 0 || height <= 0)
+        return 1;
+    const unsigned int fullChain = calculateMipLevels(static_cast<uint32_t>(width), static_cast<uint32_t>(height));
+    return static_cast<int>(std::clamp(source->getInfo().numMipLevels, 1u, fullChain));
 }
 
-LoaderError hipLoaderError(hipError_t error) {
-    return error == hipErrorOutOfMemory ? LoaderError::OutOfMemory : LoaderError::HipError;
+// The text of an exception for a HIP call that failed.
+std::string hipFailureText(const char* where, const char* step, hipError_t error) {
+    return std::string("hip_demand: ") + where + ": " + step + " failed: " + hipGetErrorString(error) +
+           " (" + std::to_string(static_cast<int>(error)) + ")";
 }
 
 // Build the device sampler record for a resident texture. Whole textures are one load unit,
 // so the tiling fields stay zero and the mip tail starts at level 0.
-TextureSampler makeSampler(const TextureMetadata& info) {
+// The size and the levels are those of the pixel memory of the image. They are the size of the
+// image, but for an image whose read failed: its pixel memory has 1 x 1 texels and one level, and
+// the image record keeps the size of the image.
+TextureSampler makeSampler(const TextureMetadata& info, const ImageRecord& image) {
     TextureSampler sampler{};
     sampler.texture = (TextureObject)info.texObj;
     sampler.desc.isInitialized = 1;
-    sampler.desc.numMipLevels = static_cast<unsigned int>(std::clamp(info.numMipLevels, 1, 31));
+    sampler.desc.numMipLevels = static_cast<unsigned int>(std::clamp(image.numMipLevels, 1, 31));
     sampler.desc.wrapMode0 = static_cast<unsigned int>(info.desc.addressMode[0]);
     sampler.desc.wrapMode1 = static_cast<unsigned int>(info.desc.addressMode[1]);
     sampler.desc.mipmapFilterMode = info.desc.mipmapFilterMode == hipFilterModeLinear ? 1u : 0u;
-    // The hardware sampler is created without anisotropy, so report isotropic filtering.
-    sampler.desc.maxAnisotropy = 1;
-    sampler.width = static_cast<unsigned int>(info.width);
-    sampler.height = static_cast<unsigned int>(info.height);
+    // The value of the descriptor, 1 to 16: createTexture() refused another value. The texture
+    // object has no anisotropic filter, and no lookup of TextureSampling.h reads this field: a
+    // client reads it, and gives it to tex2DGradLinearMip().
+    sampler.desc.maxAnisotropy = info.desc.maxAnisotropy;
+    sampler.width = image.objectWidth;
+    sampler.height = image.objectHeight;
     sampler.mipTailFirstLevel = 0;
     sampler.filterMode = static_cast<unsigned int>(info.desc.filterMode);
     return sampler;
@@ -95,109 +101,113 @@ void validateRegistrationImage(const TextureInfo& info) {
 }
 }
 
+namespace hardware {
+
 // -----------------------------------------------------------------------------
 // Constructor / Destructor
 // -----------------------------------------------------------------------------
 
-DemandTextureLoader::Impl::Impl(const LoaderOptions& options)
+DemandTextureLoaderImpl::DemandTextureLoaderImpl(const Options& options)
     : options_(options), device_(0)
 {
+    // The destructor does not run for a constructor that throws. So the constructor frees what it
+    // made before the exception leaves it: no HIP resource and no thread stays.
     try {
-        initializationError_ = initialize();
-    } catch (const std::bad_alloc&) {
-        initializationError_ = LoaderError::OutOfMemory;
+        initialize();
+    } catch (...) {
+        releaseResources();
+        throw;
     }
-    lastError_ = initializationError_;
-    if (initializationError_ != LoaderError::Success)
-        logMessage(LogLevel::Error, "Loader initialization failed: %s", getErrorString(initializationError_));
 }
 
-LoaderError DemandTextureLoader::Impl::initialize() {
-    if (options_.maxTextures == 0 || options_.maxTextures > UINT32_MAX ||
-        options_.maxRequestsPerLaunch == 0 || options_.maxRequestsPerLaunch > UINT32_MAX ||
-        options_.maxTextures > SIZE_MAX / sizeof(TextureObject) ||
-        options_.maxTextures > SIZE_MAX / sizeof(TextureSampler) ||
-        options_.maxRequestsPerLaunch > SIZE_MAX / sizeof(uint32_t) ||
-        options_.maxTextures > textures_.max_size()) {
-        return LoaderError::InvalidParameter;
+void DemandTextureLoaderImpl::initialize() {
+    // The options are examined first, before a HIP call. The tag comes before each other field.
+    // This loader takes the options of the hardware backend only: options with the tag of the VMM
+    // backend, or with no backend, came to the wrong loader. Options::vmm is not examined.
+    if (options_.backend != Backend::HardwareTextures) {
+        throw std::invalid_argument(
+            "hip_demand: Options::backend must be Backend::HardwareTextures for the hardware loader, got " +
+            std::to_string(static_cast<uint32_t>(options_.backend)));
+    }
+    // The fields have 32 bits, so UINT32_MAX is the largest value. The limits of the byte counts
+    // refuse a value only where size_t has 32 bits.
+    const size_t maxTextures = options_.maxTextures;
+    const size_t maxRequests = options_.maxRequests;
+    if (maxTextures == 0 ||
+        maxTextures > SIZE_MAX / sizeof(TextureObject) ||
+        maxTextures > SIZE_MAX / sizeof(TextureSampler) ||
+        maxTextures > textures_.max_size()) {
+        throw std::invalid_argument("hip_demand: Options::maxTextures must be 1 to UINT32_MAX");
+    }
+    if (maxRequests == 0 || maxRequests > SIZE_MAX / sizeof(uint32_t)) {
+        throw std::invalid_argument("hip_demand: Options::maxRequests must be 1 to UINT32_MAX");
     }
 
-    hipError_t err = hipCalls_.call(HipOperation::GetDevice, [&] { return hipGetDevice(&device_); });
-    if (err != hipSuccess) return hipLoaderError(err);
-    deviceKnown_ = true;
-    err = hipStreamCreateWithFlags(&requestCopyStream_, hipStreamNonBlocking);
-    if (err != hipSuccess) return hipLoaderError(err);
+    // A HIP call of the constructor that fails throws. The text has the step and the HIP error.
+    const auto check = [](hipError_t err, const char* step) {
+        if (err != hipSuccess)
+            throw std::runtime_error(hipFailureText("the constructor of the loader", step, err));
+    };
 
-    err = hipCalls_.call(HipOperation::DeviceAllocation, [&] {
-        return hipMalloc(&deviceContext_.requests, options_.maxRequestsPerLaunch * sizeof(uint32_t));
-    });
-    if (err != hipSuccess) return hipLoaderError(err);
-    err = hipCalls_.call(HipOperation::DeviceAllocation, [&] {
+    check(hipCalls_.call(HipOperation::GetDevice, [&] { return hipGetDevice(&device_); }), "hipGetDevice");
+    deviceKnown_ = true;
+
+    check(hipCalls_.call(HipOperation::DeviceAllocation, [&] {
+        return hipMalloc(&deviceContext_.requests, options_.maxRequests * sizeof(uint32_t));
+    }), "hipMalloc(requests)");
+    check(hipCalls_.call(HipOperation::DeviceAllocation, [&] {
         return hipMalloc(&deviceContext_.textures, options_.maxTextures * sizeof(TextureObject));
-    });
-    if (err != hipSuccess) return hipLoaderError(err);
-    err = hipCalls_.call(HipOperation::DeviceAllocation, [&] {
+    }), "hipMalloc(textures)");
+    check(hipCalls_.call(HipOperation::DeviceAllocation, [&] {
         return hipMalloc(&deviceContext_.samplers, options_.maxTextures * sizeof(TextureSampler));
-    });
-    if (err != hipSuccess) return hipLoaderError(err);
+    }), "hipMalloc(samplers)");
 
     const size_t flagWords = options_.maxTextures / 32 + (options_.maxTextures % 32 != 0);
-    err = hipCalls_.call(HipOperation::DeviceAllocation, [&] {
+    check(hipCalls_.call(HipOperation::DeviceAllocation, [&] {
         return hipMalloc(&deviceContext_.residentFlags, flagWords * sizeof(uint32_t));
-    });
-    if (err != hipSuccess) return hipLoaderError(err);
+    }), "hipMalloc(residentFlags)");
 
-    err = hipCalls_.call(HipOperation::DeviceAllocation, [&] {
+    check(hipCalls_.call(HipOperation::DeviceAllocation, [&] {
         return hipMalloc(&d_requestStats_, sizeof(RequestStats));
-    });
-    if (err != hipSuccess) return hipLoaderError(err);
+    }), "hipMalloc(requestStats)");
     deviceContext_.requestCount = reinterpret_cast<uint32_t*>(d_requestStats_);
     deviceContext_.requestOverflow = deviceContext_.requestCount + 1;
 
-    err = hipCalls_.call(HipOperation::Initialize, [&] {
+    check(hipCalls_.call(HipOperation::Initialize, [&] {
         return hipMemset(deviceContext_.residentFlags, 0, flagWords * sizeof(uint32_t));
-    });
-    if (err != hipSuccess) return hipLoaderError(err);
-    err = hipCalls_.call(HipOperation::Initialize, [&] {
+    }), "hipMemset(residentFlags)");
+    check(hipCalls_.call(HipOperation::Initialize, [&] {
         return hipMemset(deviceContext_.textures, 0, options_.maxTextures * sizeof(TextureObject));
-    });
-    if (err != hipSuccess) return hipLoaderError(err);
-    err = hipCalls_.call(HipOperation::Initialize, [&] {
+    }), "hipMemset(textures)");
+    check(hipCalls_.call(HipOperation::Initialize, [&] {
         return hipMemset(deviceContext_.samplers, 0, options_.maxTextures * sizeof(TextureSampler));
-    });
-    if (err != hipSuccess) return hipLoaderError(err);
-    err = hipCalls_.call(HipOperation::Initialize, [&] {
+    }), "hipMemset(samplers)");
+    check(hipCalls_.call(HipOperation::Initialize, [&] {
         return hipMemset(d_requestStats_, 0, sizeof(RequestStats));
-    });
-    if (err != hipSuccess) return hipLoaderError(err);
+    }), "hipMemset(requestStats)");
 
     // Allocate host pinned buffers for async copies
     flagWordCount_ = flagWords;
-    err = hipCalls_.call(HipOperation::HostAllocation, [&] {
+    check(hipCalls_.call(HipOperation::HostAllocation, [&] {
         return hipHostMalloc(reinterpret_cast<void**>(&h_residentFlags_), flagWords * sizeof(uint32_t));
-    });
-    if (err != hipSuccess) return hipLoaderError(err);
-    err = hipCalls_.call(HipOperation::HostAllocation, [&] {
+    }), "hipHostMalloc(residentFlags)");
+    check(hipCalls_.call(HipOperation::HostAllocation, [&] {
         return hipHostMalloc(reinterpret_cast<void**>(&h_textures_), options_.maxTextures * sizeof(TextureObject));
-    });
-    if (err != hipSuccess) return hipLoaderError(err);
-    err = hipCalls_.call(HipOperation::HostAllocation, [&] {
+    }), "hipHostMalloc(textures)");
+    check(hipCalls_.call(HipOperation::HostAllocation, [&] {
         return hipHostMalloc(reinterpret_cast<void**>(&h_samplers_), options_.maxTextures * sizeof(TextureSampler));
-    });
-    if (err != hipSuccess) return hipLoaderError(err);
-    err = hipCalls_.call(HipOperation::HostAllocation, [&] {
-        return hipHostMalloc(reinterpret_cast<void**>(&h_requests_), options_.maxRequestsPerLaunch * sizeof(uint32_t));
-    });
-    if (err != hipSuccess) return hipLoaderError(err);
-    err = hipCalls_.call(HipOperation::HostAllocation, [&] {
+    }), "hipHostMalloc(samplers)");
+    check(hipCalls_.call(HipOperation::HostAllocation, [&] {
+        return hipHostMalloc(reinterpret_cast<void**>(&h_requests_), options_.maxRequests * sizeof(uint32_t));
+    }), "hipHostMalloc(requests)");
+    check(hipCalls_.call(HipOperation::HostAllocation, [&] {
         return hipHostMalloc(reinterpret_cast<void**>(&h_requestStats_), sizeof(RequestStats));
-    });
-    if (err != hipSuccess) return hipLoaderError(err);
+    }), "hipHostMalloc(requestStats)");
 
     std::fill_n(h_residentFlags_, flagWords, 0u);
     std::fill_n(h_textures_, options_.maxTextures, static_cast<TextureObject>(0));
     std::fill_n(h_samplers_, options_.maxTextures, TextureSampler{});
-    std::fill_n(h_requests_, options_.maxRequestsPerLaunch, 0u);
+    std::fill_n(h_requests_, options_.maxRequests, 0u);
     h_requestStats_->count = 0;
     h_requestStats_->overflow = 0;
 
@@ -213,75 +223,75 @@ LoaderError DemandTextureLoader::Impl::initialize() {
     }
     threadPool_ = std::make_unique<internal::ThreadPool>(numThreads);
     logMessage(LogLevel::Debug, "Impl: created thread pool with %u threads", threadPool_->size());
-
-    // Create pinned memory pool for async request processing
-    pinnedMemoryPool_ = std::make_unique<internal::PinnedMemoryPool>(4);
-
-    // Create HIP event pool for async operations (pre-allocate 4 events)
-    hipEventPool_ = std::make_unique<internal::HipEventPool>(4);
-    deviceContext_.maxTextures = static_cast<uint32_t>(options_.maxTextures);
-    deviceContext_.maxRequests = static_cast<uint32_t>(options_.maxRequestsPerLaunch);
-    return LoaderError::Success;
+    // deviceContext_.maxTextures stays 0 here. launchContext() writes the limit of the ids into its copy.
+    deviceContext_.maxRequests = options_.maxRequests;
 }
 
-DemandTextureLoader::Impl::~Impl() {
-    if (deviceKnown_) {
-        const hipError_t err = hipSetDevice(device_);
+DemandTextureLoaderImpl::~DemandTextureLoaderImpl() {
+    // The request pass does its work in the call of processRequests(), and its ticket is complete
+    // when that call returns. So no pass is in work here: the destructor waits for none.
+    // The one loader class does not destroy an aborted implementation: this destructor joins the
+    // threads of the pool and makes HIP calls, and after a GPU fault neither can have an end.
+    releaseResources();
+}
+
+// Frees each resource of the loader: for the destructor, and for a constructor that throws. It
+// throws nothing: the first caller is a destructor, and the second one has an exception in work.
+// A HIP call that fails goes to the log, and the function frees what is left.
+void DemandTextureLoaderImpl::releaseResources() noexcept {
+    const auto warn = [](hipError_t err, const char* step) {
         if (err != hipSuccess)
-            logMessage(LogLevel::Error, "Loader teardown: device selection failed: %s", hipGetErrorString(err));
-    }
-    // Ensure any async request-processing tasks complete before we start tearing down
-    // resources they might touch (e.g., mutex_, textures_, options_, logging).
-    // Use seq_cst to establish a total order with the check in processRequestsAsync.
-    destroying_.store(true, std::memory_order_seq_cst);
-    {
-        std::unique_lock<std::mutex> lock(asyncMutex_);
-        asyncCv_.wait(lock, [&] { return inFlightAsync_.load(std::memory_order_acquire) == 0; });
-    }
+            logMessage(LogLevel::Error, "Loader teardown: %s failed: %s", step, hipGetErrorString(err));
+    };
+    try {
+        if (deviceKnown_)
+            warn(hipCalls_.call(HipOperation::Teardown, [&] { return hipSetDevice(device_); }), "hipSetDevice");
 
-    // Destroy thread pool first - ensures all loading tasks complete
-    threadPool_.reset();
+        // Destroy thread pool first - ensures all loading tasks complete
+        threadPool_.reset();
 
-    // Destroy pinned memory pool
-    pinnedMemoryPool_.reset();
-
-    // Destroy HIP event pool
-    hipEventPool_.reset();
-
-    if (requestCopyStream_) {
-        HIP_CHECK(hipStreamDestroy(requestCopyStream_));
-        requestCopyStream_ = nullptr;
+        // Not unloadAll(): that function does nothing for an aborted loader, and this function
+        // frees each image in each state of the loader.
+        std::lock_guard<std::mutex> lock(mutex_);
+        for (const auto& image : images_)
+            freeImage(*image);
+    } catch (const std::exception& e) {
+        logMessage(LogLevel::Error, "Loader teardown: %s", e.what());
+    } catch (...) {
+        logMessage(LogLevel::Error, "Loader teardown: unknown exception");
     }
 
-    unloadAll();
+    const auto freeHost = [&](void* pointer, const char* step) {
+        if (pointer) warn(hipCalls_.call(HipOperation::Teardown, [&] { return hipHostFree(pointer); }), step);
+    };
+    freeHost(h_residentFlags_, "hipHostFree(residentFlags)");
+    freeHost(h_textures_, "hipHostFree(textures)");
+    freeHost(h_samplers_, "hipHostFree(samplers)");
+    freeHost(h_requests_, "hipHostFree(requests)");
+    freeHost(h_requestStats_, "hipHostFree(requestStats)");
+    h_residentFlags_ = nullptr;
+    h_textures_ = nullptr;
+    h_samplers_ = nullptr;
+    h_requests_ = nullptr;
+    h_requestStats_ = nullptr;
 
-    if (h_residentFlags_) HIP_CHECK(hipHostFree(h_residentFlags_));
-    if (h_textures_) HIP_CHECK(hipHostFree(h_textures_));
-    if (h_samplers_) HIP_CHECK(hipHostFree(h_samplers_));
-    if (h_requests_) HIP_CHECK(hipHostFree(h_requests_));
-    if (h_requestStats_) HIP_CHECK(hipHostFree(h_requestStats_));
-
-    if (deviceContext_.residentFlags) HIP_CHECK(hipFree(deviceContext_.residentFlags));
-    if (deviceContext_.textures) HIP_CHECK(hipFree(deviceContext_.textures));
-    if (deviceContext_.samplers) HIP_CHECK(hipFree(deviceContext_.samplers));
-    if (deviceContext_.requests) HIP_CHECK(hipFree(deviceContext_.requests));
-    if (d_requestStats_) HIP_CHECK(hipFree(d_requestStats_));
-}
-
-// AsyncGuard destructor
-DemandTextureLoader::Impl::AsyncGuard::~AsyncGuard() {
-    if (!committed) {
-        self->inFlightAsync_.fetch_sub(1, std::memory_order_acq_rel);
-        std::lock_guard<std::mutex> lock(self->asyncMutex_);
-        self->asyncCv_.notify_all();
-    }
+    const auto freeDevice = [&](void* pointer, const char* step) {
+        if (pointer) warn(hipCalls_.call(HipOperation::Teardown, [&] { return hipFree(pointer); }), step);
+    };
+    freeDevice(deviceContext_.residentFlags, "hipFree(residentFlags)");
+    freeDevice(deviceContext_.textures, "hipFree(textures)");
+    freeDevice(deviceContext_.samplers, "hipFree(samplers)");
+    freeDevice(deviceContext_.requests, "hipFree(requests)");
+    freeDevice(d_requestStats_, "hipFree(requestStats)");
+    deviceContext_ = DeviceContext{};
+    d_requestStats_ = nullptr;
 }
 
 // -----------------------------------------------------------------------------
 // Dirty Tracking Helpers
 // -----------------------------------------------------------------------------
 
-void DemandTextureLoader::Impl::markAllDirty() {
+void DemandTextureLoaderImpl::markAllDirty() {
     residentFlagsDirty_ = true;
     texturesDirty_ = true;
     dirtyResidentWordBegin_ = 0;
@@ -290,7 +300,7 @@ void DemandTextureLoader::Impl::markAllDirty() {
     dirtyTextureEnd_ = options_.maxTextures ? (options_.maxTextures - 1) : 0;
 }
 
-void DemandTextureLoader::Impl::clearDirtyLocked() {
+void DemandTextureLoaderImpl::clearDirtyLocked() {
     residentFlagsDirty_ = false;
     texturesDirty_ = false;
     dirtyResidentWordBegin_ = std::numeric_limits<size_t>::max();
@@ -299,13 +309,13 @@ void DemandTextureLoader::Impl::clearDirtyLocked() {
     dirtyTextureEnd_ = 0;
 }
 
-void DemandTextureLoader::Impl::markTextureDirtyLocked(uint32_t texId) {
+void DemandTextureLoaderImpl::markTextureDirtyLocked(uint32_t texId) {
     texturesDirty_ = true;
     dirtyTextureBegin_ = std::min(dirtyTextureBegin_, static_cast<size_t>(texId));
     dirtyTextureEnd_ = std::max(dirtyTextureEnd_, static_cast<size_t>(texId));
 }
 
-void DemandTextureLoader::Impl::markResidentWordDirtyLocked(uint32_t wordIdx) {
+void DemandTextureLoaderImpl::markResidentWordDirtyLocked(uint32_t wordIdx) {
     residentFlagsDirty_ = true;
     dirtyResidentWordBegin_ = std::min(dirtyResidentWordBegin_, static_cast<size_t>(wordIdx));
     dirtyResidentWordEnd_ = std::max(dirtyResidentWordEnd_, static_cast<size_t>(wordIdx));
@@ -315,141 +325,158 @@ void DemandTextureLoader::Impl::markResidentWordDirtyLocked(uint32_t wordIdx) {
 // Texture Creation
 // -----------------------------------------------------------------------------
 
-TextureHandle DemandTextureLoader::Impl::createTexture(const std::string& filename, const TextureDesc& desc) {
+// Each call returns a new id. The ids of one file name with one sRGB value share one image
+// record, for each format: the format of a file is not known at each registration, so an id with
+// sRGB and an id without it have pixels of their own, also for an 8-bit file.
+uint32_t DemandTextureLoaderImpl::createTexture(const std::string& filename, const TextureDescriptor& desc) {
+    internal::requireValidDescriptor(desc, "createTexture");
     std::lock_guard<std::mutex> lock(mutex_);
-    if (initializationError_ != LoaderError::Success)
-        return registrationFailure(initializationError_);
-    if (filename.empty() || filename.find('\0') != std::string::npos || !validDescriptor(desc))
-        return registrationFailure(LoaderError::InvalidParameter);
+    if (filename.empty() || filename.find('\0') != std::string::npos)
+        throw std::invalid_argument("hip_demand: createTexture: the file name is empty or has a NUL character");
+    requireFreeId();
 
-    auto it = filenameToTextureId_.find(filename);
-    if (it != filenameToTextureId_.end()) {
-        const auto& existing = textures_[it->second];
-        return {it->second, true, existing.width, existing.height, existing.channels, LoaderError::Success};
+    Registration registration(*this);
+    const size_t place = desc.sRGB ? 1 : 0;
+    const auto found = files_.find(filename);
+    ImageRecord* record = found != files_.end() ? found->second.records[place] : nullptr;
+    if (!record) {
+        record = &listImage(makeFileImage(filename, desc), registration);
+        if (found != files_.end()) {
+            found->second.records[place] = record;
+            registration.place = &found->second.records[place];
+        } else {
+            ImageEntry entry;
+            entry.records[place] = record;
+            hipCalls_.registrationCheckpoint(HipOperation::FilenameMap);
+            files_.emplace(filename, entry);
+            registration.filename = &filename;
+        }
     }
-    if (nextTextureId_ >= options_.maxTextures)
-        return registrationFailure(LoaderError::MaxTexturesExceeded);
+    return registerTexture(*record, desc, registration);
+}
 
-    try {
-        TextureMetadata info;
-        info.filename = filename;
-        info.desc = desc;
-        info.uploadBytesPerPixel = stbi_is_hdr(filename.c_str()) || stbi_is_16_bit(filename.c_str()) ? 16 : 4;
+// A new image record for a file name. The function does not open the file, but in a build with
+// OpenImageIO: a file that cannot be read is a read that fails in the load.
+std::unique_ptr<ImageRecord> DemandTextureLoaderImpl::makeFileImage(const std::string& filename,
+                                                                    const TextureDescriptor& desc) {
+    hipCalls_.registrationCheckpoint(HipOperation::HardwareRegistration);
+    auto image = std::make_unique<ImageRecord>();
+    image->filename = filename;
+    image->hostSrgb = desc.sRGB;
+    image->uploadBytesPerPixel = stbi_is_hdr(filename.c_str()) || stbi_is_16_bit(filename.c_str()) ? 16 : 4;
 #ifdef USE_OIIO
-        try {
-            auto source = createImageSource(filename);
-            if (source) {
-                TextureInfo texInfo;
-                source->open(&texInfo);
-                if (source->isOpen()) {
-                    validateRegistrationImage(texInfo);
-                    info.width = static_cast<int>(texInfo.width);
-                    info.height = static_cast<int>(texInfo.height);
-                    info.channels = static_cast<int>(texInfo.numChannels);
-                    info.uploadBytesPerPixel = texInfo.format == HIP_AD_FORMAT_UNSIGNED_INT8 ? 4 : 16;
-                    info.imageSource = std::move(source);
-                }
+    try {
+        auto source = createImageSource(filename);
+        if (source) {
+            TextureInfo texInfo;
+            source->open(&texInfo);
+            if (source->isOpen()) {
+                validateRegistrationImage(texInfo);
+                image->width = static_cast<int>(texInfo.width);
+                image->height = static_cast<int>(texInfo.height);
+                image->channels = static_cast<int>(texInfo.numChannels);
+                image->uploadBytesPerPixel = texInfo.format == HIP_AD_FORMAT_UNSIGNED_INT8 ? 4 : 16;
+                image->imageSource = std::move(source);
             }
+        }
+    } catch (const std::bad_alloc&) {
+        throw;
+    } catch (const std::exception& e) {
+        // Filename registration remains lazy even when metadata probing fails.
+        logMessage(LogLevel::Warn, "createTexture: metadata probe for '%s' failed: %s", filename.c_str(), e.what());
+    }
+#endif
+    if (!image->imageSource) {
+        int w, h, c;
+        if (stbi_info(filename.c_str(), &w, &h, &c)) {
+            image->width = w;
+            image->height = h;
+            image->channels = c;
+        } else {
+            logMessage(LogLevel::Warn, "createTexture: deferred file read for '%s'", filename.c_str());
+        }
+    }
+    return image;
+}
+
+// Each call returns a new id, also for an image source that the loader has. The same image source
+// is the same ImageSource object: the call finds it by its address. The loader keeps each
+// registered source until the loader is destroyed, so no other object can get that address.
+// getHash() has no part, and the loader does not call it.
+uint32_t DemandTextureLoaderImpl::createTexture(std::shared_ptr<ImageSource> imageSource, const TextureDescriptor& desc) {
+    internal::requireValidDescriptor(desc, "createTexture");
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (!imageSource)
+        throw std::invalid_argument("hip_demand: createTexture: no image source");
+    requireFreeId();
+
+    Registration registration(*this);
+    ImageSource* rawPtr = imageSource.get();
+    auto found = sources_.find(rawPtr);
+    // The size and the format of the image: those of the first open of the source. A call with a
+    // source that the loader has makes no call of the source.
+    TextureInfo texInfo;
+    if (found != sources_.end()) {
+        texInfo = found->second.info;
+    } else {
+        // A source that throws std::exception gives std::runtime_error with its text.
+        // std::bad_alloc and an exception of another type leave the call as they are.
+        try {
+            imageSource->open(&texInfo);
         } catch (const std::bad_alloc&) {
             throw;
         } catch (const std::exception& e) {
-            // Filename registration remains lazy even when metadata probing fails.
-            logMessage(LogLevel::Warn, "createTexture: metadata probe for '%s' failed: %s", filename.c_str(), e.what());
+            throw std::runtime_error(std::string("hip_demand: createTexture: the image did not open: ") + e.what());
         }
-#endif
-        if (!info.imageSource) {
-            int w, h, c;
-            if (stbi_info(filename.c_str(), &w, &h, &c)) {
-                info.width = w;
-                info.height = h;
-                info.channels = c;
-            } else {
-                info.lastError = LoaderError::FileNotFound;
-                logMessage(LogLevel::Warn, "createTexture: deferred file read for '%s'", filename.c_str());
-            }
-        }
-        return commitRegistration(std::move(info));
-    } catch (const std::bad_alloc&) {
-        return registrationFailure(LoaderError::OutOfMemory);
-    }
-}
-
-TextureHandle DemandTextureLoader::Impl::createTexture(std::shared_ptr<ImageSource> imageSource, const TextureDesc& desc) {
-    std::lock_guard<std::mutex> lock(mutex_);
-    if (initializationError_ != LoaderError::Success)
-        return registrationFailure(initializationError_);
-    if (!imageSource || !validDescriptor(desc))
-        return registrationFailure(LoaderError::InvalidParameter);
-
-    // First check: same ImageSource pointer already registered
-    ImageSource* rawPtr = imageSource.get();
-    auto ptrIt = imageSourceToTextureId_.find(rawPtr);
-    if (ptrIt != imageSourceToTextureId_.end()) {
-        uint32_t existingId = ptrIt->second;
-        TextureMetadata& existing = textures_[existingId];
-        logMessage(LogLevel::Debug, "createTexture: reusing existing texture id=%u for ImageSource %p", existingId, rawPtr);
-        return TextureHandle{existingId, true, existing.width, existing.height, existing.channels, LoaderError::Success};
-    }
-
-    unsigned long long contentHash;
-    TextureInfo texInfo;
-    try {
-        contentHash = imageSource->getHash(0);
-    } catch (const std::bad_alloc&) {
-        return registrationFailure(LoaderError::OutOfMemory);
-    } catch (const std::exception& e) {
-        logMessage(LogLevel::Error, "createTexture: ImageSource hash failed: %s", e.what());
-        return registrationFailure(LoaderError::ImageLoadFailed);
-    }
-    if (contentHash != 0) {
-        auto hashIt = contentHashToTextureId_.find(contentHash);
-        if (hashIt != contentHashToTextureId_.end()) {
-            uint32_t existingId = hashIt->second;
-            TextureMetadata& existing = textures_[existingId];
-            // Do not cache an unretained incoming pointer as an identity alias.
-            logMessage(LogLevel::Debug, "createTexture: reusing existing texture id=%u via content hash", existingId);
-            return TextureHandle{existingId, true, existing.width, existing.height, existing.channels, LoaderError::Success};
-        }
-    }
-
-    if (nextTextureId_ >= options_.maxTextures)
-        return registrationFailure(LoaderError::MaxTexturesExceeded);
-    try {
-        imageSource->open(&texInfo);
         if (!imageSource->isOpen())
-            return registrationFailure(LoaderError::ImageLoadFailed);
-    } catch (const std::bad_alloc&) {
-        return registrationFailure(LoaderError::OutOfMemory);
-    } catch (const std::exception& e) {
-        logMessage(LogLevel::Error, "createTexture: ImageSource exception: %s", e.what());
-        return registrationFailure(LoaderError::ImageLoadFailed);
+            throw std::runtime_error("hip_demand: createTexture: the image did not open");
+        try {
+            validateRegistrationImage(texInfo);
+        } catch (const std::invalid_argument& e) {
+            throw std::invalid_argument(std::string("hip_demand: createTexture: ") + e.what());
+        } catch (const std::overflow_error& e) {
+            throw std::invalid_argument(std::string("hip_demand: createTexture: ") + e.what());
+        }
     }
-    try {
-        validateRegistrationImage(texInfo);
-    } catch (const std::invalid_argument&) {
-        return registrationFailure(LoaderError::InvalidParameter);
-    } catch (const std::overflow_error&) {
-        return registrationFailure(LoaderError::InvalidParameter);
+    // An image with 8 unsigned bits for each channel has one image record for the ids of both
+    // sRGB values: the texture object of each id has the sRGB flag. The loader converts each
+    // other format on the host, so the ids with sRGB and the ids without it have a record each.
+    const bool byteImage = texInfo.format == HIP_AD_FORMAT_UNSIGNED_INT8;
+    const size_t place = !byteImage && desc.sRGB ? 1 : 0;
+    ImageRecord* record = found != sources_.end() ? found->second.records[place] : nullptr;
+    if (!record) {
+        hipCalls_.registrationCheckpoint(HipOperation::HardwareRegistration);
+        auto image = std::make_unique<ImageRecord>();
+        image->imageSource = std::move(imageSource);
+        image->byteImage = byteImage;
+        image->hostSrgb = !byteImage && desc.sRGB;
+        image->width = static_cast<int>(texInfo.width);
+        image->height = static_cast<int>(texInfo.height);
+        image->channels = static_cast<int>(texInfo.numChannels);
+        image->uploadBytesPerPixel = byteImage ? 4 : 16;
+        record = &listImage(std::move(image), registration);
+        if (found != sources_.end()) {
+            found->second.records[place] = record;
+            registration.place = &found->second.records[place];
+        } else {
+            ImageEntry entry;
+            entry.info = texInfo;
+            entry.records[place] = record;
+            hipCalls_.registrationCheckpoint(HipOperation::SourceMap);
+            sources_.emplace(rawPtr, entry);
+            registration.source = rawPtr;
+        }
     }
-    TextureMetadata info;
-    info.imageSource = std::move(imageSource);
-    info.desc = desc;
-    info.width = static_cast<int>(texInfo.width);
-    info.height = static_cast<int>(texInfo.height);
-    info.channels = static_cast<int>(texInfo.numChannels);
-    info.uploadBytesPerPixel = texInfo.format == HIP_AD_FORMAT_UNSIGNED_INT8 ? 4 : 16;
-    return commitRegistration(std::move(info), contentHash);
+    return registerTexture(*record, desc, registration);
 }
-
-TextureHandle DemandTextureLoader::Impl::createTextureFromMemory(const void* data, int width, int height,
-                                                                  int channels, const TextureDesc& desc) {
+uint32_t DemandTextureLoaderImpl::createTextureFromMemory(const void* data, int width, int height,
+                                                             int channels, const TextureDescriptor& desc) {
+    internal::requireValidDescriptor(desc, "createTextureFromMemory");
     std::lock_guard<std::mutex> lock(mutex_);
-    if (initializationError_ != LoaderError::Success)
-        return registrationFailure(initializationError_);
 
-    if (!data || width <= 0 || height <= 0 || channels <= 0 || channels > 4 || !validDescriptor(desc)) {
-        return registrationFailure(LoaderError::InvalidParameter);
-    }
+    if (!data || width <= 0 || height <= 0 || channels <= 0 || channels > 4)
+        throw std::invalid_argument("hip_demand: createTextureFromMemory: no data, or a width, a height or a "
+                                    "channel count that is not valid");
 
     size_t dataSize;
     try {
@@ -460,92 +487,89 @@ TextureHandle DemandTextureLoader::Impl::createTextureFromMemory(const void* dat
         sourceInfo.isValid = true;
         validateRegistrationImage(sourceInfo);
         dataSize = internal::imageByteSize(width, height, channels, 1);
-    } catch (const std::invalid_argument&) {
-        return registrationFailure(LoaderError::InvalidParameter);
-    } catch (const std::overflow_error&) {
-        return registrationFailure(LoaderError::InvalidParameter);
+    } catch (const std::invalid_argument& e) {
+        throw std::invalid_argument(std::string("hip_demand: createTextureFromMemory: ") + e.what());
+    } catch (const std::overflow_error& e) {
+        throw std::invalid_argument(std::string("hip_demand: createTextureFromMemory: ") + e.what());
     }
 
+    requireFreeId();
+    Registration registration(*this);
+    hipCalls_.registrationCheckpoint(HipOperation::HardwareRegistration);
+    auto image = std::make_unique<ImageRecord>();
+    image->hostSrgb = desc.sRGB;
+    image->width = width;
+    image->height = height;
+    image->channels = channels;
+
+    hipCalls_.registrationCheckpoint(HipOperation::CacheData);
+    image->cachedData = std::make_unique<uint8_t[]>(dataSize);
+    std::memcpy(image->cachedData.get(), data, dataSize);
+    ImageRecord& record = listImage(std::move(image), registration);
+    const uint32_t id = registerTexture(record, desc, registration);
+    ++memoryImages_;
+    return id;
+}
+
+// Throws when each id of the loader is in use.
+void DemandTextureLoaderImpl::requireFreeId() const {
     if (nextTextureId_ >= options_.maxTextures)
-        return registrationFailure(LoaderError::MaxTexturesExceeded);
-    TextureMetadata info;
-    info.desc = desc;
-    info.width = width;
-    info.height = height;
-    info.channels = channels;
-    info.resident.store(false, std::memory_order_relaxed);
-    info.loading.store(false, std::memory_order_relaxed);
-
-    try {
-        hipCalls_.registrationCheckpoint(HipOperation::CacheData);
-        info.cachedData = std::make_unique<uint8_t[]>(dataSize);
-        std::memcpy(info.cachedData.get(), data, dataSize);
-    } catch (const std::bad_alloc&) {
-        return registrationFailure(LoaderError::OutOfMemory);
-    }
-    return commitRegistration(std::move(info));
+        throw std::runtime_error("hip_demand: createTexture: the loader has Options::maxTextures textures (" +
+                                 std::to_string(options_.maxTextures) + ")");
 }
 
-TextureHandle DemandTextureLoader::Impl::registrationFailure(LoaderError error) {
-    lastError_ = error;
-    logMessage(LogLevel::Error, "Texture registration failed: %s", getErrorString(error));
-    return {InvalidTextureId, false, 0, 0, 0, error};
+
+// The guard of one registration. Until the registration is committed, the end of the guard takes
+// back what the call put into the list of the images and into the maps. So a call that throws
+// registers nothing, also for std::bad_alloc: the list, the maps, the ids and the references to
+// the image source are then as before the call.
+DemandTextureLoaderImpl::Registration::~Registration() {
+    if (committed)
+        return;
+    if (source)
+        self.sources_.erase(source);
+    if (filename)
+        self.files_.erase(*filename);
+    if (place)
+        *place = nullptr;
+    // The record goes last. It gives its reference to the image source back.
+    if (listed)
+        self.images_.pop_back();
 }
 
-TextureHandle DemandTextureLoader::Impl::commitRegistration(TextureMetadata&& info,
-                                                            unsigned long long contentHash) {
+// Puts a new image record into the list of the loader.
+ImageRecord& DemandTextureLoaderImpl::listImage(std::unique_ptr<ImageRecord> image, Registration& registration) {
+    hipCalls_.registrationCheckpoint(HipOperation::HardwareRegistration);
+    images_.push_back(std::move(image));
+    registration.listed = true;
+    return *images_.back();
+}
+
+// The last steps of a registration: the texture gets the next id, on this image record. The
+// function makes room for the id in the list of the image first, which can throw. No step after
+// that throws, so a call that comes there returns its id.
+uint32_t DemandTextureLoaderImpl::registerTexture(ImageRecord& image, const TextureDescriptor& desc,
+                                                    Registration& registration) {
+    hipCalls_.registrationCheckpoint(HipOperation::HardwareRegistration);
+    image.ids.reserve(image.ids.size() + 1);
     const uint32_t id = nextTextureId_;
-    struct Rollback {
-        Impl& self;
-        const TextureMetadata& info;
-        unsigned long long hash;
-        bool filename = false, source = false, content = false, committed = false;
-        ~Rollback() {
-            if (committed) return;
-            if (filename) self.filenameToTextureId_.erase(info.filename);
-            if (source) self.imageSourceToTextureId_.erase(info.imageSource.get());
-            if (content) self.contentHashToTextureId_.erase(hash);
-        }
-    } rollback{*this, info, contentHash};
-    try {
-        if (!info.filename.empty()) {
-            hipCalls_.registrationCheckpoint(HipOperation::FilenameMap);
-            rollback.filename = filenameToTextureId_.emplace(info.filename, id).second;
-        }
-        if (info.imageSource) {
-            hipCalls_.registrationCheckpoint(HipOperation::SourceMap);
-            rollback.source = imageSourceToTextureId_.emplace(info.imageSource.get(), id).second;
-        }
-        if (contentHash) {
-            hipCalls_.registrationCheckpoint(HipOperation::ContentMap);
-            rollback.content = contentHashToTextureId_.emplace(contentHash, id).second;
-        }
-    } catch (const std::bad_alloc&) {
-        return registrationFailure(LoaderError::OutOfMemory);
-    }
-    rollback.committed = true;
-    textures_[id] = std::move(info);
+    // The record of the texture exists since the creation of the loader.
+    TextureMetadata& texture = textures_[id];
+    texture.image = &image;
+    texture.desc = desc;
+    image.ids.push_back(id);
     ++nextTextureId_;
-    lastError_ = LoaderError::Success;
-    const auto& stored = textures_[id];
-    return {id, true, stored.width, stored.height, stored.channels, LoaderError::Success};
+    registration.committed = true;
+    return id;
 }
-
 // -----------------------------------------------------------------------------
 // Launch Prepare
 // -----------------------------------------------------------------------------
 
-void DemandTextureLoader::Impl::launchPrepare(hipStream_t stream) {
+void DemandTextureLoaderImpl::queueLaunchUploads(hipStream_t stream) {
     std::lock_guard<std::mutex> lock(mutex_);
-    if (initializationError_ != LoaderError::Success) {
-        lastError_ = initializationError_;
-        logMessage(LogLevel::Error, "launchPrepare: loader initialization failed");
-        return;
-    }
 
     // Upload only dirty ranges for resident flags and texture objects.
-    hipError_t err = hipSuccess;
-
     if (residentFlagsDirty_ || texturesDirty_) {
         size_t residentWords = 0;
         size_t textureCount = 0;
@@ -563,21 +587,25 @@ void DemandTextureLoader::Impl::launchPrepare(hipStream_t stream) {
                    static_cast<double>(textureCount * sizeof(TextureObject)) / 1024.0);
     }
 
+    // A HIP call that fails throws. The dirty ranges stay as they are until each upload of the
+    // call is queued, so the next launchPrepare() uploads them again.
+    const auto check = [](hipError_t error, const char* step) {
+        if (error != hipSuccess)
+            throw std::runtime_error(hipFailureText("launchPrepare", step, error));
+    };
+
     if (residentFlagsDirty_) {
         const size_t begin = dirtyResidentWordBegin_;
         const size_t end = dirtyResidentWordEnd_;
         if (begin < flagWordCount_ && begin <= end) {
             const size_t countWords = std::min(flagWordCount_ - begin, end - begin + 1);
-            err = hipMemcpyAsync(deviceContext_.residentFlags + begin,
-                                 h_residentFlags_ + begin,
-                                 countWords * sizeof(uint32_t),
-                                 hipMemcpyHostToDevice,
-                                 stream);
-            if (err != hipSuccess) {
-                lastError_ = LoaderError::HipError;
-                logMessage(LogLevel::Error, "launchPrepare: hipMemcpyAsync(residentFlags dirty) failed: %s", hipGetErrorString(err));
-                return;
-            }
+            check(hipCalls_.call(HipOperation::PrepareLaunch, [&] {
+                return hipMemcpyAsync(deviceContext_.residentFlags + begin,
+                                      h_residentFlags_ + begin,
+                                      countWords * sizeof(uint32_t),
+                                      hipMemcpyHostToDevice,
+                                      stream);
+            }), "hipMemcpyAsync(residentFlags)");
         }
     }
 
@@ -586,260 +614,141 @@ void DemandTextureLoader::Impl::launchPrepare(hipStream_t stream) {
         const size_t end = dirtyTextureEnd_;
         if (begin < options_.maxTextures && begin <= end) {
             const size_t count = std::min(options_.maxTextures - begin, end - begin + 1);
-            err = hipMemcpyAsync(deviceContext_.textures + begin,
-                                 h_textures_ + begin,
-                                 count * sizeof(TextureObject),
-                                 hipMemcpyHostToDevice,
-                                 stream);
-            if (err != hipSuccess) {
-                lastError_ = LoaderError::HipError;
-                logMessage(LogLevel::Error, "launchPrepare: hipMemcpyAsync(textures dirty) failed: %s", hipGetErrorString(err));
-                return;
-            }
-            err = hipMemcpyAsync(deviceContext_.samplers + begin,
-                                 h_samplers_ + begin,
-                                 count * sizeof(TextureSampler),
-                                 hipMemcpyHostToDevice,
-                                 stream);
-            if (err != hipSuccess) {
-                lastError_ = LoaderError::HipError;
-                logMessage(LogLevel::Error, "launchPrepare: hipMemcpyAsync(samplers dirty) failed: %s", hipGetErrorString(err));
-                return;
-            }
+            check(hipCalls_.call(HipOperation::PrepareLaunch, [&] {
+                return hipMemcpyAsync(deviceContext_.textures + begin,
+                                      h_textures_ + begin,
+                                      count * sizeof(TextureObject),
+                                      hipMemcpyHostToDevice,
+                                      stream);
+            }), "hipMemcpyAsync(textures)");
+            check(hipCalls_.call(HipOperation::PrepareLaunch, [&] {
+                return hipMemcpyAsync(deviceContext_.samplers + begin,
+                                      h_samplers_ + begin,
+                                      count * sizeof(TextureSampler),
+                                      hipMemcpyHostToDevice,
+                                      stream);
+            }), "hipMemcpyAsync(samplers)");
         }
     }
 
     clearDirtyLocked();
 
     // Reset request counter and overflow flag
-    err = hipMemsetAsync(d_requestStats_, 0, sizeof(RequestStats), stream);
-    if (err != hipSuccess) {
-        lastError_ = LoaderError::HipError;
-        logMessage(LogLevel::Error, "launchPrepare: hipMemsetAsync(requestStats) failed: %s", hipGetErrorString(err));
-        return;
-    }
+    check(hipCalls_.call(HipOperation::PrepareLaunch, [&] {
+        return hipMemsetAsync(d_requestStats_, 0, sizeof(RequestStats), stream);
+    }), "hipMemsetAsync(requestStats)");
 
     currentFrame_++;
     logMessage(LogLevel::Debug, "launchPrepare: frame=%u", currentFrame_);
 }
 
-DeviceContext DemandTextureLoader::Impl::getDeviceContext() const {
-    return initializationError_ == LoaderError::Success ? deviceContext_ : DeviceContext{};
+DeviceContext DemandTextureLoaderImpl::launchContext() const {
+    DeviceContext context = deviceContext_;
+    // The limit of the ids on the device is the number of registered textures, not the capacity
+    // of the loader: an id at or above it is an id that no texture has (TextureSampling.h). The
+    // arrays keep the size of the capacity. An id that was registered after the uploads of this
+    // launchPrepare() has a resident flag of zero on the device, so a lookup requests it.
+    std::lock_guard<std::mutex> lock(mutex_);
+    context.maxTextures = nextTextureId_;
+    return context;
+}
+
+void DemandTextureLoaderImpl::launchPrepare(hipStream_t stream, DeviceContextBlock& block) {
+    // An aborted loader makes no HIP call and leaves the block as it is. The read comes before the
+    // lock of the loader: a thread can hold that lock inside a HIP call that has no end.
+    if (aborted_.load(std::memory_order_acquire))
+        return;
+    queueLaunchUploads(stream);
+    // The one place that writes the number of registered textures for the device: the context in
+    // the block has the number of this moment. A block of before does not follow a registration.
+    internal::fillBlock(block, launchContext());
 }
 
 // -----------------------------------------------------------------------------
 // Request Processing
 // -----------------------------------------------------------------------------
 
-size_t DemandTextureLoader::Impl::processRequests(hipStream_t stream, const DeviceContext& deviceContext) {
-    if (initializationError_ != LoaderError::Success) {
-        lastError_ = initializationError_;
-        logMessage(LogLevel::Error, "processRequests: loader initialization failed");
-        return 0;
-    }
-    // Early exit if aborted
+// The pass does its work in this call, on the thread of the caller and on the threads of the pool,
+// and the call waits for the pool. So the ticket that it returns is complete: the loader starts no
+// thread for a ticket, and it keeps no ticket.
+Ticket DemandTextureLoaderImpl::processRequests(hipStream_t stream, const DeviceContextBlock& block) {
     if (aborted_.load(std::memory_order_acquire)) {
-        return 0;
+        // A complete ticket with no request. It records no event.
+        return TicketImpl::createCancelled(stream, abortState_);
     }
+    // Refuse a block that is not of this loader before a pointer of it is read: its context
+    // bytes can be those of the other backend, or of no backend.
+    const std::string refusal = internal::blockRefusal(block, Backend::HardwareTextures);
+    if (!refusal.empty())
+        throw std::invalid_argument("hip_demand: processRequests: " + refusal);
+    const DeviceContext& deviceContext = hip_demand::deviceContext(block);
 
-    uint32_t requestCount = 0;
-    uint32_t overflow = 0;
+    const uint32_t copyCount = std::min<uint32_t>(options_.maxRequests, deviceContext.maxRequests);
 
-    const uint32_t copyCount = std::min<uint32_t>(static_cast<uint32_t>(options_.maxRequestsPerLaunch), deviceContext.maxRequests);
+    // A HIP call that fails throws. Each copy writes into pinned memory of the loader, and not
+    // into a variable of this function: a copy that is queued when a later call fails can then
+    // still write after the function is gone.
+    const auto check = [](hipError_t error, const char* step) {
+        if (error != hipSuccess)
+            throw std::runtime_error(hipFailureText("processRequests", step, error));
+    };
+    h_requestStats_->count = 0;
+    h_requestStats_->overflow = 0;
 
-    hipError_t err = hipMemcpyAsync(&requestCount, deviceContext.requestCount, sizeof(uint32_t),
-                                     hipMemcpyDeviceToHost, stream);
-    if (err != hipSuccess) {
-        lastError_ = LoaderError::HipError;
-        return 0;
-    }
+    check(hipCalls_.call(HipOperation::ReadRequests, [&] {
+        return hipMemcpyAsync(&h_requestStats_->count, deviceContext.requestCount, sizeof(uint32_t),
+                              hipMemcpyDeviceToHost, stream);
+    }), "hipMemcpyAsync(requestCount)");
 
-    err = hipMemcpyAsync(&overflow, deviceContext.requestOverflow, sizeof(uint32_t),
-                         hipMemcpyDeviceToHost, stream);
-    if (err != hipSuccess) {
-        lastError_ = LoaderError::HipError;
-        return 0;
-    }
+    check(hipCalls_.call(HipOperation::ReadRequests, [&] {
+        return hipMemcpyAsync(&h_requestStats_->overflow, deviceContext.requestOverflow, sizeof(uint32_t),
+                              hipMemcpyDeviceToHost, stream);
+    }), "hipMemcpyAsync(requestOverflow)");
 
     // Copy the full request list up-front so we only need one stream sync.
-    err = hipMemcpyAsync(h_requests_, deviceContext.requests,
-                         copyCount * sizeof(uint32_t),
-                         hipMemcpyDeviceToHost, stream);
-    if (err != hipSuccess) {
-        lastError_ = LoaderError::HipError;
-        return 0;
-    }
+    check(hipCalls_.call(HipOperation::ReadRequests, [&] {
+        return hipMemcpyAsync(h_requests_, deviceContext.requests,
+                              copyCount * sizeof(uint32_t),
+                              hipMemcpyDeviceToHost, stream);
+    }), "hipMemcpyAsync(requests)");
 
-    err = hipStreamSynchronize(stream);
-    if (err != hipSuccess) {
-        lastError_ = LoaderError::HipError;
-        return 0;
-    }
+    check(hipCalls_.call(HipOperation::ReadRequests, [&] { return hipStreamSynchronize(stream); }),
+          "hipStreamSynchronize");
+
+    uint32_t requestCount = h_requestStats_->count;
+    const uint32_t overflow = h_requestStats_->overflow;
 
     lastRequestOverflow_.store(overflow != 0, std::memory_order_release);
     lastRequestCount_.store(static_cast<size_t>(requestCount), std::memory_order_release);
     if (overflow) {
-        logMessage(LogLevel::Warn, "processRequests: overflow flagged (count=%u, cap=%zu)", requestCount, static_cast<size_t>(options_.maxRequestsPerLaunch));
+        logMessage(LogLevel::Warn, "processRequests: overflow flagged (count=%u, cap=%zu)", requestCount, static_cast<size_t>(options_.maxRequests));
     }
     logMessage(LogLevel::Debug, "processRequests: requestCount=%u", requestCount);
 
-    if (requestCount == 0) {
-        return 0;
-    }
-
+    // The number of requests that the pass takes: the entries of the request list that it read.
+    // 0 says that the launch asked for nothing.
     requestCount = std::min(requestCount, copyCount);
-    return processRequestsHost(requestCount, h_requests_);
+    if (requestCount != 0) {
+        processRequestsHost(requestCount, h_requests_);
+    }
+    return TicketImpl::createComplete(stream, abortState_, requestCount);
 }
 
-Ticket DemandTextureLoader::Impl::processRequestsAsync(hipStream_t stream, const DeviceContext& deviceContext) {
-    if (initializationError_ != LoaderError::Success) {
-        lastError_ = initializationError_;
-        logMessage(LogLevel::Error, "processRequestsAsync: loader initialization failed");
-        return Ticket{};
-    }
-    // Increment in-flight counter FIRST to prevent race with destructor.
-    inFlightAsync_.fetch_add(1, std::memory_order_seq_cst);
-
-    // RAII guard to decrement inFlightAsync_ on any early return
-    AsyncGuard asyncGuard{this};
-
-    if (destroying_.load(std::memory_order_seq_cst)) {
-        return Ticket{};
-    }
-
-    // Early exit if aborted
-    if (aborted_.load(std::memory_order_acquire)) {
-        return Ticket{};
-    }
-
-    // Acquire pinned buffers from pool (reuses existing allocations when possible)
-    const size_t requestsBufferSize = options_.maxRequestsPerLaunch * sizeof(uint32_t);
-    auto statsBuffer = pinnedMemoryPool_->acquire(sizeof(RequestStats));
-    auto requestsBuffer = pinnedMemoryPool_->acquire(requestsBufferSize);
-    if (!statsBuffer || !requestsBuffer) {
-        lastError_ = LoaderError::OutOfMemory;
-        return Ticket{};
-    }
-    auto* statsPinned = statsBuffer.as<RequestStats>();
-    auto* requestsPinned = requestsBuffer.as<uint32_t>();
-
-    statsPinned->count = 0;
-    statsPinned->overflow = 0;
-
-    const uint32_t copyCount = std::min<uint32_t>(static_cast<uint32_t>(options_.maxRequestsPerLaunch), deviceContext.maxRequests);
-
-    // Acquire HIP events from pool (avoids expensive hipEventCreate calls)
-    hipEvent_t depsReady = hipEventPool_->acquire();
-    if (!depsReady) {
-        lastError_ = LoaderError::HipError;
-        return Ticket{};
-    }
-    HIP_CHECK(hipEventRecord(depsReady, stream));
-
-    hipStream_t copyStream = requestCopyStream_ ? requestCopyStream_ : stream;
-    if (copyStream != stream) {
-        hipError_t waitErr = hipStreamWaitEvent(copyStream, depsReady, 0);
-        if (waitErr != hipSuccess) {
-            hipEventPool_->release(depsReady);
-            lastError_ = LoaderError::HipError;
-            return Ticket{};
-        }
-    }
-
-    hipError_t err = hipMemcpyAsync(&statsPinned->count, deviceContext.requestCount, sizeof(uint32_t),
-                                    hipMemcpyDeviceToHost, copyStream);
-    if (err != hipSuccess) {
-        hipEventPool_->release(depsReady);
-        lastError_ = LoaderError::HipError;
-        return Ticket{};
-    }
-
-    err = hipMemcpyAsync(&statsPinned->overflow, deviceContext.requestOverflow, sizeof(uint32_t),
-                         hipMemcpyDeviceToHost, copyStream);
-    if (err != hipSuccess) {
-        lastError_ = LoaderError::HipError;
-        return Ticket{};
-    }
-
-    err = hipMemcpyAsync(requestsPinned, deviceContext.requests,
-                         copyCount * sizeof(uint32_t),
-                         hipMemcpyDeviceToHost, copyStream);
-    if (err != hipSuccess) {
-        hipEventPool_->release(depsReady);
-        lastError_ = LoaderError::HipError;
-        return Ticket{};
-    }
-
-    hipEvent_t copyDone = hipEventPool_->acquire();
-    if (!copyDone) {
-        hipEventPool_->release(depsReady);
-        lastError_ = LoaderError::HipError;
-        return Ticket{};
-    }
-    HIP_CHECK(hipEventRecord(copyDone, copyStream));
-
-    // Bundle resources into a single shared allocation to reduce overhead
-    struct AsyncResources {
-        internal::PinnedMemoryPool::BufferHandle statsBuffer;
-        internal::PinnedMemoryPool::BufferHandle requestsBuffer;
-        AsyncResources(internal::PinnedMemoryPool::BufferHandle&& s, 
-                       internal::PinnedMemoryPool::BufferHandle&& r)
-            : statsBuffer(std::move(s)), requestsBuffer(std::move(r)) {}
+// Loads the textures of the requests, on the thread of the client or on the threads of the pool.
+// The thread of this call is that of the client: an error of a load on that thread throws. A load
+// on a thread of the loader cannot reach the client: its error goes to the log, one time for each
+// texture, and the pass goes on.
+// The work of the pass is on images: the ids of the requests that are not resident, each one time,
+// grouped by their image record.
+void DemandTextureLoaderImpl::processRequestsHost(uint32_t requestCount, const uint32_t* requests) {
+    struct ImageWork {
+        ImageRecord* image;
+        std::vector<uint32_t> ids;
     };
-    auto resources = std::make_shared<AsyncResources>(std::move(statsBuffer), std::move(requestsBuffer));
-
-    // Capture event pool pointer for returning events
-    auto* eventPool = hipEventPool_.get();
-
-    auto task = [this, eventPool, depsReady, copyDone, copyCount, resources]() {
-        struct InFlightGuard {
-            DemandTextureLoader::Impl* self;
-            ~InFlightGuard() {
-                self->inFlightAsync_.fetch_sub(1, std::memory_order_acq_rel);
-                std::lock_guard<std::mutex> lock(self->asyncMutex_);
-                self->asyncCv_.notify_all();
-            }
-        } guard{this};
-
-        // Always clean up HIP events - return to pool
-        HIP_CHECK(hipEventSynchronize(copyDone));
-        eventPool->release(copyDone);
-        eventPool->release(depsReady);
-
-        // Check if we're being destroyed - if so, skip processing
-        if (destroying_.load(std::memory_order_acquire)) {
-            return;
-        }
-
-        auto* statsPinned = resources->statsBuffer.as<RequestStats>();
-        auto* requestsPinned = resources->requestsBuffer.as<uint32_t>();
-
-        uint32_t requestCount = statsPinned->count;
-        uint32_t overflow = statsPinned->overflow;
-        lastRequestOverflow_.store(overflow != 0, std::memory_order_release);
-        lastRequestCount_.store(static_cast<size_t>(requestCount), std::memory_order_release);
-        if (overflow) {
-            logMessage(LogLevel::Warn, "processRequestsAsync: overflow flagged (count=%u, cap=%zu)", requestCount, static_cast<size_t>(options_.maxRequestsPerLaunch));
-        }
-        if (requestCount == 0) {
-            return;
-        }
-
-        requestCount = std::min(requestCount, copyCount);
-        processRequestsHost(requestCount, requestsPinned);
-    };
-
-    // Mark guard as committed - the task will handle decrementing inFlightAsync_
-    asyncGuard.committed = true;
-
-    auto impl = createTicketImpl(std::move(task), stream);
-    return Ticket(std::move(impl));
-}
-
-size_t DemandTextureLoader::Impl::processRequestsHost(uint32_t requestCount, const uint32_t* requests) {
-    // Deduplicate requests and gather texture info under lock
     std::unordered_set<uint32_t> uniqueRequests;
-    std::vector<uint32_t> toLoad;
+    std::unordered_map<ImageRecord*, size_t> workOfImage;
+    std::vector<ImageWork> toLoad;
+    size_t idsToLoad = 0;
     size_t estimatedMemoryNeeded = 0;
 
     {
@@ -848,120 +757,387 @@ size_t DemandTextureLoader::Impl::processRequestsHost(uint32_t requestCount, con
         for (size_t i = 0; i < requestCount; ++i) {
             uint32_t texId = requests[i];
             if (texId >= nextTextureId_) {
-                lastError_ = LoaderError::InvalidTextureId;
+                // The device records no request for an id that no texture has. Such an id in the
+                // request list is not a request of a lookup.
                 logMessage(LogLevel::Error, "processRequests: invalid texture ID %u", texId);
                 continue;
             }
-            if (texId < nextTextureId_ && !textures_[texId].resident.load(std::memory_order_relaxed)) {
-                if (uniqueRequests.insert(texId).second) {
-                    toLoad.push_back(texId);
-                    // Calculate actual memory needed
-                    const TextureMetadata& info = textures_[texId];
-                    int w = info.width;
-                    int h = info.height;
-                    if (w > 0 && h > 0) {
-                        const bool floating = info.imageSource && info.imageSource->isOpen() &&
-                            info.imageSource->getInfo().format != HIP_AD_FORMAT_UNSIGNED_INT8;
-                        int levels = info.desc.generateMipmaps ? calculateMipLevels(w, h) : 1;
-                        if (info.desc.maxMipLevel > 0)
-                            levels = static_cast<int>(std::min(static_cast<unsigned int>(levels), info.desc.maxMipLevel));
-                        try {
-                            const size_t mipMemory = internal::mipImageByteSize(w, h,
-                                floating ? sizeof(float) : info.uploadBytesPerPixel / 4, levels);
-                            if (mipMemory > std::numeric_limits<size_t>::max() - estimatedMemoryNeeded)
-                                estimatedMemoryNeeded = std::numeric_limits<size_t>::max();
-                            else
-                                estimatedMemoryNeeded += mipMemory;
-                        } catch (const std::exception&) {
-                            // The decoder reports malformed dimensions before reading pixels.
-                        }
-                    }
+            if (textures_[texId].resident.load(std::memory_order_relaxed) || !uniqueRequests.insert(texId).second)
+                continue;
+            ++idsToLoad;
+            ImageRecord* image = textures_[texId].image;
+            const auto found = workOfImage.find(image);
+            if (found != workOfImage.end()) {
+                toLoad[found->second].ids.push_back(texId);
+                continue;
+            }
+            workOfImage.emplace(image, toLoad.size());
+            toLoad.push_back({image, {texId}});
+            // The estimate has the bytes of an image one time, and only when its pixel memory is
+            // not there.
+            const ImageRecord& info = *image;
+            if (info.loaded)
+                continue;
+            int w = info.width;
+            int h = info.height;
+            if (w > 0 && h > 0) {
+                const bool floating = info.imageSource && info.imageSource->isOpen() &&
+                    info.imageSource->getInfo().format != HIP_AD_FORMAT_UNSIGNED_INT8;
+                // The levels of the image source. A file with no image source yet counts
+                // with one level: the load knows its levels.
+                const int levels = textureMipLevels(info.imageSource.get(), w, h);
+                try {
+                    const size_t mipMemory = internal::mipImageByteSize(w, h,
+                        floating ? sizeof(float) : info.uploadBytesPerPixel / 4, levels);
+                    if (mipMemory > std::numeric_limits<size_t>::max() - estimatedMemoryNeeded)
+                        estimatedMemoryNeeded = std::numeric_limits<size_t>::max();
+                    else
+                        estimatedMemoryNeeded += mipMemory;
+                } catch (const std::exception&) {
+                    // The decoder reports malformed dimensions before reading pixels.
                 }
             }
         }
-        logMessage(LogLevel::Debug, "processRequests: unique-to-load=%zu estMem=%.2f MB", toLoad.size(), static_cast<double>(estimatedMemoryNeeded) / (1024.0 * 1024.0));
+        logMessage(LogLevel::Debug, "processRequests: unique-to-load=%zu estMem=%.2f MB", idsToLoad, static_cast<double>(estimatedMemoryNeeded) / (1024.0 * 1024.0));
 
         // Check if we need eviction (with actual size estimates)
-        if (options_.enableEviction && options_.maxTextureMemory > 0 && estimatedMemoryNeeded > 0) {
-            evictIfNeeded(estimatedMemoryNeeded);
+        if (options_.enableEviction && options_.maxTextureBytes > 0 && estimatedMemoryNeeded > 0) {
+            evictIfNeeded(estimatedMemoryNeeded, workOfImage);
         }
     }
 
     // Load textures in parallel using thread pool
     std::atomic<size_t> loaded{0};
-    
-    if (toLoad.size() == 1 || !threadPool_) {
-        // Single texture or no pool - load directly
-        for (uint32_t texId : toLoad) {
-            if (loadTextureThreadSafe(texId)) {
-                loaded.fetch_add(1, std::memory_order_relaxed);
-            }
+
+    // The work on an image on a thread of the loader. This task owns the failures of its work: the
+    // thread pool has no handler, and an exception that leaves a task ends the process. So the
+    // task catches each type of exception. It counts the failure for each texture of the task that
+    // the pass requested and that is not resident, and logs it one time for the texture. The pass
+    // waits for the pool, and then returns its complete ticket. A read that the image source
+    // failed does not come here: loadImage() makes the textures resident with zeros for it.
+    const auto failed = [this](const ImageWork& work, const char* message) {
+        for (uint32_t texId : work.ids) {
+            if (textures_[texId].resident.load(std::memory_order_acquire))
+                continue;
+            failedRequests_.fetch_add(1, std::memory_order_acq_rel);
+            reportLoadFailureOnce(texId, message);
         }
+    };
+    const auto loadOnLoaderThread = [this, &loaded, &failed](const ImageWork& work) {
+        try {
+            loaded.fetch_add(loadImage(*work.image, work.ids), std::memory_order_relaxed);
+        } catch (const std::exception& e) {
+            failed(work, e.what());
+        } catch (...) {
+            failed(work, "an exception that is no std::exception");
+        }
+    };
+
+    if (idsToLoad == 1 || !threadPool_) {
+        // Single texture or no pool - load directly, on the thread of this call
+        for (const ImageWork& work : toLoad)
+            loaded.fetch_add(loadImage(*work.image, work.ids), std::memory_order_relaxed);
     } else {
-        // Parallel loading via thread pool
-        for (uint32_t texId : toLoad) {
-            threadPool_->submit([this, texId, &loaded]() {
-                if (loadTextureThreadSafe(texId)) {
-                    loaded.fetch_add(1, std::memory_order_relaxed);
-                }
-            });
+        // Parallel loading via thread pool, one task for each image. The tasks use variables of
+        // this function, so the function waits for them also when a submit throws.
+        try {
+            for (const ImageWork& work : toLoad) {
+                threadPool_->submit([&loadOnLoaderThread, &work]() { loadOnLoaderThread(work); });
+            }
+        } catch (...) {
+            threadPool_->waitAll();
+            throw;
         }
         threadPool_->waitAll();
     }
 
-    return loaded.load(std::memory_order_relaxed);
+    logMessage(LogLevel::Debug, "processRequests: loaded=%zu of %zu", loaded.load(std::memory_order_relaxed), idsToLoad);
+}
+// Logs a load that failed, the first time for its texture. A texture that fails is requested again
+// by each launch, and the log must not grow with each launch.
+// The function throws nothing: a thread of the loader calls it from the handler of its task.
+void DemandTextureLoaderImpl::reportLoadFailureOnce(uint32_t texId, const char* message) noexcept {
+    try {
+        std::lock_guard<std::mutex> lock(mutex_);
+        reportLoadFailureLocked(texId, message);
+    } catch (...) {
+        // The lock failed. The texture stays not resident, and the next launch requests it again.
+    }
+}
+
+void DemandTextureLoaderImpl::reportLoadFailureLocked(uint32_t texId, const char* message) {
+    TextureMetadata& info = textures_[texId];
+    if (info.loadFailureReported)
+        return;
+    info.loadFailureReported = true;
+    logMessage(LogLevel::Error, "processRequests: texture %u did not load: %s", texId, message);
 }
 
 // -----------------------------------------------------------------------------
 // Texture Loading
 // -----------------------------------------------------------------------------
 
-bool DemandTextureLoader::Impl::loadTextureThreadSafe(uint32_t texId) {
-    return loadTexture(texId);
-}
-
-bool DemandTextureLoader::Impl::loadTexture(uint32_t texId) {
+// Works on one image for the ids that a request pass requested, and returns the number of the ids
+// that the call made resident. It returns 0 when the call had nothing to do: after abort(), for
+// an image that another thread works on now, and when each id of the image has its object.
+// The work has two paths:
+//  - The pixel memory of the image is not there. The call reads the image, allocates the array and
+//    copies the levels (loadPixels()), and makes a texture object for each id of the image. The
+//    bytes come into the total, and the frame of the load is set, in the step that publishes the
+//    pixels, and nowhere else.
+//  - The pixel memory is there. The call makes the object of each id that has none. It reads
+//    nothing, allocates no array, adds no bytes and does not change the frame of the load.
+// A read of the image that fails makes the ids resident too, with one texel of zero in place of
+// the image: the call counts the failed read and logs it one time for a texture.
+// Throws std::runtime_error for a HIP error of the pixel memory: no id is then resident, and the
+// image holds no device memory that the loader does not know, so a later call can load it.
+// Throws std::runtime_error for a HIP error of the texture object of an id that the pass
+// requested, after it published the objects that HIP made. An id that the pass did not request
+// and whose object HIP did not make stays not resident, with no exception.
+// Throws std::bad_alloc for an allocation of the loader that fails. That is no failed read.
+size_t DemandTextureLoaderImpl::loadImage(ImageRecord& info, const std::vector<uint32_t>& requested) {
     // Early exit if aborted
-    if (aborted_.load(std::memory_order_acquire)) {
-        return false;
+    if (aborted_.load(std::memory_order_acquire) || requested.empty()) {
+        return 0;
     }
-    const hipError_t deviceError = hipSetDevice(device_);
-    if (deviceError != hipSuccess) {
-        lastError_ = hipLoaderError(deviceError);
-        logMessage(LogLevel::Error, "loadTexture: selecting device %d failed: %s", device_, hipGetErrorString(deviceError));
-        return false;
-    }
+    const std::string where = "the load of texture " + std::to_string(requested.front());
+    const hipError_t deviceError = hipCalls_.call(HipOperation::SetDevice, [&] { return hipSetDevice(device_); });
+    if (deviceError != hipSuccess)
+        throw std::runtime_error(hipFailureText(where.c_str(), "hipSetDevice", deviceError));
 
-    // Double-checked locking pattern with atomic loading flag
-    TextureMetadata& info = textures_[texId];
-    if (info.resident.load(std::memory_order_acquire) ||
-        info.loading.load(std::memory_order_acquire)) {
-        return false;
+    // Double-checked claim with the atomic flag of the image
+    if (info.loading.load(std::memory_order_acquire)) {
+        return 0;
     }
-
-    // Try to atomically claim the loading slot
     bool expected = false;
     if (!info.loading.compare_exchange_strong(expected, true,
             std::memory_order_acq_rel, std::memory_order_acquire)) {
-        return false;
+        return 0;
     }
 
-    // We now own the loading flag - gather data under lock
-    std::unique_lock<std::mutex> lock(mutex_);
-    if (info.resident.load(std::memory_order_acquire)) {
-        info.loading.store(false, std::memory_order_release);
-        return false;
-    }
-    if (info.array || info.mipmapArray || info.texObj) {
-        destroyTexture(texId);
-        if (info.array || info.mipmapArray || info.texObj) {
-            info.loading.store(false, std::memory_order_release);
-            return false;
+    // We now own the claim: this thread is the one writer of the pixel memory and of the objects
+    // of the image. The guard gives the claim back under the lock of the loader, when the
+    // function returns or throws. Before that it does an unload that came while the claim was
+    // set: unloadTexture() made no HIP call for it. So no other thread frees a handle that this
+    // function uses, and the unload is done at the end of this work.
+    // The lock is declared before the guard, so it is released after.
+    std::unique_lock<std::mutex> lock(mutex_, std::defer_lock);
+    struct LoadingClaim {
+        DemandTextureLoaderImpl& self;
+        ImageRecord& image;
+        std::unique_lock<std::mutex>& lock;
+        ~LoadingClaim() {
+            try {
+                if (!lock.owns_lock())
+                    lock.lock();
+                if (image.unloadPending) {
+                    image.unloadPending = false;
+                    self.freeImage(image);
+                }
+            } catch (...) {
+                // The lock failed, or a hook of a test threw. The claim goes back.
+            }
+            image.loading.store(false, std::memory_order_release);
         }
+    } claim{*this, info, lock};
+
+    lock.lock();
+    const auto anyId = [&](auto&& condition) {
+        return std::any_of(info.ids.begin(), info.ids.end(), [&](uint32_t id) { return condition(textures_[id]); });
+    };
+    const bool anyResident = anyId([](const TextureMetadata& texture) {
+        return texture.resident.load(std::memory_order_acquire);
+    });
+    const bool anyObject = anyId([](const TextureMetadata& texture) { return texture.texObj != 0; });
+    if (info.loaded ? !anyResident : (info.array || info.mipmapArray || anyObject)) {
+        // A load or an unload of before did not free its device memory. Free it first.
+        if (!freeImage(info, false))
+            throw std::runtime_error(hipFailureText(where.c_str(), "the cleanup of the load of before",
+                                                    info.cleanupHipError));
     }
-    info.primaryHipError = hipSuccess;
-    info.cleanupHipError = hipSuccess;
-    TextureDesc desc = info.desc;
+
+    // The ids of the image that have no texture object: those that the pass requested first, and
+    // then the others, each group in the order of the ids.
+    const std::unordered_set<uint32_t> wanted(requested.begin(), requested.end());
+    const auto idsWithNoObject = [&] {
+        std::vector<ObjectWork> work;
+        for (bool requestedIds : {true, false}) {
+            for (uint32_t id : info.ids) {
+                if ((wanted.count(id) != 0) != requestedIds || textures_[id].texObj)
+                    continue;
+                ObjectWork item;
+                item.id = id;
+                item.desc = textures_[id].desc;
+                item.requested = requestedIds;
+                work.push_back(item);
+            }
+        }
+        return work;
+    };
+    std::vector<ObjectWork> work = idsWithNoObject();
+    if (work.empty()) {
+        return 0;
+    }
+
+    // The first publication of the pixels, or the objects of ids on pixels that are there.
+    const bool firstPublication = !info.loaded;
+    PixelLoad pixels;
+    if (firstPublication) {
+        info.primaryHipError = hipSuccess;
+        info.cleanupHipError = hipSuccess;
+        lock.unlock();
+        pixels = loadPixels(info, where);
+        lock.lock();
+        // The ids of this moment: a texture that was registered during the read is in the list.
+        work = idsWithNoObject();
+    } else {
+        pixels.readFailure = info.readFailure;
+        pixels.readFailed = !info.readFailure.empty();
+    }
+
+    lock.unlock();
+    makeObjects(info, work);
+    lock.lock();
+
+    // Publish results under lock. For a read that failed, the image record has the reason before
+    // the ids are published: an id that gets its object on the texel of zero gets its line then.
+    if (firstPublication)
+        info.readFailure = pixels.readFailure;
+    size_t published = 0;
+    for (const ObjectWork& item : work) {
+        if (item.error != hipSuccess)
+            continue;
+        publishTextureLocked(item.id, item.object);
+        ++published;
+    }
+    bool cleaned = true;
+    if (firstPublication && published != 0) {
+        // The one step that publishes the pixel memory: the bytes and the frame of the load.
+        if (!pixels.readFailed) {
+            info.width = static_cast<int>(pixels.width);
+            info.height = static_cast<int>(pixels.height);
+            info.uploadBytesPerPixel = pixels.uploadBytesPerPixel;
+        }
+        // For a read that failed, the image record keeps the size of the image: the memory
+        // estimate of a later load needs it. The sampler record of each id has the size of the
+        // pixel memory, 1 x 1 texels and one level, so that no lookup asks the hardware for a
+        // level or a texel that the object does not have.
+        // Keep the source channel count: cachedData still holds that native layout
+        // and must be decoded with the same stride after unload or eviction.
+        info.loaded = true;
+        info.memoryUsage = pixels.bytes;
+        info.loadedFrame = currentFrame_;  // Track when loaded for thrashing prevention
+        totalMemoryUsage_ += info.memoryUsage;
+        logMessage(LogLevel::Info, "loadTexture: id=%u size=%ux%u mipLevels=%d mem=%.2f MB total=%.2f MB",
+                   requested.front(), info.objectWidth, info.objectHeight, info.numMipLevels,
+                   static_cast<double>(info.memoryUsage) / (1024.0 * 1024.0),
+                   static_cast<double>(totalMemoryUsage_) / (1024.0 * 1024.0));
+    } else if (firstPublication) {
+        // HIP made no object. The loader holds no pixel memory that no id can sample: free it.
+        // What the cleanup cannot free stays in the image record, and the next load frees it
+        // first. That holds for the texel of zero too.
+        cleaned = freePixelMemory(info);
+        info.readFailure.clear();
+    }
+    if (published != 0)
+        info.lastUsedFrame = currentFrame_;
+
+    // The HIP error of the object of an id that the pass requested: the first such id.
+    const auto failedItem = std::find_if(work.begin(), work.end(), [](const ObjectWork& item) {
+        return item.requested && item.error != hipSuccess;
+    });
+    if (failedItem != work.end()) {
+        if (firstPublication && published == 0)
+            info.primaryHipError = failedItem->error;
+        const std::string whereObject = "the load of texture " + std::to_string(failedItem->id);
+        std::string text = hipFailureText(whereObject.c_str(), "hipCreateTextureObject", failedItem->error);
+        if (!cleaned)
+            text += std::string(", and the cleanup failed: ") + hipGetErrorString(info.cleanupHipError) +
+                    " (" + std::to_string(static_cast<int>(info.cleanupHipError)) + ")";
+        if (pixels.readFailed)
+            text += ", for the texture of zeros of a read that failed (" + pixels.readFailure + ")";
+        throw std::runtime_error(text);
+    }
+    return published;
+}
+
+// Makes the texture object of each id of the list on the pixel memory of the image, with no lock:
+// the caller holds the claim of the image. The address modes, the filter, the kind of the
+// coordinates and the mip filter are those of the descriptor of the id. The sRGB flag is that of
+// the descriptor for 8-bit texels, and 0 for float texels. The read mode and the mip level clamp
+// come from the pixel memory. Each item gets its object, or the HIP error.
+void DemandTextureLoaderImpl::makeObjects(const ImageRecord& info, std::vector<ObjectWork>& work) {
+    hipResourceDesc resDesc = {};
+    if (info.hasMipmaps) {
+        resDesc.resType = hipResourceTypeMipmappedArray;
+        resDesc.res.mipmap.mipmap = info.mipmapArray;
+    } else {
+        resDesc.resType = hipResourceTypeArray;
+        resDesc.res.array.array = info.array;
+    }
+    for (ObjectWork& item : work) {
+        hipTextureDesc texDesc = {};
+        texDesc.addressMode[0] = item.desc.addressMode[0];
+        texDesc.addressMode[1] = item.desc.addressMode[1];
+        texDesc.filterMode = item.desc.filterMode;
+        texDesc.readMode = info.floatPixels ? hipReadModeElementType : hipReadModeNormalizedFloat;
+        texDesc.normalizedCoords = item.desc.normalizedCoords ? 1 : 0;
+        texDesc.sRGB = item.desc.sRGB && !info.floatPixels ? 1 : 0;
+        if (info.hasMipmaps) {
+            texDesc.maxMipmapLevelClamp = info.numMipLevels - 1;
+            texDesc.minMipmapLevelClamp = 0;
+            texDesc.mipmapFilterMode = item.desc.mipmapFilterMode;
+        }
+        item.error = hipCalls_.call(HipOperation::CreateSampler, [&] {
+            return hipCreateTextureObject(&item.object, &resDesc, &texDesc, nullptr);
+        });
+        if (item.error != hipSuccess)
+            item.object = 0;
+    }
+}
+
+// Makes one id resident on the host, under the lock of the loader: its object and its sampler
+// record in the host tables, its resident bit, and the dirty ranges of the next launchPrepare().
+void DemandTextureLoaderImpl::publishTextureLocked(uint32_t texId, hipTextureObject_t object) {
+    TextureMetadata& texture = textures_[texId];
+    texture.texObj = object;
+    h_textures_[texId] = (TextureObject)object;
+    h_samplers_[texId] = makeSampler(texture, *texture.image);
+    uint32_t wordIdx = texId / 32;
+    uint32_t bitIdx = texId % 32;
+    h_residentFlags_[wordIdx] |= (1u << bitIdx);
+    markTextureDirtyLocked(texId);
+    markResidentWordDirtyLocked(wordIdx);
+    texture.resident.store(true, std::memory_order_release);
+    // The pixel memory is the texel of zero of a read that failed: the id reads as zero.
+    if (!texture.image->readFailure.empty())
+        reportFailedReadLocked(texId, texture.image->readFailure);
+}
+
+// Logs that a texture reads as zero after a read of its image that failed: one line for each
+// texture, for the life of the loader. Under the lock of the loader.
+void DemandTextureLoaderImpl::reportFailedReadLocked(uint32_t texId, const std::string& readFailure) {
+    TextureMetadata& texture = textures_[texId];
+    if (texture.readFailureReported)
+        return;
+    texture.readFailureReported = true;
+    logMessage(LogLevel::Warn, "hardware loader: texture %u: the image could not be read and reads as zero: %s",
+               texId, readFailure.c_str());
+}
+
+// Reads the image and makes its pixel memory on the device: the array, with each level. The
+// caller holds the claim of the image and not the lock of the loader. The function writes the
+// pixel memory into the image record and returns what the publication needs. It publishes nothing.
+// A read of the image that fails gives one texel of zero in place of the image: the function
+// counts the failed read and logs it one time for each texture of the image.
+// Throws std::runtime_error for a HIP error, also for a HIP error of the texel of zero. The image
+// then holds no device memory that the loader does not know.
+// Throws std::bad_alloc for an allocation of the loader that fails. That is no failed read.
+DemandTextureLoaderImpl::PixelLoad DemandTextureLoaderImpl::loadPixels(ImageRecord& info, const std::string& where) {
+    // Gather data under lock
+    std::unique_lock<std::mutex> lock(mutex_);
+    const bool hostSrgb = info.hostSrgb;
+    const bool byteImage = info.byteImage;
     std::string filename = info.filename;
     std::shared_ptr<ImageSource> imageSource = info.imageSource;
     int initWidth = info.width;
@@ -970,23 +1146,40 @@ bool DemandTextureLoader::Impl::loadTexture(uint32_t texId) {
     const unsigned char* cachedPtr = info.cachedData.get();
     bool hasCached = (cachedPtr != nullptr);
     lock.unlock();
-
     // Read each ImageSource using its native pixel width before expanding to
     // the upload representation. FLOAT RGBA sources require 16 bytes per pixel.
+    //
+    // A read that fails does not end the load: the texture gets one texel of zero in place of its
+    // image, and it becomes resident (see "The read of the image failed" below). A read that fails
+    // is one of these: a call of the image source returns false or throws an exception of each
+    // type, also std::bad_alloc; the image has a size or a format that the loader does not take;
+    // a file cannot be read. An allocation of the loader that fails is no failed read: its
+    // std::bad_alloc leaves the load. readImageSource() catches the exceptions of the image
+    // source, so a std::bad_alloc that comes to the handlers of this function is of the loader.
+    PixelLoad result;
     internal::ImageData image;
+    bool readFailed = false;
+    // Why the read failed, for the log line and for the text of an exception.
+    std::string readFailure;
     try {
         bool loaded = false;
+        // The text of an exception of the image source.
+        std::string sourceFailure;
         if (imageSource) {
-            loaded = internal::readImageSource(*imageSource, image);
+            hipCalls_.registrationCheckpoint(HipOperation::LoadAllocation);
+            loaded = internal::readImageSource(*imageSource, image, 0, &sourceFailure);
         } else if (!filename.empty()) {
 #ifdef USE_OIIO
             try {
                 std::unique_ptr<ImageSource> source = createImageSource(filename);
                 if (source) {
-                    loaded = internal::readImageSource(*source, image);
+                    hipCalls_.registrationCheckpoint(HipOperation::LoadAllocation);
+                    loaded = internal::readImageSource(*source, image, 0, &sourceFailure);
                     if (loaded)
                         imageSource = std::move(source);
                 }
+            } catch (const std::bad_alloc&) {
+                throw;
             } catch (...) {
                 loaded = false;
             }
@@ -1027,39 +1220,52 @@ bool DemandTextureLoader::Impl::loadTexture(uint32_t texId) {
             loaded = true;
         }
         if (!loaded) {
-            lock.lock();
-            info.loading.store(false, std::memory_order_release);
-            info.lastError = LoaderError::ImageLoadFailed;
-            lastError_ = info.lastError;
-            logMessage(LogLevel::Error, "loadTexture: failed to read image for texId=%u", texId);
-            return false;
+            readFailed = true;
+            readFailure = "the read of the image failed";
+            if (!sourceFailure.empty())
+                readFailure += ": " + sourceFailure;
+        } else if (byteImage && image.isFloat()) {
+            // The image had 8-bit pixels at its registration, and its ids of both sRGB values are
+            // on this one pixel memory. Float pixels cannot serve both: the hardware decodes
+            // 8-bit texels only. So a read that gives another format is a read that failed.
+            readFailed = true;
+            readFailure = "the format of the image is not the 8-bit format of its registration";
         }
+    } catch (const std::bad_alloc&) {
+        // An allocation of the loader failed. That is no failed read: the exception leaves the
+        // load. The load made nothing on the device yet.
+        throw;
     } catch (const std::exception& e) {
-        lock.lock();
-        info.loading.store(false, std::memory_order_release);
-        info.lastError = LoaderError::ImageLoadFailed;
-        lastError_ = info.lastError;
-        logMessage(LogLevel::Error, "loadTexture: image decode failed: %s", e.what());
-        return false;
+        readFailed = true;
+        readFailure = std::string("the read of the image failed: ") + e.what();
     } catch (...) {
-        lock.lock();
-        info.loading.store(false, std::memory_order_release);
-        info.lastError = LoaderError::ImageLoadFailed;
-        lastError_ = info.lastError;
-        logMessage(LogLevel::Error, "loadTexture: unknown image decode failure");
-        return false;
+        readFailed = true;
+        readFailure = "the read of the image failed with an exception that is no std::exception";
     }
-
-    if (desc.sRGB)
-        internal::linearizeFloatSRGB(image);
-    const int width = static_cast<int>(image.width);
-    const int height = static_cast<int>(image.height);
-    const hipChannelFormatDesc channelDesc = image.channelDesc();
-    const size_t rowBytes = image.rowBytes();
 
     hipError_t err = hipSuccess;
     bool success = false;
-    bool useMipmaps = desc.generateMipmaps && (width > 1 || height > 1);
+    // The HIP call that failed, for the text of the exception.
+    const char* step = "a HIP call";
+    // The texture gets the levels of the image source. The loader builds no level.
+    int numLevels = 1;
+    if (!readFailed) {
+        if (hostSrgb)
+            internal::linearizeFloatSRGB(image);
+        // The number of the levels is a call of the image source too. An exception of it is a
+        // read that failed.
+        std::string sourceFailure;
+        if (!internal::guardedSourceCall(&sourceFailure, [&] {
+                numLevels = textureMipLevels(imageSource.get(), static_cast<int>(image.width),
+                                             static_cast<int>(image.height));
+                return true;
+            })) {
+            readFailed = true;
+            readFailure = "the read of the image failed: " + sourceFailure;
+            numLevels = 1;
+        }
+    }
+    bool useMipmaps = !readFailed && numLevels > 1;
 
     if (useMipmaps) {
         // Check if mipmaps are supported on this GPU (one-time check)
@@ -1071,7 +1277,9 @@ bool DemandTextureLoader::Impl::loadTexture(uint32_t texId) {
                 hipMipmappedArray_t testArray = nullptr;
                 hipChannelFormatDesc testChannelDesc = hipCreateChannelDesc<uchar4>();
                 hipExtent testExtent = make_hipExtent(1, 1, 0);
-                hipError_t testErr = hipMallocMipmappedArray(&testArray, &testChannelDesc, testExtent, 1);
+                hipError_t testErr = hipCalls_.call(HipOperation::MipmapSupport, [&] {
+                    return hipMallocMipmappedArray(&testArray, &testChannelDesc, testExtent, 1);
+                });
                 
                 if (testErr != hipSuccess) {
                     mipmapsSupported_ = false;
@@ -1080,7 +1288,8 @@ bool DemandTextureLoader::Impl::loadTexture(uint32_t texId) {
                               << "    Falling back to non-mipmapped textures for all loads.\n"
                               << "    This may result in aliasing artifacts at distance.\n" << std::endl;
                 } else {
-                    HIP_CHECK(hipFreeMipmappedArray(testArray)); // Ignore cleanup errors during capability test
+                    // An error of this free throws, as each HIP error of a load.
+                    HIP_CHECK(hipCalls_.call(HipOperation::MipmapSupport, [&] { return hipFreeMipmappedArray(testArray); }));
                     mipmapsSupported_ = true;
                 }
                 mipmapsSupportChecked_ = true;
@@ -1095,171 +1304,174 @@ bool DemandTextureLoader::Impl::loadTexture(uint32_t texId) {
     }
 
     if (useMipmaps) {
-        int numLevels = calculateMipLevels(width, height);
-        if (desc.maxMipLevel > 0) {
-            numLevels = static_cast<int>(std::min(static_cast<unsigned int>(numLevels), desc.maxMipLevel));
-        }
+        const hipChannelFormatDesc channelDesc = image.channelDesc();
+        const size_t rowBytes = image.rowBytes();
+        hipExtent extent = make_hipExtent(image.width, image.height, 0);
 
-        hipExtent extent = make_hipExtent(width, height, 0);
-
+        step = "hipMallocMipmappedArray";
         err = hipCalls_.call(HipOperation::AllocateMipmapped, [&] {
             return hipMallocMipmappedArray(&info.mipmapArray, &channelDesc, extent, numLevels);
         });
-        if (err != hipSuccess) {
-            lock.lock();
-            info.loading.store(false, std::memory_order_release);
-            info.primaryHipError = err;
-            info.lastError = hipLoaderError(err);
-            lastError_ = info.lastError;
-            return false;
-        }
 
-        hipArray_t level0Array;
-        err = hipGetMipmappedArrayLevel(&level0Array, info.mipmapArray, 0);
+        hipArray_t level0Array = nullptr;
         if (err == hipSuccess) {
+            step = "hipGetMipmappedArrayLevel";
+            err = hipCalls_.call(HipOperation::MipLevel, [&] {
+                return hipGetMipmappedArrayLevel(&level0Array, info.mipmapArray, 0);
+            });
+        }
+        if (err == hipSuccess) {
+            step = "hipMemcpy2DToArray";
             err = hipCalls_.call(HipOperation::Upload, [&] {
                 return hipMemcpy2DToArray(level0Array, 0, 0, image.data(), rowBytes,
-                                         rowBytes, height, hipMemcpyHostToDevice);
+                                         rowBytes, image.height, hipMemcpyHostToDevice);
             });
         }
 
         if (err == hipSuccess) {
+            step = "the upload of a mip level";
+            // A level that the image source fails is a read that failed: the whole texture is then
+            // zero. uploadSourceMipLevels() returns false with no HIP error for it.
+            std::string levelFailure;
             try {
-                success = generateMipLevels(info.mipmapArray, image, numLevels,
-                                               imageSource.get(), desc.sRGB, err);
+                success = uploadSourceMipLevels(info.mipmapArray, image, numLevels,
+                                                *imageSource, hostSrgb, err, levelFailure);
+                if (!success && err == hipSuccess) {
+                    readFailed = true;
+                    readFailure = "a mip level of the image failed";
+                    if (!levelFailure.empty())
+                        readFailure += ": " + levelFailure;
+                }
+            } catch (const std::bad_alloc&) {
+                // An allocation of the loader failed. That is no failed read: the load frees its
+                // levels, and the exception leaves the load. What the cleanup cannot free stays in
+                // the record of the texture, and the next load frees it first.
+                freePixelMemory(info);
+                throw;
             } catch (const std::exception& e) {
-                logMessage(LogLevel::Error, "loadTexture: mip generation failed: %s", e.what());
-                success = false;
+                readFailed = true;
+                readFailure = std::string("a mip level of the image failed: ") + e.what();
+            } catch (...) {
+                readFailed = true;
+                readFailure = "a mip level of the image failed with an exception that is no std::exception";
             }
         }
 
         if (success) {
-            hipResourceDesc resDesc = {};
-            resDesc.resType = hipResourceTypeMipmappedArray;
-            resDesc.res.mipmap.mipmap = info.mipmapArray;
-
-            hipTextureDesc texDesc = {};
-            texDesc.addressMode[0] = desc.addressMode[0];
-            texDesc.addressMode[1] = desc.addressMode[1];
-            texDesc.filterMode = desc.filterMode;
-            texDesc.readMode = image.readMode();
-            texDesc.normalizedCoords = desc.normalizedCoords ? 1 : 0;
-            texDesc.sRGB = desc.sRGB && !image.isFloat() ? 1 : 0;
-            texDesc.maxMipmapLevelClamp = numLevels - 1;
-            texDesc.minMipmapLevelClamp = 0;
-            texDesc.mipmapFilterMode = desc.mipmapFilterMode;
-
-            err = hipCalls_.call(HipOperation::CreateSampler, [&] {
-                return hipCreateTextureObject(&info.texObj, &resDesc, &texDesc, nullptr);
-            });
-            success = (err == hipSuccess);
-
-            if (success) {
-                info.hasMipmaps = true;
-                info.numMipLevels = numLevels;
-                info.memoryUsage = internal::mipImageByteSize(image, numLevels);
-            }
+            info.hasMipmaps = true;
+            info.numMipLevels = numLevels;
+            result.bytes = internal::mipImageByteSize(image, numLevels);
         }
-    } else {
+    }
+
+    // The read of the image failed. The texture becomes resident and reads as zero: one texel of
+    // zero, with 4 channels of 8 bits, takes the place of the image. The sampler does not know
+    // such a texture from another one: each lookup returns (0, 0, 0, 0) and says "resident", so no
+    // launch requests the texture again.
+    if (readFailed) {
+        // Count the failed read and log it now, before each HIP call of this path: a HIP error
+        // of such a call then does not hide the read that failed. The count is 1 for each load.
+        // The log has one line for each texture, for the life of the loader.
+        failedReads_.fetch_add(1, std::memory_order_acq_rel);
+        // Each id of the image that is registered at this moment gets its line: each of them
+        // reads zero. An id that is registered later gets its line with its object.
+        lock.lock();
+        for (uint32_t texId : info.ids)
+            reportFailedReadLocked(texId, readFailure);
+        lock.unlock();
+        // The levels that the load copied before a level failed. The whole texture is zero, so
+        // the load frees them. A HIP error of that free is a HIP error of the load.
+        if (!freePixelMemory(info)) {
+            info.primaryHipError = info.cleanupHipError;
+            throw std::runtime_error(hipFailureText(where.c_str(), "the free of the mip levels", info.cleanupHipError) +
+                                     ", for the texture of zeros of a read that failed (" + readFailure + ")");
+        }
+        image.reset(1, 1, false);
+        numLevels = 1;
+        useMipmaps = false;
+    }
+
+    if (!useMipmaps) {
+        const hipChannelFormatDesc channelDesc = image.channelDesc();
+        const size_t rowBytes = image.rowBytes();
+
+        step = "hipMallocArray";
         err = hipCalls_.call(HipOperation::AllocateArray, [&] {
-            return hipMallocArray(&info.array, &channelDesc, width, height);
+            return hipMallocArray(&info.array, &channelDesc, image.width, image.height);
         });
 
         if (err == hipSuccess) {
+            step = "hipMemcpy2DToArray";
             err = hipCalls_.call(HipOperation::Upload, [&] {
                 return hipMemcpy2DToArray(info.array, 0, 0, image.data(), rowBytes,
-                                         rowBytes, height, hipMemcpyHostToDevice);
+                                         rowBytes, image.height, hipMemcpyHostToDevice);
             });
         }
 
-        if (err == hipSuccess) {
-            hipResourceDesc resDesc = {};
-            resDesc.resType = hipResourceTypeArray;
-            resDesc.res.array.array = info.array;
-
-            hipTextureDesc texDesc = {};
-            texDesc.addressMode[0] = desc.addressMode[0];
-            texDesc.addressMode[1] = desc.addressMode[1];
-            texDesc.filterMode = desc.filterMode;
-            texDesc.readMode = image.readMode();
-            texDesc.normalizedCoords = desc.normalizedCoords ? 1 : 0;
-            texDesc.sRGB = desc.sRGB && !image.isFloat() ? 1 : 0;
-
-            err = hipCalls_.call(HipOperation::CreateSampler, [&] {
-                return hipCreateTextureObject(&info.texObj, &resDesc, &texDesc, nullptr);
-            });
-            success = (err == hipSuccess);
-
-            if (success) {
-                info.hasMipmaps = false;
-                info.numMipLevels = 1;
-                info.memoryUsage = image.sizeBytes();
-            }
+        success = (err == hipSuccess);
+        if (success) {
+            info.hasMipmaps = false;
+            info.numMipLevels = 1;
+            result.bytes = image.sizeBytes();
         }
     }
 
     if (!success) {
+        // A HIP call of the load failed. Free what the load allocated. What a cleanup cannot free
+        // stays in the record of the texture, and the next load frees it first. That holds for
+        // the texture of zeros too: it is then not resident, and the next launch requests it.
         info.primaryHipError = err;
-        cleanupTextureResources(info);
-        lock.lock();
-        info.loading.store(false, std::memory_order_release);
-        info.lastError = err == hipSuccess ? LoaderError::ImageLoadFailed : hipLoaderError(err);
-        lastError_ = info.lastError;
-        logMessage(LogLevel::Error, "loadTexture: texId=%u primary HIP error=%d cleanup HIP error=%d",
-                   texId, static_cast<int>(info.primaryHipError), static_cast<int>(info.cleanupHipError));
-        return false;
+        const bool cleaned = freePixelMemory(info);
+        std::string text = hipFailureText(where.c_str(), step, err);
+        if (!cleaned)
+            text += std::string(", and the cleanup failed: ") + hipGetErrorString(info.cleanupHipError) +
+                    " (" + std::to_string(static_cast<int>(info.cleanupHipError)) + ")";
+        if (readFailed)
+            text += ", for the texture of zeros of a read that failed (" + readFailure + ")";
+        throw std::runtime_error(text);
     }
 
-    // Publish results under lock
-    lock.lock();
-    info.lastError = LoaderError::Success;
-    info.width = width;
-    info.height = height;
-    info.uploadBytesPerPixel = static_cast<unsigned int>(image.bytesPerPixel());
-    // Keep the source channel count: cachedData still holds that native layout
-    // and must be decoded with the same stride after unload or eviction.
-    h_textures_[texId] = (TextureObject) info.texObj;
-    h_samplers_[texId] = makeSampler(info);
-    uint32_t wordIdx = texId / 32;
-    uint32_t bitIdx = texId % 32;
-    h_residentFlags_[wordIdx] |= (1u << bitIdx);
-    markTextureDirtyLocked(texId);
-    markResidentWordDirtyLocked(wordIdx);
-    info.resident.store(true, std::memory_order_release);
-    info.loading.store(false, std::memory_order_release);
-    info.lastUsedFrame = currentFrame_;
-    info.loadedFrame = currentFrame_;  // Track when loaded for thrashing prevention
-    totalMemoryUsage_ += info.memoryUsage;
-    logMessage(LogLevel::Info, "loadTexture: id=%u size=%dx%d mipLevels=%d mem=%.2f MB total=%.2f MB",
-               texId, info.width, info.height, info.numMipLevels,
-               static_cast<double>(info.memoryUsage) / (1024.0 * 1024.0),
-               static_cast<double>(totalMemoryUsage_) / (1024.0 * 1024.0));
-
-    return true;
+    // The pixel memory is complete. The caller makes the objects and publishes.
+    info.objectWidth = image.width;
+    info.objectHeight = image.height;
+    info.floatPixels = image.isFloat();
+    result.width = image.width;
+    result.height = image.height;
+    result.uploadBytesPerPixel = static_cast<unsigned int>(image.bytesPerPixel());
+    result.readFailed = readFailed;
+    if (readFailed)
+        result.readFailure = readFailure;
+    return result;
 }
-
-bool DemandTextureLoader::Impl::generateMipLevels(hipMipmappedArray_t mipmapArray,
-                                                   const internal::ImageData& baseImage,
-                                                   int numLevels, ImageSource* source,
-                                                   bool sourceSRGB, hipError_t& error) {
-    internal::ImageData ownedCurrent;
-    const internal::ImageData* current = &baseImage;
+// Reads the levels 1 to numLevels - 1 of the image source and copies them to the device. The
+// caller copied level 0. Each level comes from the image source: the loader builds none, so
+// numLevels is not more than the number of levels of the source.
+// Returns false with a HIP error in `error` for a HIP call that failed. Returns false with no HIP
+// error for a read that failed: the image source failed the level, or the level has a size or a
+// channel type that does not go with level 0. `failure` then has the text of an exception of the
+// image source, when one came.
+bool DemandTextureLoaderImpl::uploadSourceMipLevels(hipMipmappedArray_t mipmapArray,
+                                                      const internal::ImageData& baseImage,
+                                                      int numLevels, ImageSource& source,
+                                                      bool sourceSRGB, hipError_t& error,
+                                                      std::string& failure) {
+    unsigned int previousWidth = baseImage.width;
+    unsigned int previousHeight = baseImage.height;
     for (int level = 1; level < numLevels; ++level) {
         internal::ImageData next;
-        if (source && static_cast<unsigned int>(level) < source->getInfo().numMipLevels) {
-            if (!internal::readImageSource(*source, next, level))
-                return false;
-            if (sourceSRGB)
-                internal::linearizeFloatSRGB(next);
-            if (next.width != std::max(1u, current->width / 2) ||
-                next.height != std::max(1u, current->height / 2) ||
-                next.isFloat() != baseImage.isFloat())
-                return false;
-        } else {
-            next = internal::downsampleImage(*current, sourceSRGB);
-        }
+        hipCalls_.registrationCheckpoint(HipOperation::LoadAllocation);
+        if (!internal::readImageSource(source, next, level, &failure))
+            return false;
+        if (sourceSRGB)
+            internal::linearizeFloatSRGB(next);
+        if (next.width != std::max(1u, previousWidth / 2) ||
+            next.height != std::max(1u, previousHeight / 2) ||
+            next.isFloat() != baseImage.isFloat())
+            return false;
         hipArray_t levelArray;
-        error = hipGetMipmappedArrayLevel(&levelArray, mipmapArray, level);
+        error = hipCalls_.call(HipOperation::MipLevel, [&] {
+            return hipGetMipmappedArrayLevel(&levelArray, mipmapArray, level);
+        });
         if (error != hipSuccess)
             return false;
         error = hipCalls_.call(HipOperation::Upload, [&] {
@@ -1268,8 +1480,8 @@ bool DemandTextureLoader::Impl::generateMipLevels(hipMipmappedArray_t mipmapArra
         });
         if (error != hipSuccess)
             return false;
-        ownedCurrent = std::move(next);
-        current = &ownedCurrent;
+        previousWidth = next.width;
+        previousHeight = next.height;
     }
     return true;
 }
@@ -1278,18 +1490,9 @@ bool DemandTextureLoader::Impl::generateMipLevels(hipMipmappedArray_t mipmapArra
 // Texture Unloading & Eviction
 // -----------------------------------------------------------------------------
 
-bool DemandTextureLoader::Impl::cleanupTextureResources(TextureMetadata& info) {
-    if (info.texObj) {
-        const hipError_t err = hipCalls_.call(HipOperation::DestroySampler, [&] {
-            return hipDestroyTextureObject(info.texObj);
-        });
-        if (err != hipSuccess) {
-            info.cleanupHipError = err;
-            return false;
-        }
-        info.texObj = 0;
-    }
-
+// Frees the array of an image. The caller destroyed each texture object of it before. Returns
+// false when a HIP call failed: the handle that is left stays in the image record.
+bool DemandTextureLoaderImpl::freePixelMemory(ImageRecord& info) {
     if (info.mipmapArray) {
         const hipError_t err = hipCalls_.call(HipOperation::FreeMipmapped, [&] {
             return hipFreeMipmappedArray(info.mipmapArray);
@@ -1314,168 +1517,253 @@ bool DemandTextureLoader::Impl::cleanupTextureResources(TextureMetadata& info) {
     return true;
 }
 
-void DemandTextureLoader::Impl::destroyTexture(uint32_t texId) {
-    TextureMetadata& info = textures_[texId];
-    if (!info.resident.load(std::memory_order_acquire) && !info.texObj && !info.array && !info.mipmapArray)
-        return;
-    info.resident.store(false, std::memory_order_release);
-    info.hasMipmaps = false;
-    info.numMipLevels = 0;
+// Frees the device memory of an image and makes each id of it not resident, under the lock of the
+// loader. The texture objects go before the array. Returns false when a HIP call of the cleanup
+// failed: what is left stays in the records, with the bytes of the image in the total, and the
+// next unload or load frees it. The function logs that failure, when report is true. A caller that
+// passes false reports the failure with its own error.
+bool DemandTextureLoaderImpl::freeImage(ImageRecord& info, bool report) {
+    bool anything = info.loaded || info.array || info.mipmapArray;
+    for (uint32_t texId : info.ids)
+        anything |= textures_[texId].resident.load(std::memory_order_acquire) || textures_[texId].texObj;
+    if (!anything)
+        return true;
 
-    h_textures_[texId] = 0;
-    h_samplers_[texId] = TextureSampler{};
-    uint32_t wordIdx = texId / 32;
-    uint32_t bitIdx = texId % 32;
-    h_residentFlags_[wordIdx] &= ~(1u << bitIdx);
+    for (uint32_t texId : info.ids) {
+        TextureMetadata& texture = textures_[texId];
+        if (!texture.resident.load(std::memory_order_acquire) && !texture.texObj)
+            continue;
+        texture.resident.store(false, std::memory_order_release);
+        h_textures_[texId] = 0;
+        h_samplers_[texId] = TextureSampler{};
+        uint32_t wordIdx = texId / 32;
+        uint32_t bitIdx = texId % 32;
+        h_residentFlags_[wordIdx] &= ~(1u << bitIdx);
+        markTextureDirtyLocked(texId);
+        markResidentWordDirtyLocked(wordIdx);
+    }
 
-    markTextureDirtyLocked(texId);
-    markResidentWordDirtyLocked(wordIdx);
-    if (!cleanupTextureResources(info)) {
-        lastError_ = LoaderError::HipError;
-        return;
+    bool cleaned = true;
+    for (uint32_t texId : info.ids) {
+        TextureMetadata& texture = textures_[texId];
+        if (!texture.texObj)
+            continue;
+        const hipError_t err = hipCalls_.call(HipOperation::DestroySampler, [&] {
+            return hipDestroyTextureObject(texture.texObj);
+        });
+        if (err != hipSuccess) {
+            texture.cleanupHipError = err;
+            if (cleaned)
+                info.cleanupHipError = err;
+            cleaned = false;
+            continue;
+        }
+        texture.texObj = 0;
+    }
+    // An object that HIP did not destroy refers to the array: the array stays then.
+    cleaned = cleaned && freePixelMemory(info);
+    if (!cleaned) {
+        if (report)
+            logMessage(LogLevel::Error, "destroyTexture: texture %u keeps device memory, the cleanup failed: %s (%d)",
+                       info.ids.empty() ? InvalidTextureId : info.ids.front(),
+                       hipGetErrorString(info.cleanupHipError), static_cast<int>(info.cleanupHipError));
+        return false;
     }
 
     logMessage(LogLevel::Debug, "destroyTexture: evicted texId=%u freed=%.2f MB",
-               texId, static_cast<double>(info.memoryUsage) / (1024.0 * 1024.0));
+               info.ids.empty() ? InvalidTextureId : info.ids.front(),
+               static_cast<double>(info.memoryUsage) / (1024.0 * 1024.0));
     totalMemoryUsage_ -= info.memoryUsage;
     info.memoryUsage = 0;
+    info.loaded = false;
+    info.hasMipmaps = false;
+    info.numMipLevels = 0;
+    info.readFailure.clear();
+    return true;
 }
 
-void DemandTextureLoader::Impl::evictIfNeeded(size_t requiredMemory) {
-    if (options_.maxTextureMemory == 0) {
+// Frees images until the total and the memory that the pass needs fit the budget. A victim is an
+// image, and not an id: the eviction takes the pixels of each id of the image.
+// An image that a request of this pass names is no victim: the pass uses its pixels. A request for
+// a new id of a resident image needs the pixels that are there.
+void DemandTextureLoaderImpl::evictIfNeeded(size_t requiredMemory,
+                                            const std::unordered_map<ImageRecord*, size_t>& namedByThePass) {
+    if (options_.maxTextureBytes == 0) {
         return;
     }
 
-    if (requiredMemory <= options_.maxTextureMemory &&
-        totalMemoryUsage_ <= options_.maxTextureMemory - requiredMemory) {
+    if (requiredMemory <= options_.maxTextureBytes &&
+        totalMemoryUsage_ <= options_.maxTextureBytes - requiredMemory) {
         return;
     }
 
     logMessage(LogLevel::Debug, "evictIfNeeded: current=%.2f MB required=%.2f MB budget=%.2f MB",
                static_cast<double>(totalMemoryUsage_) / (1024.0 * 1024.0),
                static_cast<double>(requiredMemory) / (1024.0 * 1024.0),
-               static_cast<double>(options_.maxTextureMemory) / (1024.0 * 1024.0));
+               static_cast<double>(options_.maxTextureBytes) / (1024.0 * 1024.0));
 
     // Build eviction candidate list with priority and age information
-    // Tuple: (priority, lastUsedFrame, textureId)
+    // Tuple: (priority, lastUsedFrame, the first id of the image, the image)
     // Lower priority value = evicted first, then by oldest last-used frame
-    std::vector<std::tuple<int, uint32_t, uint32_t>> evictionList;
-    for (uint32_t i = 0; i < nextTextureId_; ++i) {
-        const auto& tex = textures_[i];
-        if (!tex.resident.load(std::memory_order_relaxed)) {
+    std::vector<std::tuple<int, uint32_t, uint32_t, ImageRecord*>> evictionList;
+    for (const auto& image : images_) {
+        // An image that a thread works on now is no victim, and an image that this pass names.
+        if (!image->loaded || image->ids.empty() || image->loading.load(std::memory_order_acquire) ||
+            namedByThePass.count(image.get()) != 0) {
             continue;
         }
-        
-        // Skip textures marked as KeepResident
-        if (tex.desc.evictionPriority == EvictionPriority::KeepResident) {
+        // The priority of an image is the strongest priority of its ids: KeepResident, then High,
+        // then Normal, then Low. Score: Low 0, Normal 1, High 2 -> the lowest score is evicted first.
+        bool resident = false;
+        bool keepResident = false;
+        int priorityScore = 0;
+        for (uint32_t texId : image->ids) {
+            const auto& tex = textures_[texId];
+            resident |= tex.resident.load(std::memory_order_relaxed);
+            switch (tex.evictionPriority) {
+                case EvictionPriority::KeepResident: keepResident = true; break;
+                case EvictionPriority::Low:          break;
+                case EvictionPriority::High:         priorityScore = std::max(priorityScore, 2); break;
+                case EvictionPriority::Normal:
+                default:                             priorityScore = std::max(priorityScore, 1); break;
+            }
+        }
+        // An image with no resident id holds what a cleanup did not free. The next unload or
+        // load frees it, and not the eviction.
+        if (!resident) {
             continue;
         }
-        
-        // Thrashing prevention: don't evict textures that were just loaded
-        uint32_t framesResident = currentFrame_ - tex.loadedFrame;
-        if (framesResident < options_.minResidentFrames) {
+
+        // Skip images with an id that is marked as KeepResident
+        if (keepResident) {
+            continue;
+        }
+
+        // Thrashing prevention: don't evict images that were just loaded
+        uint32_t framesResident = currentFrame_ - image->loadedFrame;
+        if (framesResident < options_.hardware.minResidentFrames) {
             logMessage(LogLevel::Debug, "evictIfNeeded: skipping texture %u (only %u frames resident)",
-                       i, framesResident);
+                       image->ids.front(), framesResident);
             continue;
         }
-        
-        // Priority scoring: Low=1, Normal=0, High=2 -> invert so Low evicted first
-        // Map: Low(1)->0, Normal(0)->1, High(2)->2 (High never evicted before others)
-        int priorityScore;
-        switch (tex.desc.evictionPriority) {
-            case EvictionPriority::Low:    priorityScore = 0; break;  // Evict first
-            case EvictionPriority::Normal: priorityScore = 1; break;  // Evict second
-            case EvictionPriority::High:   priorityScore = 2; break;  // Evict last
-            default:                       priorityScore = 1; break;
-        }
-        
-        evictionList.push_back({priorityScore, tex.lastUsedFrame, i});
+
+        evictionList.push_back({priorityScore, image->lastUsedFrame, image->ids.front(), image.get()});
     }
 
     // Sort by priority first, then by age (oldest first within same priority)
     std::sort(evictionList.begin(), evictionList.end());
 
-    size_t targetMemory = requiredMemory < options_.maxTextureMemory ?
-                            options_.maxTextureMemory - requiredMemory : 0;
-    for (const auto& [priority, frame, texId] : evictionList) {
+    size_t targetMemory = requiredMemory < options_.maxTextureBytes ?
+                            options_.maxTextureBytes - requiredMemory : 0;
+    for (const auto& [priority, frame, texId, image] : evictionList) {
         if (totalMemoryUsage_ <= targetMemory) {
             break;
         }
         logMessage(LogLevel::Debug, "evictIfNeeded: evicting texture %u (priority=%d, lastUsed=%u)",
                    texId, priority, frame);
-        destroyTexture(texId);
+        // The eviction is a part of the request pass, on the thread of its caller. A HIP error of
+        // it throws, as each HIP error of the pass on that thread. No id of the image is then
+        // resident, and the records keep the device memory that the cleanup did not free.
+        if (!freeImage(*image, false)) {
+            const std::string where = "the eviction of texture " + std::to_string(texId);
+            throw std::runtime_error(hipFailureText(where.c_str(), "the cleanup", image->cleanupHipError));
+        }
     }
 }
 
-void DemandTextureLoader::Impl::unloadTexture(uint32_t texId) {
+void DemandTextureLoaderImpl::unloadTexture(uint32_t texId) {
+    // An aborted loader frees nothing and makes no HIP call. The read comes before the lock, as in
+    // launchPrepare().
+    if (aborted_.load(std::memory_order_acquire))
+        return;
     std::lock_guard<std::mutex> lock(mutex_);
     if (texId >= nextTextureId_) {
-        lastError_ = LoaderError::InvalidTextureId;
-        logMessage(LogLevel::Error, "unloadTexture: invalid texture ID %u", texId);
+        // No texture has this id. The call does nothing and makes no HIP call. The loader logs
+        // the first such id, as the VMM loader does.
+        if (!unknownUnloadIdReported_)
+            logMessage(LogLevel::Error, "unloadTexture: no texture has the id %u", texId);
+        unknownUnloadIdReported_ = true;
         return;
     }
-    destroyTexture(texId);
+    unloadImageLocked(*textures_[texId].image);
 }
 
-void DemandTextureLoader::Impl::unloadAll() {
+// The unload of an image, under the lock of the loader. While a thread works on the image in a
+// request pass, the call frees nothing and makes no HIP call: that thread does the unload at the
+// end of its work, under this lock. In each other case the call frees the image now.
+// The two orders of an unload and a work on the image: the claim is set before the unload reads
+// it, and the unload waits for the end of the work. Or the unload reads a free claim and frees:
+// a thread that claims after that waits for this lock at its first step, and then finds no pixel
+// memory. In no order two threads use one handle.
+void DemandTextureLoaderImpl::unloadImageLocked(ImageRecord& image) {
+    if (image.loading.load(std::memory_order_acquire)) {
+        image.unloadPending = true;
+        return;
+    }
+    freeImage(image);
+}
+
+void DemandTextureLoaderImpl::unloadAll() {
+    // An aborted loader frees nothing and makes no HIP call.
+    if (aborted_.load(std::memory_order_acquire))
+        return;
     std::lock_guard<std::mutex> lock(mutex_);
-    for (uint32_t i = 0; i < nextTextureId_; ++i) {
-        destroyTexture(i);
+    for (const auto& image : images_) {
+        unloadImageLocked(*image);
     }
 }
-
 // -----------------------------------------------------------------------------
 // Statistics & Configuration
 // -----------------------------------------------------------------------------
 
-size_t DemandTextureLoader::Impl::getResidentTextureCount() const {
-    std::lock_guard<std::mutex> lock(mutex_);
-    size_t count = 0;
-    for (uint32_t i = 0; i < nextTextureId_; ++i) {
-        if (textures_[i].resident.load(std::memory_order_relaxed)) count++;
+// The counters of the loader. The function reads host state only: it makes no HIP call.
+// The fields of the VMM backend stay 0 and false. numFailedOpens stays 0: createTexture() opens the
+// image of an image source and throws. numFailedReads is the number of the loads whose read of the
+// image failed: 1 for each such load, also when a HIP error of the texture of zeros came after it.
+Statistics DemandTextureLoaderImpl::getStatistics() const {
+    Statistics stats{};
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        stats.numTextures = nextTextureId_;
+        // The images that the ids come from: the image source objects, the file names, and the
+        // images of pixels in memory. Two ids of one of them count 1.
+        stats.numImageSources = sources_.size() + files_.size() + memoryImages_;
+        for (uint32_t i = 0; i < nextTextureId_; ++i) {
+            if (textures_[i].resident.load(std::memory_order_relaxed)) stats.numResidentTextures++;
+        }
+        stats.residentTextureBytes = totalMemoryUsage_;
     }
-    return count;
+    stats.numFailedReads = failedReads_.load(std::memory_order_acquire);
+    stats.numFailedRequests = failedRequests_.load(std::memory_order_acquire);
+    stats.numRequests = lastRequestCount_.load(std::memory_order_acquire);
+    stats.requestOverflow = lastRequestOverflow_.load(std::memory_order_acquire);
+    return stats;
 }
 
-size_t DemandTextureLoader::Impl::getTotalTextureMemory() const {
-    std::lock_guard<std::mutex> lock(mutex_);
-    return totalMemoryUsage_;
-}
-
-size_t DemandTextureLoader::Impl::getRequestCount() const {
-    return lastRequestCount_.load(std::memory_order_acquire);
-}
-
-bool DemandTextureLoader::Impl::hadRequestOverflow() const {
-    return lastRequestOverflow_.load(std::memory_order_acquire);
-}
-
-LoaderError DemandTextureLoader::Impl::getLastError() const {
-    return lastError_.load(std::memory_order_relaxed);
-}
-
-void DemandTextureLoader::Impl::enableEviction(bool enable) {
+void DemandTextureLoaderImpl::enableEviction(bool enable) {
     std::lock_guard<std::mutex> lock(mutex_);
     options_.enableEviction = enable;
 }
 
-void DemandTextureLoader::Impl::setMaxTextureMemory(size_t bytes) {
+void DemandTextureLoaderImpl::setMaxTextureMemory(size_t bytes) {
     std::lock_guard<std::mutex> lock(mutex_);
-    options_.maxTextureMemory = bytes;
+    options_.maxTextureBytes = bytes;
 }
 
-size_t DemandTextureLoader::Impl::getMaxTextureMemory() const {
+size_t DemandTextureLoaderImpl::getMaxTextureMemory() const {
     std::lock_guard<std::mutex> lock(mutex_);
-    return options_.maxTextureMemory;
+    return options_.maxTextureBytes;
 }
 
-void DemandTextureLoader::Impl::updateEvictionPriority(uint32_t texId, EvictionPriority priority) {
+void DemandTextureLoaderImpl::updateEvictionPriority(uint32_t texId, EvictionPriority priority) {
     std::lock_guard<std::mutex> lock(mutex_);
     if (texId < nextTextureId_) {
-        textures_[texId].desc.evictionPriority = priority;
+        textures_[texId].evictionPriority = priority;
     } else {
-        lastError_ = LoaderError::InvalidTextureId;
-        logMessage(LogLevel::Error, "updateEvictionPriority: invalid texture ID %u", texId);
+        // The rule of unloadTexture() for an id that no texture has.
+        if (!unknownPriorityIdReported_)
+            logMessage(LogLevel::Error, "updateEvictionPriority: no texture has the id %u", texId);
+        unknownPriorityIdReported_ = true;
     }
 }
 
@@ -1483,46 +1771,26 @@ void DemandTextureLoader::Impl::updateEvictionPriority(uint32_t texId, EvictionP
 // Abort
 // -----------------------------------------------------------------------------
 
-void DemandTextureLoader::Impl::abort() {
-    // Set aborted flag first to prevent new operations from starting
-    aborted_.store(true, std::memory_order_seq_cst);
-    
-    logMessage(LogLevel::Info, "abort: halting all operations");
-    
-    // Wait for all in-flight async operations to complete
-    {
-        std::unique_lock<std::mutex> lock(asyncMutex_);
-        asyncCv_.wait(lock, [&] { return inFlightAsync_.load(std::memory_order_acquire) == 0; });
-    }
-    
-    // Stop thread pool from accepting new work and wait for current tasks
-    if (threadPool_) {
-        threadPool_.reset();
-    }
-    
-    // Release pinned memory pool (frees all pooled pinned buffers)
-    if (pinnedMemoryPool_) {
-        pinnedMemoryPool_.reset();
-    }
-    
-    // Release HIP event pool (destroys all pooled events)
-    if (hipEventPool_) {
-        hipEventPool_.reset();
-    }
-    
-    // Unload all textures to free GPU resources
-    {
-        std::lock_guard<std::mutex> lock(mutex_);
-        for (uint32_t i = 0; i < nextTextureId_; ++i) {
-            destroyTexture(i);
-        }
-    }
-    
-    logMessage(LogLevel::Info, "abort: completed gracefully");
+// abort() is for a GPU that can keep a HIP call for ever. So it sets the abort flag, and it does no
+// more:
+//  - It makes no HIP call and frees nothing. A free is a HIP call.
+//  - It takes no lock of the loader. A thread holds mutex_ during HIP calls: in launchPrepare(), in
+//    an eviction of processRequests(), in unloadTexture() and unloadAll(), and in the test of the
+//    mip support of a load. abort() must not wait for such a thread.
+//  - It does not stop the thread pool. A thread of the pool can be inside a HIP call, and a join
+//    waits for it. The threads stay. A load that waits in the queue of the pool finds the flag at
+//    its start and does nothing.
+//  - It completes no ticket: the loader has none in work. The ticket of a pass is complete when
+//    processRequests() returns. Each ticket shares the flag, and it records nothing after abort().
+void DemandTextureLoaderImpl::abort() {
+    if (aborted_.exchange(true, std::memory_order_seq_cst))
+        return;
+    logMessage(LogLevel::Warn, "hardware loader: aborted");
 }
 
-bool DemandTextureLoader::Impl::isAborted() const {
+bool DemandTextureLoaderImpl::isAborted() const {
     return aborted_.load(std::memory_order_acquire);
 }
 
+} // namespace hardware
 } // namespace hip_demand
