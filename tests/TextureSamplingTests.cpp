@@ -1128,6 +1128,34 @@ SamplingInput lookupInput(uint32_t id, SamplingPath path) {
 // Values in the request list that no kernel writes. A request changes the first of them.
 constexpr std::array<uint32_t, 8> RequestCanary{17, 18, 19, 20, 21, 22, 23, 24};
 
+// A launch puts each id that it asks for once in the request list, whatever the number of waves that ask for
+// it, and the next launch puts it there again. With one entry for each wave, the waves of a texture that many
+// pixels sample can fill the list before the other textures of the launch have one.
+TEST_F(TextureSamplingTest, EachTextureTakesOneRequestPerLaunch) {
+    const uint32_t many = loader_->createTexture(std::make_shared<TypedImageSource>(makeAuthoredMipSource(false)),
+                                                 TextureDescriptor{});
+    const uint32_t one = loader_->createTexture(std::make_shared<TypedImageSource>(makeAuthoredMipSource(false)),
+                                                TextureDescriptor{});
+    ASSERT_NE(many, InvalidTextureId);
+    ASSERT_NE(one, InvalidTextureId);
+    std::vector<SamplingInput> inputs(TextureSamplingHarness::MaxSamples - 1, lookupInput(many, SamplingPath::Implicit));
+    inputs.push_back(lookupInput(one, SamplingPath::Implicit));
+
+    DeviceContextBlock block;
+    std::vector<SamplingResult> results;
+    for (int launch = 0; launch < 2; ++launch) {
+        SCOPED_TRACE(testing::Message() << "launch=" << launch);
+        loader_->launchPrepare(nullptr, block);
+        ASSERT_EQ(hipDeviceSynchronize(), hipSuccess);
+        ASSERT_EQ(harness_.sample(block, inputs, results), hipSuccess);
+        const DeviceContext& context = hip_demand::deviceContext(block);
+        ASSERT_EQ(readRequestCount(context), 2u);
+        std::array<uint32_t, 2> requests{};
+        ASSERT_EQ(hipMemcpy(requests.data(), context.requests, sizeof(requests), hipMemcpyDeviceToHost), hipSuccess);
+        EXPECT_EQ(std::set<uint32_t>(requests.begin(), requests.end()), (std::set<uint32_t>{many, one}));
+    }
+}
+
 void writeRequestCanary(const DeviceContext& context) {
     ASSERT_EQ(hipMemcpy(context.requests, RequestCanary.data(), sizeof(RequestCanary), hipMemcpyHostToDevice),
               hipSuccess);

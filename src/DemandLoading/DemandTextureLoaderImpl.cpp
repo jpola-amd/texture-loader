@@ -166,6 +166,9 @@ void DemandTextureLoaderImpl::initialize() {
     check(hipCalls_.call(HipOperation::DeviceAllocation, [&] {
         return hipMalloc(&deviceContext_.residentFlags, flagWords * sizeof(uint32_t));
     }), "hipMalloc(residentFlags)");
+    check(hipCalls_.call(HipOperation::DeviceAllocation, [&] {
+        return hipMalloc(&deviceContext_.requestedFlags, flagWords * sizeof(uint32_t));
+    }), "hipMalloc(requestedFlags)");
 
     check(hipCalls_.call(HipOperation::DeviceAllocation, [&] {
         return hipMalloc(&d_requestStats_, sizeof(RequestStats));
@@ -176,6 +179,9 @@ void DemandTextureLoaderImpl::initialize() {
     check(hipCalls_.call(HipOperation::Initialize, [&] {
         return hipMemset(deviceContext_.residentFlags, 0, flagWords * sizeof(uint32_t));
     }), "hipMemset(residentFlags)");
+    check(hipCalls_.call(HipOperation::Initialize, [&] {
+        return hipMemset(deviceContext_.requestedFlags, 0, flagWords * sizeof(uint32_t));
+    }), "hipMemset(requestedFlags)");
     check(hipCalls_.call(HipOperation::Initialize, [&] {
         return hipMemset(deviceContext_.textures, 0, options_.maxTextures * sizeof(TextureObject));
     }), "hipMemset(textures)");
@@ -282,6 +288,7 @@ void DemandTextureLoaderImpl::releaseResources() noexcept {
     freeDevice(deviceContext_.textures, "hipFree(textures)");
     freeDevice(deviceContext_.samplers, "hipFree(samplers)");
     freeDevice(deviceContext_.requests, "hipFree(requests)");
+    freeDevice(deviceContext_.requestedFlags, "hipFree(requestedFlags)");
     freeDevice(d_requestStats_, "hipFree(requestStats)");
     deviceContext_ = DeviceContext{};
     d_requestStats_ = nullptr;
@@ -637,6 +644,9 @@ void DemandTextureLoaderImpl::queueLaunchUploads(hipStream_t stream) {
     check(hipCalls_.call(HipOperation::PrepareLaunch, [&] {
         return hipMemsetAsync(d_requestStats_, 0, sizeof(RequestStats), stream);
     }), "hipMemsetAsync(requestStats)");
+    check(hipCalls_.call(HipOperation::PrepareLaunch, [&] {
+        return hipMemsetAsync(deviceContext_.requestedFlags, 0, flagWordCount_ * sizeof(uint32_t), stream);
+    }), "hipMemsetAsync(requestedFlags)");
 
     currentFrame_++;
     logMessage(LogLevel::Debug, "launchPrepare: frame=%u", currentFrame_);

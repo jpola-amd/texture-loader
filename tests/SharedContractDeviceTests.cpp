@@ -178,7 +178,7 @@ TEST_F(SharedContractDevice, RequiredMipPolicyRejectsUndeclaredBaseOnlyFallback)
 
 TEST_F(SharedContractDevice, LegacyEntryPointAndTextureZeroAreUnchanged) {
     static_assert(sizeof(hip_demand::TextureDescriptor) == 24);
-    static_assert(sizeof(hip_demand::DeviceContext) == 56);
+    static_assert(sizeof(hip_demand::DeviceContext) == 64);
     static_assert(offsetof(hip_demand::DeviceContext, maxTextures) == 40);
     static_assert(offsetof(hip_demand::DeviceContext, samplers) == 48);
     static_assert(offsetof(hip_demand::TextureDescriptor, maxAnisotropy) == 20);

@@ -26,7 +26,7 @@ constexpr uint32_t DeviceContextBlockLayoutVersion = 1;
 /// has a static_assert that its context has this size: DeviceContext.h and VmmDeviceContext.h.
 constexpr uint32_t contextBytesOf( Backend backend ) noexcept
 {
-    return backend == Backend::HardwareTextures ? 56u : ( backend == Backend::Vmm ? 184u : 0u );
+    return backend == Backend::HardwareTextures ? 64u : ( backend == Backend::Vmm ? 184u : 0u );
 }
 
 /// The device context of one loader for one launch: a header of 16 bytes, then the typed context of the backend.
