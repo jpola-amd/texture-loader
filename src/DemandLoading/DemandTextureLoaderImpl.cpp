@@ -78,9 +78,9 @@ TextureSampler makeSampler(const TextureMetadata& info, const ImageRecord& image
     sampler.desc.wrapMode0 = static_cast<unsigned int>(info.desc.addressMode[0]);
     sampler.desc.wrapMode1 = static_cast<unsigned int>(info.desc.addressMode[1]);
     sampler.desc.mipmapFilterMode = info.desc.mipmapFilterMode == hipFilterModeLinear ? 1u : 0u;
-    // The value of the descriptor, 1 to 16: createTexture() refused another value. The texture
-    // object has no anisotropic filter, and no lookup of TextureSampling.h reads this field: a
-    // client reads it, and gives it to tex2DGradLinearMip().
+    // The value of the descriptor, clamped to 1 to 16 by createTexture(). The texture object has
+    // the same value. No lookup of TextureSampling.h reads this field: a client can read it, and
+    // give it to tex2DGradLinearMip().
     sampler.desc.maxAnisotropy = info.desc.maxAnisotropy;
     sampler.width = image.objectWidth;
     sampler.height = image.objectHeight;
@@ -335,8 +335,8 @@ void DemandTextureLoaderImpl::markResidentWordDirtyLocked(uint32_t wordIdx) {
 // Each call returns a new id. The ids of one file name with one sRGB value share one image
 // record, for each format: the format of a file is not known at each registration, so an id with
 // sRGB and an id without it have pixels of their own, also for an 8-bit file.
-uint32_t DemandTextureLoaderImpl::createTexture(const std::string& filename, const TextureDescriptor& desc) {
-    internal::requireValidDescriptor(desc, "createTexture");
+uint32_t DemandTextureLoaderImpl::createTexture(const std::string& filename, const TextureDescriptor& requested) {
+    const TextureDescriptor desc = internal::checkedDescriptor(requested, "createTexture");
     std::lock_guard<std::mutex> lock(mutex_);
     if (filename.empty() || filename.find('\0') != std::string::npos)
         throw std::invalid_argument("hip_demand: createTexture: the file name is empty or has a NUL character");
@@ -410,8 +410,9 @@ std::unique_ptr<ImageRecord> DemandTextureLoaderImpl::makeFileImage(const std::s
 // is the same ImageSource object: the call finds it by its address. The loader keeps each
 // registered source until the loader is destroyed, so no other object can get that address.
 // getHash() has no part, and the loader does not call it.
-uint32_t DemandTextureLoaderImpl::createTexture(std::shared_ptr<ImageSource> imageSource, const TextureDescriptor& desc) {
-    internal::requireValidDescriptor(desc, "createTexture");
+uint32_t DemandTextureLoaderImpl::createTexture(std::shared_ptr<ImageSource> imageSource,
+                                                    const TextureDescriptor& requested) {
+    const TextureDescriptor desc = internal::checkedDescriptor(requested, "createTexture");
     std::lock_guard<std::mutex> lock(mutex_);
     if (!imageSource)
         throw std::invalid_argument("hip_demand: createTexture: no image source");
@@ -477,8 +478,8 @@ uint32_t DemandTextureLoaderImpl::createTexture(std::shared_ptr<ImageSource> ima
     return registerTexture(*record, desc, registration);
 }
 uint32_t DemandTextureLoaderImpl::createTextureFromMemory(const void* data, int width, int height,
-                                                             int channels, const TextureDescriptor& desc) {
-    internal::requireValidDescriptor(desc, "createTextureFromMemory");
+                                                             int channels, const TextureDescriptor& requested) {
+    const TextureDescriptor desc = internal::checkedDescriptor(requested, "createTextureFromMemory");
     std::lock_guard<std::mutex> lock(mutex_);
 
     if (!data || width <= 0 || height <= 0 || channels <= 0 || channels > 4)
@@ -1073,7 +1074,8 @@ size_t DemandTextureLoaderImpl::loadImage(ImageRecord& info, const std::vector<u
 
 // Makes the texture object of each id of the list on the pixel memory of the image, with no lock:
 // the caller holds the claim of the image. The address modes, the filter, the kind of the
-// coordinates and the mip filter are those of the descriptor of the id. The sRGB flag is that of
+// coordinates, the anisotropy and the mip filter are those of the descriptor of the id. A HIP
+// runtime with no texture anisotropy gives hipErrorNotSupported. The sRGB flag is that of
 // the descriptor for 8-bit texels, and 0 for float texels. The read mode and the mip level clamp
 // come from the pixel memory. Each item gets its object, or the HIP error.
 void DemandTextureLoaderImpl::makeObjects(const ImageRecord& info, std::vector<ObjectWork>& work) {
@@ -1093,6 +1095,7 @@ void DemandTextureLoaderImpl::makeObjects(const ImageRecord& info, std::vector<O
         texDesc.readMode = info.floatPixels ? hipReadModeElementType : hipReadModeNormalizedFloat;
         texDesc.normalizedCoords = item.desc.normalizedCoords ? 1 : 0;
         texDesc.sRGB = item.desc.sRGB && !info.floatPixels ? 1 : 0;
+        texDesc.maxAnisotropy = item.desc.maxAnisotropy;
         if (info.hasMipmaps) {
             texDesc.maxMipmapLevelClamp = info.numMipLevels - 1;
             texDesc.minMipmapLevelClamp = 0;

@@ -3,7 +3,7 @@
 **On-demand texture loading for AMD GPUs with HIP and ROCm.** The demand loading library of the NVIDIA OptiX Toolkit is the model for the design. One loader class, `hip_demand::DemandTextureLoader`, has two backends. The hardware backend holds whole textures in HIP texture objects. The VMM backend holds tiles of 64 KiB in virtual memory. A client selects the backend in the options of the loader. The build supports Visual Studio 2022 through the HIP Module API.
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
-[![ROCm](https://img.shields.io/badge/ROCm-6.4+-green.svg)](https://rocmdocs.amd.com/)
+[![HIP SDK](https://img.shields.io/badge/HIP%20SDK-10.3.0a20261124+-green.svg)](https://rocmdocs.amd.com/)
 [![C++17](https://img.shields.io/badge/C%2B%2B-17-orange.svg)](https://en.cppreference.com/w/cpp/17)
 
 ## Features
@@ -27,7 +27,7 @@
 **Using vcpkg (Recommended)**:
 ```powershell
 # Set your supported HIP SDK path. CMake downloads vcpkg and dependencies.
-$env:HIP_PATH = "C:\Program Files\AMD\ROCm\6.4"
+$env:HIP_PATH = "C:\path\to\hip-sdk" # 10.3.0a20261124 or newer
 $env:PATH = "$env:HIP_PATH\bin;$env:PATH"
 cmake -B build -S . -G "Visual Studio 17 2022" -A x64 `
       -DBUILD_EXAMPLES=ON -DUSE_OIIO=ON
@@ -48,7 +48,7 @@ must already be installed. Existing vcpkg installations can be selected using
 **Basic Build (without OpenImageIO)**:
 ```powershell
 # Set HIP_PATH
-$env:HIP_PATH = "C:\Program Files\AMD\ROCm\6.4"
+$env:HIP_PATH = "C:\path\to\hip-sdk" # 10.3.0a20261124 or newer
 
 # Build (library only)
 cmake -S . -B build -G "Visual Studio 17 2022" -A x64
@@ -423,15 +423,17 @@ struct TextureDescriptor
     hipTextureFilterMode  mipmapFilterMode = hipFilterModeLinear;
     bool                  normalizedCoords = true;
     bool                  sRGB             = false;
-    unsigned int          maxAnisotropy    = 1;
+    unsigned int          maxAnisotropy    = 16;
 };
 ```
 
 - Each backend obeys each field. The descriptor has no field that only one backend has.
 - The descriptor has no field for the mip levels. A texture has the mip levels of its image source, and no backend builds a level. See "Mip Levels".
 - `sRGB` says that the image is sRGB encoded. The sampler gives linear values. VMM backend: only for an image of `HIP_AD_FORMAT_UNSIGNED_INT8`.
-- `maxAnisotropy` is the most samples along the long axis of the footprint of a pixel, 1 to 16. 1 selects isotropic filtering.
-- A function that takes a descriptor examines it first. An address mode or a filter mode that HIP does not name, and a `maxAnisotropy` outside 1 to 16, give `std::invalid_argument`. The call registers nothing and uses no id.
+- `maxAnisotropy` is the most samples along the long axis of the footprint of a pixel, 1 to 16. 1 selects isotropic filtering. The default is 16, as in the OptiX Toolkit. The loader clamps another value: 0 gives 1, and a value above 16 gives 16.
+- Hardware backend: the texture object has `maxAnisotropy`, so `tex2DGrad()` filters anisotropically. With linear filtering and a ratio of 4 or more, the AMD driver sharpens the blend between mip levels, also for `tex2DLod()` at a fractional level.
+- Hardware backend: the HIP SDK must have texture anisotropy (10.3.0a20261124 or newer). With an older runtime, HIP returns `hipErrorNotSupported` and textures fail to load.
+- A function that takes a descriptor examines it first. An address mode or a filter mode that HIP does not name gives `std::invalid_argument`. The call registers nothing and uses no id.
 
 ### Statistics
 
@@ -534,7 +536,7 @@ if( sampler )
 - `pagingMapOrRequest()` returns the device address of the `TextureSampler` record, or it records a request and returns 0.
 - `getMipLevel()` is in the global namespace in `ShaderUtil/TextureUtil.h`, as in the OptiX Toolkit.
 - `DeviceContext::maxTextures` is the number of registered textures. It is not `Options::maxTextures`. An id at or above it is an id that no texture has.
-- The hardware texture object has no anisotropic filter. A client reads `desc.maxAnisotropy` of the sampler record and gives it to `tex2DGradLinearMip()`, which takes the anisotropic samples in software.
+- `tex2DGrad()` uses the anisotropic filter of the texture object. A client that wants a linear blend between mip levels reads `desc.maxAnisotropy` of the sampler record and gives it to `tex2DGradLinearMip()`, which takes the anisotropic samples in software.
 - The hardware backend stores whole textures. A resident sampler has each mip level resident, `mipTailFirstLevel` is 0, and `isSparseTexture` is 0.
 - The hardware backend does not publish base-color pages. There is no `getBaseColor`.
 

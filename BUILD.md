@@ -23,7 +23,7 @@ discovery are unchanged.
 
 ### All Platforms
 
-- **ROCm/HIP**: Version 6.0+ (tested with 6.4)
+- **ROCm/HIP**: an SDK with HIP texture anisotropy, 10.3.0a20261124 or newer. With an older runtime, HIP returns `hipErrorNotSupported` and textures fail to load
 - **CMake**: Version 3.21+
 - **Git** and internet access for the first dependency restore
 - **C++17 Compiler**:
@@ -84,7 +84,7 @@ the parent must select its toolchain before its own `project()` call.
 Configure once and build either configuration with matching dependencies:
 
 ```powershell
-$env:HIP_PATH = "C:\Program Files\AMD\ROCm\6.4" # Or your supported SDK
+$env:HIP_PATH = "C:\path\to\hip-sdk" # 10.3.0a20261124 or newer
 $env:PATH = "$env:HIP_PATH\bin;$env:PATH"
 cmake -B build\oiio -S . `
       -G "Visual Studio 17 2022" -A x64 `
@@ -122,7 +122,7 @@ For basic image format support (PNG, JPEG, BMP, TGA, HDR):
 
 ```powershell
 # 1. Set HIP_PATH
-$env:HIP_PATH = "C:\Program Files\AMD\ROCm\6.4"
+$env:HIP_PATH = "C:\path\to\hip-sdk"
 
 # 2. Configure (stb is restored automatically; OIIO is not downloaded)
 cmake -S . -B build -G "Visual Studio 17 2022" -A x64 -DBUILD_EXAMPLES=ON
@@ -566,7 +566,7 @@ required for normal test execution.
 **Solution**:
 ```powershell
 # Windows - set HIP_PATH
-$env:HIP_PATH = "C:\Program Files\AMD\ROCm\6.4"
+$env:HIP_PATH = "C:\path\to\hip-sdk"
 
 # Linux - check installation
 ls /opt/rocm

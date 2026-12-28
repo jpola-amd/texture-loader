@@ -206,7 +206,7 @@ class DemandTextureImpl : NonCopyble
 ///
 /// The descriptor (TextureDescriptor). The VMM sampler obeys each field:
 ///  - maxAnisotropy is the most samples that tex2DGrad takes along the long axis of the footprint of a pixel, like
-///    hipTextureDesc::maxAnisotropy.
+///    hipTextureDesc::maxAnisotropy. A value outside 1 to 16 is clamped.
 ///  - sRGB: the sampler decodes the first three channels of a texel to linear before it filters, like
 ///    hipTextureDesc::sRGB. A fourth channel is alpha and is not decoded. Only for images of
 ///    HIP_AD_FORMAT_UNSIGNED_INT8. The flag has no effect on another format: the image source must give linear

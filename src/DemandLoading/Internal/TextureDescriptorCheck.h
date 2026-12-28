@@ -6,22 +6,24 @@
 #include <hip/hip_runtime.h>
 #include <DemandLoading/DemandTextureLoader.h>
 
+#include <algorithm>
 #include <stdexcept>
 #include <string>
 
 namespace hip_demand {
 namespace internal {
 
+/// Returns the descriptor that the loader keeps: a copy with maxAnisotropy clamped to 1 to 16, as
+/// the device records of both loaders hold the value in 5 bits.
 /// Throws std::invalid_argument for a descriptor that is wrong:
 ///  - an address mode that HIP does not name: wrap, clamp, mirror and border are valid,
-///  - a filter mode or a mip filter mode that HIP does not name: point and linear are valid,
-///  - a maxAnisotropy outside 1 to 16. The loader does not clamp it.
+///  - a filter mode or a mip filter mode that HIP does not name: point and linear are valid.
 /// `function` is the name of the function of the loader, for the text of the exception.
 ///
 /// Each function of a loader that takes a descriptor calls this first: before it takes a lock, and
 /// before it reads another argument or changes a state. So a call that this function refuses
-/// registers nothing, uses no id, and makes no HIP call.
-inline void requireValidDescriptor( const TextureDescriptor& descriptor, const char* function )
+/// registers nothing, uses no id, and makes no HIP call. The caller then uses the copy only.
+inline TextureDescriptor checkedDescriptor( const TextureDescriptor& descriptor, const char* function )
 {
     const auto refuse = [function]( const char* field, long long value, const char* rule ) {
         throw std::invalid_argument( std::string( "hip_demand: " ) + function + ": TextureDescriptor::" + field + " is "
@@ -39,9 +41,9 @@ inline void requireValidDescriptor( const TextureDescriptor& descriptor, const c
     requireAddressMode( descriptor.addressMode[1], "addressMode[1]" );
     requireFilterMode( descriptor.filterMode, "filterMode" );
     requireFilterMode( descriptor.mipmapFilterMode, "mipmapFilterMode" );
-    // The device records of both loaders hold the value in 5 bits.
-    if( descriptor.maxAnisotropy < 1 || descriptor.maxAnisotropy > 16 )
-        refuse( "maxAnisotropy", static_cast<long long>( descriptor.maxAnisotropy ), "It must be 1 to 16" );
+    TextureDescriptor checked = descriptor;
+    checked.maxAnisotropy     = std::clamp( descriptor.maxAnisotropy, 1u, 16u );
+    return checked;
 }
 
 }  // namespace internal

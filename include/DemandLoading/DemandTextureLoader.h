@@ -141,8 +141,8 @@ struct Options
 /// loader builds a level. For an image with one level and a full chain, give the image in a
 /// MipMapImageSource (createMipMapImageSource() of ImageSource/MipMapImageSource.h).
 /// Each function that takes a descriptor examines it first. It throws std::invalid_argument for
-/// an address mode or a filter mode that HIP does not name, and for a maxAnisotropy outside 1 to
-/// 16. The call then registers nothing and uses no id.
+/// an address mode or a filter mode that HIP does not name. The call then registers nothing and
+/// uses no id.
 struct TextureDescriptor
 {
     hipTextureAddressMode addressMode[2]   = { hipAddressModeWrap, hipAddressModeWrap };
@@ -153,10 +153,12 @@ struct TextureDescriptor
     /// VMM: only for images of HIP_AD_FORMAT_UNSIGNED_INT8.
     bool sRGB = false;
     /// The most samples along the long axis of the footprint of a pixel, 1 to 16.
-    /// 1 selects isotropic filtering. Hardware textures: the loader stores the value in the
-    /// sampler record.
-    /// createTexture() refuses another value. It does not clamp it.
-    unsigned int maxAnisotropy = 1;
+    /// 1 selects isotropic filtering. The default is 16, as in the OptiX Toolkit. The loader
+    /// clamps another value: 0 gives 1, and a value above 16 gives 16.
+    /// Hardware textures: the texture object and the sampler record have the value. The HIP SDK
+    /// must have texture anisotropy (10.3.0a20261124 or newer): with an older runtime, a texture
+    /// does not load (hipErrorNotSupported).
+    unsigned int maxAnisotropy = 16;
 };
 
 inline bool operator==( const TextureDescriptor& a, const TextureDescriptor& b )
@@ -375,8 +377,9 @@ class DemandTextureLoader
     /// TextureDescriptor::sRGB and its ids without it have pixels of their own, also in
     /// unloadTexture() and in the budget, where the VMM backend lets them share.
     /// Throws std::invalid_argument for no image source and for a wrong descriptor. A wrong
-    /// descriptor has an address mode or a filter mode that HIP does not name, or a
-    /// maxAnisotropy outside 1 to 16. A call that throws registers nothing and uses no id.
+    /// descriptor has an address mode or a filter mode that HIP does not name. A maxAnisotropy
+    /// outside 1 to 16 is not wrong: the loader clamps it. A call that throws registers nothing
+    /// and uses no id.
     /// Throws std::runtime_error when Options::maxTextures textures exist.
     /// The loader keeps the image source until the loader is destroyed.
     /// After abort() the call still registers the image and returns its id, with no HIP call.
