@@ -431,7 +431,7 @@ struct TextureDescriptor
 - The descriptor has no field for the mip levels. A texture has the mip levels of its image source, and no backend builds a level. See "Mip Levels".
 - `sRGB` says that the image is sRGB encoded. The sampler gives linear values. VMM backend: only for an image of `HIP_AD_FORMAT_UNSIGNED_INT8`.
 - `maxAnisotropy` is the most samples along the long axis of the footprint of a pixel, 1 to 16. 1 selects isotropic filtering. The default is 16, as in the OptiX Toolkit. The loader clamps another value: 0 gives 1, and a value above 16 gives 16.
-- Hardware backend: the texture object has `maxAnisotropy`, so `tex2DGrad()` filters anisotropically. With linear filtering and a ratio of 4 or more, the AMD driver sharpens the blend between mip levels, also for `tex2DLod()` at a fractional level. With the default of 16 on gfx1201, levels 0.25 and 0.75 do not blend: they give the same result as the point mip filter.
+- Hardware backend: the texture object has `maxAnisotropy`, so `tex2DGrad()` filters anisotropically. With linear filtering, HIP sharpens the blend between mip levels, also for `tex2DLod()` at a fractional level. This occurs at each ratio, also at 1, and it is much stronger at 4 or more. With the default of 16 on gfx1201, levels 0.25 and 0.75 do not blend: they give the same result as the point mip filter. `tex2DGradLinearMip()` blends the levels linearly. These results are from HIP SDK 10.3.0a20261124 on Windows.
 - Hardware backend: the HIP SDK must have texture anisotropy (10.3.0a20261124 or newer). With an older runtime, HIP returns `hipErrorNotSupported` and textures fail to load.
 - A function that takes a descriptor examines it first. An address mode or a filter mode that HIP does not name gives `std::invalid_argument`. The call registers nothing and uses no id.
 
@@ -634,7 +634,7 @@ One class cannot hide each difference of the two backends. The table has the com
 | What a request is | One entry of the request list of a launch | One texture | One resource: a tile, a mip tail, the metadata of a texture or a cascade |
 | More requests than `Options::maxRequests` | The requests that have no room are lost. A later launch records them again | `Statistics::requestOverflow` is true, and the loader logs a line at the level `Warn` | The statistics give no sign |
 | An error on a thread of the loader | The log, one time for each texture, and `Statistics::numFailedRequests` | Only for a pass that loads two or more textures | For each request of a pass |
-| The blend between mip levels | A fractional level blends two mip levels | With linear filtering and `maxAnisotropy` 4 or more (the default is 16), the driver sharpens the blend, also for `tex2DLod()` at a fractional level. `maxAnisotropy = 1` or `tex2DGradLinearMip()` prevents this | `tex2DLod()` ignores `maxAnisotropy` |
+| The blend between mip levels | A fractional level blends two mip levels | With linear filtering, HIP sharpens the blend, also for `tex2DLod()` at a fractional level, much more with `maxAnisotropy` 4 or more (the default is 16). `tex2DGradLinearMip()` prevents this. `maxAnisotropy = 1` only decreases it | `tex2DLod()` ignores `maxAnisotropy` |
 | What the device needs | - | HIP texture objects and texture anisotropy | HIP virtual memory management |
 | The kernels of the loader | The client deploys no kernels file for the loader | The loader has no kernel of its own | The kernels are inside the DLL. No file goes beside it |
 

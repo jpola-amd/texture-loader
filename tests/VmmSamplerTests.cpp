@@ -550,6 +550,44 @@ class VmmSamplerTest : public VmmLoaderTest
         return download( launch );
     }
 
+    // A linear mip blend with the hardware filter within each level: two lookups on whole levels, blended on the
+    // host. A native texture object is no reference between two levels, because HIP makes it sharpen the blend. The
+    // gradients of a point scale with its level, so the kernel can take the lod or the gradients.
+    std::vector<SampleResult> sampleNativeLinearMip( hipFunction_t kernel, hipTextureObject_t texture, const std::vector<SamplePoint>& points, uint32_t numLevels )
+    {
+        const float              lastLevel = static_cast<float>( numLevels - 1 );
+        std::vector<SamplePoint> lower     = points;
+        std::vector<SamplePoint> upper     = points;
+        std::vector<float>       weights( points.size() );
+        const auto               moveTo = []( SamplePoint& point, float level ) {
+            const float scale = std::exp2( level - point.lod );
+            point.ddx         = { point.ddx.x * scale, point.ddx.y * scale };
+            point.ddy         = { point.ddy.x * scale, point.ddy.y * scale };
+            point.lod         = level;
+        };
+        for( size_t i = 0; i < points.size(); ++i )
+        {
+            const float lod   = std::clamp( points[i].lod, 0.0f, lastLevel );
+            const float level = std::floor( lod );
+            weights[i]        = lod - level;
+            moveTo( lower[i], level );
+            moveTo( upper[i], std::min( level + 1.0f, lastLevel ) );
+        }
+
+        std::vector<SampleResult>       results = sampleNative( kernel, texture, lower );
+        const std::vector<SampleResult> next    = sampleNative( kernel, texture, upper );
+        for( size_t i = 0; i < results.size(); ++i )
+        {
+            float4&       value = results[i].value;
+            const float4& other = next[i].value;
+            value.x += weights[i] * ( other.x - value.x );
+            value.y += weights[i] * ( other.y - value.y );
+            value.z += weights[i] * ( other.z - value.z );
+            value.w += weights[i] * ( other.w - value.w );
+        }
+        return results;
+    }
+
     // The cubic filter of the hardware-texture loader on a native texture with the content of the image.
     std::vector<SampleResult> sampleNativeCubic( hipTextureObject_t texture, const TestImage& image, uint32_t filterMode, const std::vector<SamplePoint>& points )
     {
@@ -888,7 +926,7 @@ TEST_F( VmmSamplerTest, Tex2DLodMatchesTheNativeTexture )
     uint32_t                        passes = 0;
     const std::vector<SampleResult> vmm    = sampleVmm( vmmLod_, texture, points, passes );
     EXPECT_LE( passes, 3u ) << "metadata, then the pages of every level";
-    const std::vector<SampleResult> expected = sampleNative( nativeLod_, native.get(), points );
+    const std::vector<SampleResult> expected = sampleNativeLinearMip( nativeLod_, native.get(), points, 11 );
     expectMatch( points, vmm, expected, filterTolerance );
 }
 
@@ -909,7 +947,7 @@ TEST_F( VmmSamplerTest, Tex2DGradMatchesTheNativeTexture )
     uint32_t                        passes = 0;
     const std::vector<SampleResult> vmm    = sampleVmm( vmmGrad_, texture, points, passes );
     EXPECT_LE( passes, 3u );
-    const std::vector<SampleResult> expected = sampleNative( nativeGrad_, native.get(), points );
+    const std::vector<SampleResult> expected = sampleNativeLinearMip( nativeGrad_, native.get(), points, 11 );
     expectMatch( points, vmm, expected, filterTolerance );
 }
 
