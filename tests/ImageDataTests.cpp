@@ -3,6 +3,7 @@
 #include <gtest/gtest.h>
 #include "ImageDataTestUtils.h"
 
+#include <DemandLoading/DemandTextureLoader.h>
 #include <DemandLoading/SrgbDecoding.h>
 
 #include <array>
@@ -364,6 +365,11 @@ TEST(ImageDataTest, AuthoredByteMipsRemainExactAndSeedMissingLevels) {
     source.failRead = false;
     ASSERT_TRUE(internal::readImageSource(source, image, 1));
     EXPECT_EQ(image.bytes, source.mipPixels[1]);
+}
+
+// The default of the OptiX Toolkit: a client that sets nothing gets the full anisotropy.
+TEST(TextureDescriptorDefaults, MaxAnisotropyIs16) {
+    EXPECT_EQ(TextureDescriptor{}.maxAnisotropy, 16u);
 }
 
 } // namespace
