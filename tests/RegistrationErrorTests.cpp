@@ -3936,6 +3936,8 @@ TEST_F(RegistrationErrors, TwoIdsOfOneImageTakeTheDeviceMemoryOfOne) {
         EXPECT_EQ(hipMemGetInfo(&after, &total), hipSuccess);
         return before > after ? before - after : size_t(0);
     };
+    // The first loader of a process takes device memory that stays taken: about 13 MiB with HIP 10.3 on gfx1201.
+    taken(1);
     const size_t one = taken(1), two = taken(2);
     std::cout << "the device memory of a loader with one id: " << one << " bytes, with two ids of the image: " << two << " bytes\n";
     EXPECT_GE(one, size_t(2048) * 2048 * 4) << "hipMemGetInfo() does not show the pixel memory";

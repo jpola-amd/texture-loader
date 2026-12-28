@@ -200,9 +200,9 @@ __device__ inline bool tex2DLod(const DeviceContext& ctx,
 //   "Main Texture Sampling Functions".
 // - A resident sampler means the whole mip chain is resident (mipTailFirstLevel == 0).
 // - tex2D(), tex2DLod() and tex2DGrad() filter with the hardware sampler, with the maxAnisotropy
-//   of the TextureDescriptor. With linear filtering and a ratio of 4 or more, the AMD driver
-//   sharpens the blend between mip levels, also for tex2DLod() at a fractional level.
-//   tex2DCubic() and tex2DGradLinearMip() filter in software.
+//   of the TextureDescriptor. With linear filtering, HIP on Windows sharpens the blend between
+//   mip levels, also for tex2DLod() at a fractional level: a little with a ratio of 1, much more
+//   with 4 or more. tex2DCubic() and tex2DGradLinearMip() filter in software.
 
 /// Return the sampler page for a texture, or record a request and return 0 when it is not resident.
 /// The returned value is the device address of a TextureSampler, as in demandLoading::pagingMapOrRequest.
