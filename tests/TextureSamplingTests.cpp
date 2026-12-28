@@ -1969,6 +1969,97 @@ TEST_F(TextureSamplingTest, HardwareGradientLookupFollowsTheMaxAnisotropy) {
     }
 }
 
+// A single-level image with coordinates in texels, the linear filter, the clamp mode and the default
+// maxAnisotropy, 16: the texture loads, and tex2D() and both forms of tex2DGrad() read its texels. In the
+// 16 x 16 image the red channel depends on the row only, and the green channel on the column only: red of the
+// row r is r / 16, green of the column c is c / 16. So an expected value needs no model of the filter:
+// - tex2D() and a footprint of one texel read the bilinear value at the point, in each channel.
+// - Anisotropic taps of a 16:1 footprint lie along its long axis. With the long axis along x they do not
+//   change the red channel, and with the long axis along y they do not change the green channel.
+// The unit of the gradients of such a texture is not asserted: each footprint is given in texels and in
+// parts of the image, and the expectation is the same.
+TEST_F(TextureSamplingTest, UnnormalizedSingleLevelTextureSamplesWithTheDefaultAnisotropy) {
+    constexpr int size = 16;
+    auto source = std::make_shared<TypedImageSource>();
+    source->info.width = source->info.height = size;
+    source->info.numChannels = 4;
+    source->info.numMipLevels = 1;
+    source->info.format = HIP_AD_FORMAT_FLOAT;
+    source->info.isValid = true;
+    std::vector<float> texels(size * size * 4);
+    for (int y = 0; y < size; ++y)
+        for (int x = 0; x < size; ++x) {
+            float* texel = &texels[(y * size + x) * 4];
+            texel[0] = static_cast<float>(y) / size;
+            texel[1] = static_cast<float>(x) / size;
+            texel[2] = .25f;
+            texel[3] = 1.f;
+        }
+    source->pixels.resize(texels.size() * sizeof(float));
+    std::memcpy(source->pixels.data(), texels.data(), source->pixels.size());
+
+    TextureDescriptor desc;
+    desc.normalizedCoords = false;
+    desc.filterMode = hipFilterModeLinear;
+    desc.addressMode[0] = desc.addressMode[1] = hipAddressModeClamp;
+    uint32_t handle = InvalidTextureId;
+    hipTextureObject_t texture{};
+    ASSERT_NO_FATAL_FAILURE(requestAndLoad(source, desc, handle, texture));
+    ASSERT_NO_FATAL_FAILURE(verifyStorage(*source, texture, false));
+    hipTextureDesc returned{};
+    ASSERT_EQ(hipGetTextureObjectTextureDesc(&returned, texture), hipSuccess);
+    EXPECT_EQ(returned.normalizedCoords, 0);
+    EXPECT_EQ(returned.maxAnisotropy, 16u);
+
+    // A point in texels, with the red and the green of the bilinear filter there: the center of the texel
+    // (7, 5), a point half way between the rows 5 and 6 and the columns 7 and 8, and two points outside
+    // the image, where the clamp mode reads the edge.
+    struct Point { float u, v, red, green; };
+    const std::array<Point, 4> points{{{7.5f, 5.5f, 5.f / size, 7.f / size},
+                                       {8.f, 6.f, 5.5f / size, 7.5f / size},
+                                       {-3.f, 20.f, 15.f / size, 0.f},
+                                       {20.f, -3.f, 0.f, 15.f / size}}};
+    enum class Checked { All, Red, Green };
+    std::vector<SamplingInput> inputs;
+    std::vector<std::pair<Point, Checked>> expected;
+    for (const Point& point : points) {
+        inputs.push_back(inputFor(handle, SamplingPath::Implicit, point.u, point.v));
+        expected.push_back({point, Checked::All});
+        for (SamplingPath path : {SamplingPath::Gradient, SamplingPath::OtkGradient}) {
+            for (float unit : {1.f, 1.f / size}) {
+                const auto add = [&](float x, float y, Checked checked) {
+                    auto input = inputFor(handle, path, point.u, point.v);
+                    input.ddx = {x * unit, 0};
+                    input.ddy = {0, y * unit};
+                    inputs.push_back(input);
+                    expected.push_back({point, checked});
+                };
+                add(1.f, 1.f, Checked::All);
+                add(16.f, 1.f, Checked::Red);
+                add(1.f, 16.f, Checked::Green);
+            }
+        }
+    }
+    std::vector<SamplingResult> results;
+    ASSERT_EQ(harness_.sample(block_, inputs, results), hipSuccess);
+    ASSERT_EQ(results.size(), expected.size());
+    // Neighbor texels differ by 1/16: the tolerance of the taps is 1/16 of that step.
+    constexpr float TapTolerance = 1.f / 256;
+    for (size_t i = 0; i < results.size(); ++i) {
+        SCOPED_TRACE(testing::Message() << "lookup " << i << " path=" << static_cast<int>(inputs[i].path)
+                                        << " u=" << inputs[i].u << " v=" << inputs[i].v << " ddx=" << inputs[i].ddx.x
+                                        << " ddy=" << inputs[i].ddy.y);
+        const auto& [point, checked] = expected[i];
+        const std::array<float, 4> value{point.red, point.green, .25f, 1.f};
+        std::array<float, 4> tolerance{PixelTolerance, PixelTolerance, PixelTolerance, PixelTolerance};
+        if (checked == Checked::Red)
+            tolerance = {TapTolerance, 1.f, TapTolerance, TapTolerance};
+        else if (checked == Checked::Green)
+            tolerance = {1.f, TapTolerance, TapTolerance, TapTolerance};
+        expectSample(results[i], value, tolerance);
+    }
+}
+
 // The tests of a texture that is one texel of zero in place of an image: a texture of 1 x 1 texels from
 // createTextureFromMemory(), and the texture that the loader makes for a read that failed. A client can give
 // each descriptor of this list to such a texture.

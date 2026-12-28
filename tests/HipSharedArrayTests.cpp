@@ -272,10 +272,14 @@ std::string nameOf( const Modes& modes )
 }
 
 // The HIP descriptor of an object, as the hardware loader fills it: the read mode is that of the texels, the sRGB flag
-// is for 8-bit texels only, the mip fields are for a mipmapped array only, and the anisotropy is 0.
+// is for 8-bit texels only, the mip fields are for a mipmapped array only, and the anisotropy is that of the
+// descriptor of the client, here the default of TextureDescriptor, 16. The host reference does not depend on it: an
+// explicit LOD takes no anisotropy, and the gradient lookups of these tests have an isotropic footprint.
 hipTextureDesc textureDescOf( const Modes& modes, const DeviceArray& array )
 {
+    static_assert( TextureDescriptor{}.maxAnisotropy == 16 );
     hipTextureDesc desc{};
+    desc.maxAnisotropy    = TextureDescriptor{}.maxAnisotropy;
     desc.addressMode[0]   = modes.address0;
     desc.addressMode[1]   = modes.address1;
     desc.filterMode       = modes.filter;

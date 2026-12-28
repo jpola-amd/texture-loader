@@ -705,9 +705,12 @@ TEST_F( VmmTextureTest, SrgbFlagIsSetFor8BitUnsignedImagesOnly )
 // hardware loader has the same rule (RegistrationErrors.MaxAnisotropyOutside1To16IsClampedInEachCall).
 TEST_F( VmmTextureTest, AnisotropyOutside1To16IsClamped )
 {
-    createLoader( defaultOptions() );
     const std::pair<unsigned int, uint32_t> values[] = { { 0u, 1u },   { 1u, 1u },   { 16u, 16u }, { 17u, 16u },
                                                          { 32u, 16u }, { 33u, 16u }, { 40u, 16u }, { UINT_MAX, 16u } };
+    // Each value registers three textures: one of createTexture() and the two cells of a grid.
+    Options options     = defaultOptions();
+    options.maxTextures = static_cast<uint32_t>( 3 * std::size( values ) );
+    createLoader( options );
     for( const auto& [value, stored] : values )
     {
         SCOPED_TRACE( ::testing::Message() << "maxAnisotropy " << value );
