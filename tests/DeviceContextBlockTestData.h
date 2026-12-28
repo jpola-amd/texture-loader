@@ -29,13 +29,14 @@ static_assert( static_cast<uint32_t>( Backend::None ) == 0 && static_cast<uint32
                "the values of the tag and of the layout version" );
 
 // The context of the hardware-texture loader.
-static_assert( sizeof( DeviceContext ) == 56 && alignof( DeviceContext ) == 8
+static_assert( sizeof( DeviceContext ) == 64 && alignof( DeviceContext ) == 8
                    && sizeof( DeviceContext ) == contextBytesOf( Backend::HardwareTextures ),
                "the size of the hardware context" );
 static_assert( offsetof( DeviceContext, residentFlags ) == 0 && offsetof( DeviceContext, textures ) == 8
                    && offsetof( DeviceContext, requests ) == 16 && offsetof( DeviceContext, requestCount ) == 24
                    && offsetof( DeviceContext, requestOverflow ) == 32 && offsetof( DeviceContext, maxTextures ) == 40
-                   && offsetof( DeviceContext, maxRequests ) == 44 && offsetof( DeviceContext, samplers ) == 48,
+                   && offsetof( DeviceContext, maxRequests ) == 44 && offsetof( DeviceContext, samplers ) == 48
+                   && offsetof( DeviceContext, requestedFlags ) == 56,
                "the offsets of the hardware context" );
 static_assert( std::is_standard_layout<DeviceContext>::value && std::is_trivially_copyable<DeviceContext>::value,
                "the block holds the hardware context as bytes" );

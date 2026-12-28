@@ -660,11 +660,11 @@ These functions are not in the public class now. They come later:
 `Options::maxRequests` is the most requests that one request pass takes from one launch.
 
 - If a launch records more requests, the requests that have no room are lost. A later launch records them again, so the render needs more passes.
-- Hardware backend: a request is one texture. With `HIP_ENABLE_WARP_SYNC_BUILTINS`, the lanes of one wave that sample one texture record one request.
-- Hardware backend: a kernel that samples one texture for each pixel records one request for each pixel at the most. This value then has room for each request of a launch:
+- Hardware backend: a request is one texture. After a `launchPrepare()`, each texture takes one entry of the list at the most, however many lanes and waves sample it.
+- Hardware backend: a list with an entry for each texture of the loader has room for each request:
 
 ```cpp
-options.maxRequests = renderWidth * renderHeight;
+options.maxRequests = options.maxTextures;
 ```
 
 - Hardware backend: the request list has 4 bytes for each entry, on the device and in pinned host memory. `Statistics::requestOverflow` and `Statistics::numRequests` show a list that is too small.

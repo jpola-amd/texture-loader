@@ -98,7 +98,7 @@ TEST( DeviceContextBlock, LayoutIs256BytesWithTheContextAtOffset16 )
 
 TEST( DeviceContextBlock, ContextSizesAreThoseOfTheTwoBackends )
 {
-    EXPECT_EQ( contextBytesOf( Backend::HardwareTextures ), 56u );
+    EXPECT_EQ( contextBytesOf( Backend::HardwareTextures ), 64u );
     EXPECT_EQ( contextBytesOf( Backend::Vmm ), 184u );
     EXPECT_EQ( contextBytesOf( Backend::None ), 0u );
     EXPECT_EQ( contextBytesOf( static_cast<Backend>( 3 ) ), 0u );

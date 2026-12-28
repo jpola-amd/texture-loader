@@ -1681,8 +1681,8 @@ TEST_F(RegistrationErrors, TheHookHasEachHipCallOfALoadAndOfTheDestructor) {
         EXPECT_EQ(countOf(HipOperation::MipLevel), supportCalls == 2 ? 2u : 0u) << "one for each level";
         EXPECT_EQ(countOf(HipOperation::Teardown), 0u);
     }
-    // The destructor: hipSetDevice(), and the free of five pinned buffers and of five device buffers.
-    EXPECT_EQ(countOf(HipOperation::Teardown), 11u);
+    // The destructor: hipSetDevice(), and the free of five pinned buffers and of six device buffers.
+    EXPECT_EQ(countOf(HipOperation::Teardown), 12u);
 }
 
 // ---------------------------------------------------------------------------------------------------------

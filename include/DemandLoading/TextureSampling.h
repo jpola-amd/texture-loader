@@ -73,6 +73,11 @@ __device__ __forceinline__ void recordTextureRequest(const DeviceContext& ctx, u
     // Use __atomic_load_n for a true atomic load (no read-modify-write overhead).
     if (__atomic_load_n(ctx.requestOverflow, __ATOMIC_RELAXED) != 0u) return;
 
+    // Each id goes into the list once per launch: the first lane that sets its bit records it.
+    uint32_t* const requestedWord = ctx.requestedFlags ? ctx.requestedFlags + (texId >> 5) : nullptr;
+    const uint32_t requestedBit = 1u << (texId & 31u);
+    if (requestedWord && (__atomic_load_n(requestedWord, __ATOMIC_RELAXED) & requestedBit) != 0u) return;
+
 #if defined(HIP_ENABLE_WARP_SYNC_BUILTINS)
     // Wave-level deduplication: only one lane per unique texId writes to global memory.
     // __match_any_sync returns a mask of lanes that have the same value.
@@ -88,6 +93,7 @@ __device__ __forceinline__ void recordTextureRequest(const DeviceContext& ctx, u
 #endif
 
     // Common path: issue atomic (either as leader or when no wave-sync available)
+    if (requestedWord && (atomicOr(requestedWord, requestedBit) & requestedBit) != 0u) return;
     const uint32_t idx = atomicAdd(ctx.requestCount, 1u);
     if (idx < ctx.maxRequests) {
         ctx.requests[idx] = texId;

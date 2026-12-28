@@ -34,6 +34,10 @@ struct DeviceContext {
     // Appended after the original fields so their offsets stay unchanged.
     // Entry N is valid only while the resident flag for texture N is set.
     TextureSampler* samplers;     // Array of sampler records, one for each id below the capacity
+    // One bit for each id below the capacity, cleared before each launch: the ids that the launch
+    // has put in the request list. With it each id takes one entry of the list, and not one for
+    // each wave that samples it. Null: no such bits, each wave records its own request.
+    uint32_t* requestedFlags;
 };
 
 // A DeviceContextBlock holds this context at its offset 16. matches() compares with the size of contextBytesOf().
