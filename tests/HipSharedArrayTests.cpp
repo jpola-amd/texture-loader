@@ -242,6 +242,7 @@ struct Modes
     hipTextureFilterMode  mipFilter  = hipFilterModePoint;
     bool                  normalized = true;
     bool                  sRGB       = false;
+    unsigned int          anisotropy = TextureDescriptor{}.maxAnisotropy;
 };
 
 Modes modesOf( hipTextureAddressMode address0, hipTextureAddressMode address1, hipTextureFilterMode filter = hipFilterModePoint )
@@ -273,13 +274,13 @@ std::string nameOf( const Modes& modes )
 
 // The HIP descriptor of an object, as the hardware loader fills it: the read mode is that of the texels, the sRGB flag
 // is for 8-bit texels only, the mip fields are for a mipmapped array only, and the anisotropy is that of the
-// descriptor of the client, here the default of TextureDescriptor, 16. The host reference does not depend on it: an
+// descriptor of the client, by default that of TextureDescriptor, 16. The host reference does not depend on it: an
 // explicit LOD takes no anisotropy, and the gradient lookups of these tests have an isotropic footprint.
 hipTextureDesc textureDescOf( const Modes& modes, const DeviceArray& array )
 {
     static_assert( TextureDescriptor{}.maxAnisotropy == 16 );
     hipTextureDesc desc{};
-    desc.maxAnisotropy    = TextureDescriptor{}.maxAnisotropy;
+    desc.maxAnisotropy    = modes.anisotropy;
     desc.addressMode[0]   = modes.address0;
     desc.addressMode[1]   = modes.address1;
     desc.filterMode       = modes.filter;
@@ -940,6 +941,8 @@ TEST_F( HipSharedArrayTest, TwoObjectsOnOneArraySampleWithTheirOwnModes )
 // Two objects with other mip filters on one mipmapped array, alive at one time, at a level between two levels. The
 // test has no ideal reference: this card does not blend two levels as an ideal filter does. Each object is
 // bit-equal to a standalone object with the same descriptor.
+// The objects have anisotropy 1: with an anisotropy above 1 and a linear min and mag filter, the driver sharpens the
+// blend of two levels, so that at the levels 0.25 and 0.75 the point and the linear mip filter sample the same.
 TEST_F( HipSharedArrayTest, TwoObjectsWithOtherMipFiltersOnOneMipmappedArray )
 {
     const float lods[] = { 0.25f, 0.5f, 0.75f, 1.5f };
@@ -954,9 +957,10 @@ TEST_F( HipSharedArrayTest, TwoObjectsWithOtherMipFiltersOnOneMipmappedArray )
         {
             SCOPED_TRACE( testing::Message() << kindOf( true, floating ) << ", filter "
                                              << ( filter == hipFilterModePoint ? "point" : "linear" ) );
-            Modes a     = modesOf( hipAddressModeWrap, hipAddressModeWrap, filter );
-            Modes b     = a;
-            a.mipFilter = hipFilterModePoint;
+            Modes a      = modesOf( hipAddressModeWrap, hipAddressModeWrap, filter );
+            a.anisotropy = 1;
+            Modes b      = a;
+            a.mipFilter  = hipFilterModePoint;
             b.mipFilter = hipFilterModeLinear;
             ObjectTable table;
             ASSERT_TRUE( table.allocate( 4 ) );
