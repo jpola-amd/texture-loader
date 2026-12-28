@@ -400,14 +400,12 @@ TEST_F(RegistrationErrors, InvalidDataMetadataAndDescriptorsDoNotConsumeCapacity
         }
         EXPECT_THROW(loader.createTexture(source, TextureDescriptor{}), std::invalid_argument);
     }
-    for (int invalid = 0; invalid < 5; ++invalid) {
+    for (int invalid = 0; invalid < 3; ++invalid) {
         SCOPED_TRACE(testing::Message() << "descriptor " << invalid);
         TextureDescriptor desc;
         if (invalid == 0) desc.filterMode = static_cast<hipTextureFilterMode>(-1);
         if (invalid == 1) desc.mipmapFilterMode = static_cast<hipTextureFilterMode>(-1);
         if (invalid == 2) desc.addressMode[1] = static_cast<hipTextureAddressMode>(-1);
-        if (invalid == 3) desc.maxAnisotropy = 0;
-        if (invalid == 4) desc.maxAnisotropy = 17;
         EXPECT_THROW(hardwareImpl(loader)->createTexture("lazy", desc), std::invalid_argument);
         EXPECT_THROW(loader.createTexture(std::make_shared<RegistrationSource>(), desc), std::invalid_argument);
         EXPECT_THROW(hardwareImpl(loader)->createTextureFromMemory(pixel, 1, 1, 4, desc), std::invalid_argument);
@@ -417,9 +415,8 @@ TEST_F(RegistrationErrors, InvalidDataMetadataAndDescriptorsDoNotConsumeCapacity
     EXPECT_EQ(hardwareImpl(loader)->createTextureFromMemory(pixel, 1, 1, 4), 0u);
 }
 
-// A wrong descriptor: an address mode or a filter mode that HIP does not name, and a maxAnisotropy
-// outside 1 to 16. Each function that takes a descriptor examines it first, and throws
-// std::invalid_argument with the name of the field. The call registers nothing, uses no id, does
+// A wrong descriptor: an address mode or a filter mode that HIP does not name. Each function that
+// takes a descriptor examines it first, and throws std::invalid_argument with the name of the field. The call registers nothing, uses no id, does
 // not open the image, and makes no HIP call.
 TEST_F(RegistrationErrors, WrongDescriptorIsRefusedFirstAndUsesNoId) {
     struct Wrong {
@@ -439,19 +436,13 @@ TEST_F(RegistrationErrors, WrongDescriptorIsRefusedFirstAndUsesNoId) {
     add("filterMode", [](TextureDescriptor& d) { d.filterMode = static_cast<hipTextureFilterMode>(2); });
     add("filterMode", [](TextureDescriptor& d) { d.filterMode = static_cast<hipTextureFilterMode>(-1); });
     add("mipmapFilterMode", [](TextureDescriptor& d) { d.mipmapFilterMode = static_cast<hipTextureFilterMode>(2); });
-    add("maxAnisotropy", [](TextureDescriptor& d) { d.maxAnisotropy = 0; });
-    add("maxAnisotropy", [](TextureDescriptor& d) { d.maxAnisotropy = 17; });
-    // The sampler record has 5 bits for the value: 32 and 33 would be 0 and 1 there.
-    add("maxAnisotropy", [](TextureDescriptor& d) { d.maxAnisotropy = 32; });
-    add("maxAnisotropy", [](TextureDescriptor& d) { d.maxAnisotropy = 33; });
-    add("maxAnisotropy", [](TextureDescriptor& d) { d.maxAnisotropy = UINT_MAX; });
 
     ScopedFaults faults;
     DemandTextureLoader loader(smallOptions(2));
     const size_t hipCalls = faults.state->records().size();
     unsigned char pixel[4]{};
     for (const Wrong& wrong : cases) {
-        SCOPED_TRACE(testing::Message() << wrong.field << ", maxAnisotropy " << wrong.desc.maxAnisotropy);
+        SCOPED_TRACE(wrong.field);
         const std::string field = std::string("TextureDescriptor::") + wrong.field;
         auto source = std::make_shared<RegistrationSource>();
         std::string text = thrownText<std::invalid_argument>([&] { loader.createTexture(source, wrong.desc); });
@@ -2805,6 +2796,8 @@ TEST_F(RegistrationErrors, OneRequestMakesEachIdOfTheImageResident) {
 
         // The object of each id has the modes of its descriptor.
         const hipTextureDesc ofA = objectDescOf(block, a), ofB = objectDescOf(block, b);
+        EXPECT_EQ(ofA.maxAnisotropy, 1u);
+        EXPECT_EQ(ofB.maxAnisotropy, 8u);
         EXPECT_EQ(ofA.addressMode[0], hipAddressModeWrap);
         EXPECT_EQ(ofA.addressMode[1], hipAddressModeWrap);
         EXPECT_EQ(ofA.filterMode, hipFilterModeLinear);
@@ -2832,6 +2825,36 @@ TEST_F(RegistrationErrors, OneRequestMakesEachIdOfTheImageResident) {
         EXPECT_EQ(recordA.width, recordB.width);
         EXPECT_EQ(recordA.height, recordB.height);
         EXPECT_EQ(recordA.desc.numMipLevels, recordB.desc.numMipLevels);
+    }
+}
+
+// A maxAnisotropy outside 1 to 16 is not refused. createTexture() with an image source and with a file name,
+// and createTextureFromMemory(), make 0 into 1 and a value above 16 into 16. The sampler record and the
+// texture object of the id have that value. The record has 5 bits for it: 32 and 33 must not arrive as 0
+// and 1.
+TEST_F(RegistrationErrors, MaxAnisotropyOutside1To16IsClampedInEachCall) {
+    DemandTextureLoader loader(smallOptions(32));
+    const std::array<unsigned char, 4> pixel{63, 127, 191, 255};
+    const std::array<std::pair<unsigned int, unsigned int>, 8> values{
+        {{0u, 1u}, {1u, 1u}, {16u, 16u}, {17u, 16u}, {32u, 16u}, {33u, 16u}, {40u, 16u}, {UINT_MAX, 16u}}};
+    uint32_t next = 0;
+    for (const auto& [value, stored] : values) {
+        SCOPED_TRACE(testing::Message() << "maxAnisotropy=" << value);
+        TextureDescriptor desc = singleLevel();
+        desc.maxAnisotropy = value;
+        std::vector<uint32_t> ids;
+        ASSERT_NO_THROW(ids.push_back(loader.createTexture(std::make_shared<RegistrationSource>(), desc)));
+        ASSERT_NO_THROW(ids.push_back(hardwareImpl(loader)->createTexture(smallImageFile(), desc)));
+        ASSERT_NO_THROW(ids.push_back(hardwareImpl(loader)->createTextureFromMemory(pixel.data(), 1, 1, 4, desc)));
+        ASSERT_EQ(ids, (std::vector<uint32_t>{next, next + 1, next + 2}));
+        next += 3;
+        DeviceContextBlock block;
+        ASSERT_NO_FATAL_FAILURE(request(loader, ids, ids.size(), block));
+        for (const uint32_t id : ids) {
+            SCOPED_TRACE(testing::Message() << "texture " << id);
+            EXPECT_EQ(samplerRecord(block, id).desc.maxAnisotropy, stored);
+            EXPECT_EQ(objectDescOf(block, id).maxAnisotropy, stored);
+        }
     }
 }
 

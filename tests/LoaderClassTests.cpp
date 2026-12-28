@@ -171,12 +171,14 @@ TEST( LoaderClass, TheClassIsPlainAndHasOneConstructor )
     SUCCEED();
 }
 
-// The structs and the defaults of InterfaceVersion 1. A client that was compiled with another layout is refused by
+// The structs and the defaults of InterfaceVersion 2. A client that was compiled with another layout is refused by
 // the size of Options or by the version. So a change of a struct or of a default of the public header needs a new
-// InterfaceVersion, and this test names the sizes of version 1.
-TEST( LoaderClass, TheStructsOfInterfaceVersion1 )
+// InterfaceVersion, and this test names the sizes of version 2. Version 2 changed the default of
+// TextureDescriptor::maxAnisotropy from 1 to 16; the sizes are those of version 1.
+TEST( LoaderClass, TheStructsOfInterfaceVersion2 )
 {
-    static_assert( InterfaceVersion == 1 );
+    EXPECT_EQ( InterfaceVersion, 2u );
+    EXPECT_EQ( TextureDescriptor{}.maxAnisotropy, 16u );
     static_assert( std::is_same_v<decltype( InterfaceVersion ), const uint32_t> );
 #if defined( _WIN64 ) || defined( __x86_64__ ) || defined( __aarch64__ )
     static_assert( sizeof( HardwareOptions ) == 4 );
@@ -187,7 +189,6 @@ TEST( LoaderClass, TheStructsOfInterfaceVersion1 )
     static_assert( sizeof( Ticket ) == 16 );
 #endif
     static_assert( sizeof( DeviceContextBlock ) == 256 );
-    SUCCEED();
 }
 
 // A loader of each backend comes from the one constructor, with Options::backend.
@@ -286,6 +287,8 @@ TEST_F( LoaderClassTest, AClientWithAnotherHeaderIsRefused )
         // Another InterfaceVersion.
         EXPECT_TRUE( refused( InterfaceVersion + 1, sizeof( Options ) ) );
         EXPECT_TRUE( refused( 0, sizeof( Options ) ) );
+        // A client of the header of version 1: the same sizeof( Options ), and another default of maxAnisotropy.
+        EXPECT_TRUE( refused( 1, sizeof( Options ) ) );
         // Another sizeof( Options ): a client with a field more, and one with a field less.
         EXPECT_TRUE( refused( InterfaceVersion, sizeof( Options ) + 8 ) );
         EXPECT_TRUE( refused( InterfaceVersion, sizeof( Options ) - 4 ) );

@@ -61,9 +61,9 @@ public:
     /// Throws std::invalid_argument for no image source, for metadata that is not valid and for
     /// a wrong descriptor.
     /// The ids of one image source object share one pixel memory, with one read of the image.
-    /// Each id has a texture object of its own on it, with the address modes, the filters and
-    /// the kind of coordinates of its descriptor. The kind of the source is the format of its
-    /// first open:
+    /// Each id has a texture object of its own on it, with the address modes, the filters, the
+    /// anisotropy and the kind of coordinates of its descriptor. The kind of the source is the
+    /// format of its first open:
     ///  - HIP_AD_FORMAT_UNSIGNED_INT8: one pixel memory for the ids with sRGB and without it. The
     ///    texture object of an id with sRGB has the sRGB flag. A read of such a source that gives
     ///    another format is a read that failed.

@@ -179,6 +179,8 @@ TEST_P(LegacyTextureSamplingTest, AuthoredMipExplicitLodAndGradient) {
     TextureDescriptor desc;
     desc.filterMode = hipFilterModeLinear;
     desc.mipmapFilterMode = hipFilterModeLinear; // Qualify current linear mode, not item 02.
+    // With the linear filter and an anisotropy of 4 or more the driver sharpens the mip blend.
+    desc.maxAnisotropy = 1;
     uint32_t handle = InvalidTextureId;
     hipTextureObject_t texture{};
     ASSERT_NO_FATAL_FAILURE(requestAndLoad(source, desc, handle, texture));
@@ -276,6 +278,9 @@ TEST_P(LegacyTextureSamplingTest, SingleLevelPointWrapPreservesSpatialPixels) {
 TEST_P(LegacyTextureSamplingTest, NativeExplicitLodMatchesLoaderWrapper) {
     auto source = std::make_shared<TypedImageSource>(makeAuthoredMipSource(GetParam()));
     TextureDescriptor desc;
+    // The native sampler below has no anisotropy. With the linear filter and an anisotropy of 4 or more the
+    // driver sharpens the mip blend at a fractional LOD.
+    desc.maxAnisotropy = 1;
     uint32_t handle = InvalidTextureId;
     hipTextureObject_t texture{};
     ASSERT_NO_FATAL_FAILURE(requestAndLoad(source, desc, handle, texture));
@@ -449,6 +454,8 @@ TEST_P(LegacyTextureSamplingTest, SingleLevelLinearWrapPreservesBoundaryInterpol
     auto source = std::make_shared<TypedImageSource>(makeBoundaryPatternSource(GetParam()));
     TextureDescriptor desc;
     desc.filterMode = hipFilterModeLinear;
+    // Isotropic filtering: the reference is one bilinear sample.
+    desc.maxAnisotropy = 1;
     uint32_t handle = InvalidTextureId;
     hipTextureObject_t texture{};
     ASSERT_NO_FATAL_FAILURE(requestAndLoad(source, desc, handle, texture));
@@ -504,6 +511,9 @@ protected:
         desc.filterMode = std::get<0>(GetParam());
         desc.mipmapFilterMode = std::get<1>(GetParam());
         desc.sRGB = false;
+        // The references of this fixture are isotropic. With the linear filter and an anisotropy of 4 or
+        // more the driver also sharpens the mip blend.
+        desc.maxAnisotropy = 1;
         return desc;
     }
     void verifySampler(hipTextureObject_t texture, const TextureDescriptor& desc, unsigned int levels,
@@ -516,7 +526,7 @@ protected:
         EXPECT_EQ(returned.normalizedCoords, desc.normalizedCoords ? 1 : 0);
         EXPECT_EQ(returned.readMode, hipReadModeElementType);
         EXPECT_EQ(returned.sRGB, 0);
-        EXPECT_EQ(returned.maxAnisotropy, 0u);
+        EXPECT_EQ(returned.maxAnisotropy, desc.maxAnisotropy);
         EXPECT_FLOAT_EQ(returned.mipmapLevelBias, 0);
         if (mipmapped) {
             EXPECT_EQ(returned.mipmapFilterMode, desc.mipmapFilterMode);
@@ -1056,8 +1066,9 @@ TEST_F(TextureSamplingTest, PagingMapOrRequestPublishesSamplerOnlyWhileResident)
     EXPECT_EQ(components(results[0].value),
               (std::array<float, 4>{8.f, 8.f, static_cast<float>(source->info.numMipLevels), 0.f}));
     EXPECT_EQ(results[1].resident, 1u);
+    // The descriptor keeps the default maxAnisotropy, which is 16.
     EXPECT_EQ(components(results[1].value),
-              (std::array<float, 4>{1.f, static_cast<float>(hipAddressModeClamp), 1.f, 1.f}));
+              (std::array<float, 4>{16.f, static_cast<float>(hipAddressModeClamp), 1.f, 1.f}));
     EXPECT_EQ(readRequestCount(context), 0u);
 
     // A non-resident sampler page records one request; out-of-range pages record none.
@@ -1746,9 +1757,10 @@ TEST_F(TextureSamplingTest, LinearMipAveragesAnisotropicTapsAlongTheMajorAxis) {
 }
 
 // The sampler record has the maxAnisotropy of the descriptor: on the device, where a kernel reads it,
-// and in the table of the context. The texture object keeps no anisotropic filter, and no lookup
-// of TextureSampling.h reads the value of the record: the same image with 1 and with another value
-// gives the same bits for each lookup.
+// and in the table of the context. The texture object has the same value. The implicit lookups, the
+// lookups at a whole LOD, the cubic lookups and tex2DGradLinearMip() do not depend on it: the same
+// image with 1 and with another value gives the same bits for each of them. The gradient lookups and
+// the lookups at a fractional LOD can differ, and are not compared here.
 TEST_F(TextureSamplingTest, SamplerRecordHasTheMaxAnisotropyOfTheDescriptor) {
     // 8 x 8 texels that all differ, in a MipMapImageSource: a chain of 4 levels.
     constexpr int size = 8;
@@ -1780,10 +1792,10 @@ TEST_F(TextureSamplingTest, SamplerRecordHasTheMaxAnisotropyOfTheDescriptor) {
         hipTextureObject_t texture{};
         ASSERT_NO_FATAL_FAILURE(requestAndLoad(makeImage(), desc, handle, texture));
         handles.push_back(handle);
-        // The texture object has no anisotropic filter, with each value.
+        // The texture object has the value of the descriptor.
         hipTextureDesc returned{};
         ASSERT_EQ(hipGetTextureObjectTextureDesc(&returned, texture), hipSuccess);
-        EXPECT_EQ(returned.maxAnisotropy, 0u);
+        EXPECT_EQ(returned.maxAnisotropy, value);
     }
     DeviceContextBlock block;
     const DeviceContext& context = hip_demand::deviceContext(block);
@@ -1824,8 +1836,9 @@ TEST_F(TextureSamplingTest, SamplerRecordHasTheMaxAnisotropyOfTheDescriptor) {
         EXPECT_EQ(record.filterMode, first.filterMode);
     }
 
-    // Each lookup of TextureSampling.h, with footprints of one texel, of four texels, and with a
-    // long and a short axis. tex2DGradLinearMip() takes the anisotropy as an argument: 1 and 16.
+    // Each lookup of TextureSampling.h but the two gradient lookups, with footprints of one texel, of four
+    // texels, and with a long and a short axis. tex2DGradLinearMip() takes the anisotropy as an argument:
+    // 1 and 16.
     struct Footprint { float2 ddx, ddy; };
     const std::array<Footprint, 4> footprints{{{{1.f / size, 0}, {0, 1.f / size}},
                                                {{4.f / size, 0}, {0, 4.f / size}},
@@ -1836,6 +1849,8 @@ TEST_F(TextureSamplingTest, SamplerRecordHasTheMaxAnisotropyOfTheDescriptor) {
     for (uint32_t handle : handles) {
         inputs.clear();
         for (SamplingPath path : LookupPaths) {
+            if (path == SamplingPath::Gradient || path == SamplingPath::OtkGradient)
+                continue;
             for (const Footprint& footprint : footprints) {
                 for (const auto& uv : coordinates) {
                     SamplingInput input = lookupInput(handle, path);
@@ -1844,7 +1859,7 @@ TEST_F(TextureSamplingTest, SamplerRecordHasTheMaxAnisotropyOfTheDescriptor) {
                     input.ddx = footprint.ddx;
                     input.ddy = footprint.ddy;
                     if (path == SamplingPath::Lod || path == SamplingPath::OtkLod)
-                        input.lod = 1.5f;
+                        input.lod = 1.f;
                     inputs.push_back(input);
                     if (path == SamplingPath::LinearMip) {
                         input.lod = 16;
@@ -1872,6 +1887,177 @@ TEST_F(TextureSamplingTest, SamplerRecordHasTheMaxAnisotropyOfTheDescriptor) {
     // The lookups read texels: they are not all zero.
     EXPECT_TRUE(anyTexel);
     EXPECT_EQ(readRequestCount(context), 0u);
+}
+
+// A 256 x 256 image with the full chain of 9 levels. Each channel of each texel of the level k is k, so a
+// sample gives the level that the sampler read.
+std::shared_ptr<TypedImageSource> makeLevelNumberSource() {
+    auto source = std::make_shared<TypedImageSource>();
+    source->info.width = source->info.height = 256;
+    source->info.numChannels = 4;
+    source->info.numMipLevels = 9;
+    source->info.format = HIP_AD_FORMAT_FLOAT;
+    source->info.isValid = true;
+    for (unsigned int level = 0; level < 9; ++level) {
+        const size_t side = size_t{256} >> level;
+        const std::vector<float> texels(side * side * 4, static_cast<float>(level));
+        source->mipPixels.emplace_back(texels.size() * sizeof(float));
+        std::memcpy(source->mipPixels.back().data(), texels.data(), source->mipPixels.back().size());
+    }
+    source->pixels = source->mipPixels.front();
+    return source;
+}
+
+// tex2DGrad() of the hardware loader filters with the maxAnisotropy of the descriptor. The footprint is 16
+// texels long and 1 texel wide. The sampler takes its level from the long axis divided by the anisotropy, so
+// with 1, 2, 4, 8 and 16 it reads the levels 4, 3, 2, 1 and 0. A default descriptor has 16. The loader makes
+// 0 into 1, and a value above 16 into 16. Both forms of tex2DGrad() give this, with the long axis along x
+// and along y, with the point filters and with the linear filters.
+TEST_F(TextureSamplingTest, HardwareGradientLookupFollowsTheMaxAnisotropy) {
+    struct Case {
+        const char* name;
+        bool setValue;
+        unsigned int value, stored;
+        float level;
+    };
+    const std::array<Case, 9> cases{{{"the default", false, 0, 16, 0.f},
+                                     {"0", true, 0, 1, 4.f},
+                                     {"1", true, 1, 1, 4.f},
+                                     {"2", true, 2, 2, 3.f},
+                                     {"4", true, 4, 4, 2.f},
+                                     {"8", true, 8, 8, 1.f},
+                                     {"16", true, 16, 16, 0.f},
+                                     {"40", true, 40, 16, 0.f},
+                                     {"UINT_MAX", true, UINT32_MAX, 16, 0.f}}};
+    const float longAxis = 16.f / 256, shortAxis = 1.f / 256;
+    for (hipTextureFilterMode filter : {hipFilterModePoint, hipFilterModeLinear}) {
+        for (const Case& c : cases) {
+            SCOPED_TRACE(testing::Message() << "maxAnisotropy " << c.name << ", filter " << filter);
+            TextureDescriptor desc;
+            desc.filterMode = desc.mipmapFilterMode = filter;
+            desc.addressMode[0] = desc.addressMode[1] = hipAddressModeClamp;
+            if (c.setValue)
+                desc.maxAnisotropy = c.value;
+            uint32_t handle = InvalidTextureId;
+            hipTextureObject_t texture{};
+            ASSERT_NO_FATAL_FAILURE(requestAndLoad(makeLevelNumberSource(), desc, handle, texture));
+            hipTextureDesc returned{};
+            ASSERT_EQ(hipGetTextureObjectTextureDesc(&returned, texture), hipSuccess);
+            EXPECT_EQ(returned.maxAnisotropy, c.stored);
+
+            std::vector<SamplingInput> inputs;
+            for (SamplingPath path : {SamplingPath::Gradient, SamplingPath::OtkGradient}) {
+                auto input = inputFor(handle, path, .5f, .5f);
+                input.ddx = {longAxis, 0};
+                input.ddy = {0, shortAxis};
+                inputs.push_back(input);
+                input.ddx = {shortAxis, 0};
+                input.ddy = {0, longAxis};
+                inputs.push_back(input);
+            }
+            std::vector<SamplingResult> results;
+            ASSERT_EQ(harness_.sample(block_, inputs, results), hipSuccess);
+            ASSERT_EQ(results.size(), inputs.size());
+            // A level differs by 1 from the next one, so this is 1/64 of a level.
+            const float tolerance = 1.f / 64;
+            for (size_t i = 0; i < results.size(); ++i) {
+                SCOPED_TRACE(testing::Message() << "lookup " << i);
+                expectSample(results[i], {c.level, c.level, c.level, c.level},
+                             {tolerance, tolerance, tolerance, tolerance});
+            }
+        }
+    }
+}
+
+// A single-level image with coordinates in texels, the linear filter, the clamp mode and the default
+// maxAnisotropy, 16: the texture loads, and tex2D() and both forms of tex2DGrad() read its texels. In the
+// 16 x 16 image the red channel depends on the row only, and the green channel on the column only: red of the
+// row r is r / 16, green of the column c is c / 16. So an expected value needs no model of the filter:
+// - tex2D() and a footprint of one texel read the bilinear value at the point, in each channel.
+// - Anisotropic taps of a 16:1 footprint lie along its long axis. With the long axis along x they do not
+//   change the red channel, and with the long axis along y they do not change the green channel.
+// The unit of the gradients of such a texture is not asserted: each footprint is given in texels and in
+// parts of the image, and the expectation is the same.
+TEST_F(TextureSamplingTest, UnnormalizedSingleLevelTextureSamplesWithTheDefaultAnisotropy) {
+    constexpr int size = 16;
+    auto source = std::make_shared<TypedImageSource>();
+    source->info.width = source->info.height = size;
+    source->info.numChannels = 4;
+    source->info.numMipLevels = 1;
+    source->info.format = HIP_AD_FORMAT_FLOAT;
+    source->info.isValid = true;
+    std::vector<float> texels(size * size * 4);
+    for (int y = 0; y < size; ++y)
+        for (int x = 0; x < size; ++x) {
+            float* texel = &texels[(y * size + x) * 4];
+            texel[0] = static_cast<float>(y) / size;
+            texel[1] = static_cast<float>(x) / size;
+            texel[2] = .25f;
+            texel[3] = 1.f;
+        }
+    source->pixels.resize(texels.size() * sizeof(float));
+    std::memcpy(source->pixels.data(), texels.data(), source->pixels.size());
+
+    TextureDescriptor desc;
+    desc.normalizedCoords = false;
+    desc.filterMode = hipFilterModeLinear;
+    desc.addressMode[0] = desc.addressMode[1] = hipAddressModeClamp;
+    uint32_t handle = InvalidTextureId;
+    hipTextureObject_t texture{};
+    ASSERT_NO_FATAL_FAILURE(requestAndLoad(source, desc, handle, texture));
+    ASSERT_NO_FATAL_FAILURE(verifyStorage(*source, texture, false));
+    hipTextureDesc returned{};
+    ASSERT_EQ(hipGetTextureObjectTextureDesc(&returned, texture), hipSuccess);
+    EXPECT_EQ(returned.normalizedCoords, 0);
+    EXPECT_EQ(returned.maxAnisotropy, 16u);
+
+    // A point in texels, with the red and the green of the bilinear filter there: the center of the texel
+    // (7, 5), a point half way between the rows 5 and 6 and the columns 7 and 8, and two points outside
+    // the image, where the clamp mode reads the edge.
+    struct Point { float u, v, red, green; };
+    const std::array<Point, 4> points{{{7.5f, 5.5f, 5.f / size, 7.f / size},
+                                       {8.f, 6.f, 5.5f / size, 7.5f / size},
+                                       {-3.f, 20.f, 15.f / size, 0.f},
+                                       {20.f, -3.f, 0.f, 15.f / size}}};
+    enum class Checked { All, Red, Green };
+    std::vector<SamplingInput> inputs;
+    std::vector<std::pair<Point, Checked>> expected;
+    for (const Point& point : points) {
+        inputs.push_back(inputFor(handle, SamplingPath::Implicit, point.u, point.v));
+        expected.push_back({point, Checked::All});
+        for (SamplingPath path : {SamplingPath::Gradient, SamplingPath::OtkGradient}) {
+            for (float unit : {1.f, 1.f / size}) {
+                const auto add = [&](float x, float y, Checked checked) {
+                    auto input = inputFor(handle, path, point.u, point.v);
+                    input.ddx = {x * unit, 0};
+                    input.ddy = {0, y * unit};
+                    inputs.push_back(input);
+                    expected.push_back({point, checked});
+                };
+                add(1.f, 1.f, Checked::All);
+                add(16.f, 1.f, Checked::Red);
+                add(1.f, 16.f, Checked::Green);
+            }
+        }
+    }
+    std::vector<SamplingResult> results;
+    ASSERT_EQ(harness_.sample(block_, inputs, results), hipSuccess);
+    ASSERT_EQ(results.size(), expected.size());
+    // Neighbor texels differ by 1/16: the tolerance of the taps is 1/16 of that step.
+    constexpr float TapTolerance = 1.f / 256;
+    for (size_t i = 0; i < results.size(); ++i) {
+        SCOPED_TRACE(testing::Message() << "lookup " << i << " path=" << static_cast<int>(inputs[i].path)
+                                        << " u=" << inputs[i].u << " v=" << inputs[i].v << " ddx=" << inputs[i].ddx.x
+                                        << " ddy=" << inputs[i].ddy.y);
+        const auto& [point, checked] = expected[i];
+        const std::array<float, 4> value{point.red, point.green, .25f, 1.f};
+        std::array<float, 4> tolerance{PixelTolerance, PixelTolerance, PixelTolerance, PixelTolerance};
+        if (checked == Checked::Red)
+            tolerance = {TapTolerance, 1.f, TapTolerance, TapTolerance};
+        else if (checked == Checked::Green)
+            tolerance = {1.f, TapTolerance, TapTolerance, TapTolerance};
+        expectSample(results[i], value, tolerance);
+    }
 }
 
 // The tests of a texture that is one texel of zero in place of an image: a texture of 1 x 1 texels from

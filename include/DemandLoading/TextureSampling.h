@@ -199,7 +199,10 @@ __device__ inline bool tex2DLod(const DeviceContext& ctx,
 // - A lookup with an id that no texture has returns zero and says "resident". See the rule at
 //   "Main Texture Sampling Functions".
 // - A resident sampler means the whole mip chain is resident (mipTailFirstLevel == 0).
-// - Filtering is the hardware sampler's; no software cubic or anisotropic filtering is applied.
+// - tex2D(), tex2DLod() and tex2DGrad() filter with the hardware sampler, with the maxAnisotropy
+//   of the TextureDescriptor. With linear filtering and a ratio of 4 or more, the AMD driver
+//   sharpens the blend between mip levels, also for tex2DLod() at a fractional level.
+//   tex2DCubic() and tex2DGradLinearMip() filter in software.
 
 /// Return the sampler page for a texture, or record a request and return 0 when it is not resident.
 /// The returned value is the device address of a TextureSampler, as in demandLoading::pagingMapOrRequest.
@@ -297,6 +300,7 @@ __device__ __forceinline__ float4 lerp4(float4 a, float4 b, float w) {
 // Selects the mip level from the footprint and blends the two levels linearly in the fractional LOD.
 // For an anisotropic footprint the level only covers the minor axis, so, as the hardware does with
 // maxAnisotropy > 1, average several such taps spread along the major axis. One tap would alias.
+// Each fetch is at a whole level, so the maxAnisotropy of the texture object does not change it.
 __device__ __forceinline__ float4 sampleLinearMip(hipTextureObject_t texture, int width, int height,
                                                   int numMipLevels, bool pointMips, float s, float t,
                                                   float2 ddx, float2 ddy, float maxAnisotropy) {

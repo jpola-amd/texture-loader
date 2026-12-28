@@ -361,9 +361,9 @@ ImageRecord& DemandTextureLoaderImpl::findOrMakeImage( const std::shared_ptr<Ima
 // throw: the texture goes into textures_, and then into the list of its image record. So a worker that copies
 // that list never gets a texture of a call that throws.
 // Before each step that allocates is a place where a test makes the step throw std::bad_alloc.
-uint32_t DemandTextureLoaderImpl::createTexture( std::shared_ptr<ImageSource> imageSource, const TextureDescriptor& descriptor )
+uint32_t DemandTextureLoaderImpl::createTexture( std::shared_ptr<ImageSource> imageSource, const TextureDescriptor& requested )
 {
-    internal::requireValidDescriptor( descriptor, "createTexture" );
+    const TextureDescriptor descriptor = internal::checkedDescriptor( requested, "createTexture" );
     std::lock_guard lock( mutex_ );
 
     if( !imageSource )
@@ -403,8 +403,10 @@ uint32_t DemandTextureLoaderImpl::createUdimTexture( const std::vector<std::shar
                                                      uint32_t                                         numChannels )
 {
     // Each descriptor that the call takes, also that of an empty cell.
-    for( const TextureDescriptor& descriptor : textureDescs )
-        internal::requireValidDescriptor( descriptor, "createUdimTexture" );
+    std::vector<TextureDescriptor> descriptors;
+    descriptors.reserve( textureDescs.size() );
+    for( const TextureDescriptor& requested : textureDescs )
+        descriptors.push_back( internal::checkedDescriptor( requested, "createUdimTexture" ) );
     std::scoped_lock lock( mutex_, metadataMutex_ );
 
     constexpr uint32_t maxGridDimension = 0xFFFF;  // DeviceTextureInfo::udimGrid packs udim and vdim into 16 bits each.
@@ -429,7 +431,7 @@ uint32_t DemandTextureLoaderImpl::createUdimTexture( const std::vector<std::shar
     // tex2DGradUdim() maps grid coordinates onto subtextures as fractions of their extent.
     for( size_t i = 0; i < textureCount; ++i )
     {
-        if( imageSources[i] && !textureDescs[i].normalizedCoords )
+        if( imageSources[i] && !descriptors[i].normalizedCoords )
             throw std::invalid_argument( "UDIM subtextures must use normalized coordinates" );
     }
 
@@ -450,7 +452,7 @@ uint32_t DemandTextureLoaderImpl::createUdimTexture( const std::vector<std::shar
         // An empty cell has no image record.
         ImageRecord* const image = imageSources[i] ? &findOrMakeImage( imageSources[i], newImages ) : nullptr;
         hipCalls_.registrationCheckpoint( internal::HipOperation::VmmRegistration );
-        cells.push_back( std::make_unique<DemandTextureImpl>( startTextureId + static_cast<uint32_t>( i ), image, textureDescs[i] ) );
+        cells.push_back( std::make_unique<DemandTextureImpl>( startTextureId + static_cast<uint32_t>( i ), image, descriptors[i] ) );
         cells.back()->udim = grid;
         if( image )
             ++cellsOfImage[image];
@@ -1254,7 +1256,7 @@ DeviceTextureInfo DemandTextureLoaderImpl::buildRecord( const DemandTextureImpl&
         info.setFilterMode( texture.descriptor.filterMode );
         info.setMipmapFilterMode( texture.descriptor.mipmapFilterMode );
         info.setNormalizedCoords( texture.descriptor.normalizedCoords );
-        // createTexture() refused a value outside 1 to 16. The record holds the value in 5 bits.
+        // createTexture() clamped the value to 1 to 16. The record holds the value in 5 bits.
         info.setMaxAnisotropy( texture.descriptor.maxAnisotropy );
         // The sampler decodes 8-bit unsigned channels only.
         info.setSRGB( texture.descriptor.sRGB && info.format() == HIP_AD_FORMAT_UNSIGNED_INT8 );
