@@ -23,7 +23,7 @@ inline constexpr uint32_t InvalidTextureId = UINT32_MAX;
 
 /// The version of the structs and of the defaults of this header. The constructor of the loader
 /// refuses a client that was compiled with another version.
-inline constexpr uint32_t InterfaceVersion = 1;
+inline constexpr uint32_t InterfaceVersion = 2;
 
 /// Options of the hardware backend. The VMM backend ignores them.
 struct HardwareOptions

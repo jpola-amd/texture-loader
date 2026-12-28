@@ -1256,7 +1256,7 @@ DeviceTextureInfo DemandTextureLoaderImpl::buildRecord( const DemandTextureImpl&
         info.setFilterMode( texture.descriptor.filterMode );
         info.setMipmapFilterMode( texture.descriptor.mipmapFilterMode );
         info.setNormalizedCoords( texture.descriptor.normalizedCoords );
-        // createTexture() refused a value outside 1 to 16. The record holds the value in 5 bits.
+        // createTexture() clamped the value to 1 to 16. The record holds the value in 5 bits.
         info.setMaxAnisotropy( texture.descriptor.maxAnisotropy );
         // The sampler decodes 8-bit unsigned channels only.
         info.setSRGB( texture.descriptor.sRGB && info.format() == HIP_AD_FORMAT_UNSIGNED_INT8 );

@@ -634,7 +634,8 @@ One class cannot hide each difference of the two backends. The table has the com
 | What a request is | One entry of the request list of a launch | One texture | One resource: a tile, a mip tail, the metadata of a texture or a cascade |
 | More requests than `Options::maxRequests` | The requests that have no room are lost. A later launch records them again | `Statistics::requestOverflow` is true, and the loader logs a line at the level `Warn` | The statistics give no sign |
 | An error on a thread of the loader | The log, one time for each texture, and `Statistics::numFailedRequests` | Only for a pass that loads two or more textures | For each request of a pass |
-| What the device needs | - | HIP texture objects | HIP virtual memory management |
+| The blend between mip levels | A fractional level blends two mip levels | With linear filtering and `maxAnisotropy` 4 or more (the default is 16), the driver sharpens the blend, also for `tex2DLod()` at a fractional level. `maxAnisotropy = 1` or `tex2DGradLinearMip()` prevents this | `tex2DLod()` ignores `maxAnisotropy` |
+| What the device needs | - | HIP texture objects and texture anisotropy | HIP virtual memory management |
 | The kernels of the loader | The client deploys no kernels file for the loader | The loader has no kernel of its own | The kernels are inside the DLL. No file goes beside it |
 
 Notes:
