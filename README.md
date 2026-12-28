@@ -431,7 +431,7 @@ struct TextureDescriptor
 - The descriptor has no field for the mip levels. A texture has the mip levels of its image source, and no backend builds a level. See "Mip Levels".
 - `sRGB` says that the image is sRGB encoded. The sampler gives linear values. VMM backend: only for an image of `HIP_AD_FORMAT_UNSIGNED_INT8`.
 - `maxAnisotropy` is the most samples along the long axis of the footprint of a pixel, 1 to 16. 1 selects isotropic filtering. The default is 16, as in the OptiX Toolkit. The loader clamps another value: 0 gives 1, and a value above 16 gives 16.
-- Hardware backend: the texture object has `maxAnisotropy`, so `tex2DGrad()` filters anisotropically. With linear filtering and a ratio of 4 or more, the AMD driver sharpens the blend between mip levels, also for `tex2DLod()` at a fractional level.
+- Hardware backend: the texture object has `maxAnisotropy`, so `tex2DGrad()` filters anisotropically. With linear filtering and a ratio of 4 or more, the AMD driver sharpens the blend between mip levels, also for `tex2DLod()` at a fractional level. With the default of 16 on gfx1201, levels 0.25 and 0.75 do not blend: they give the same result as the point mip filter.
 - Hardware backend: the HIP SDK must have texture anisotropy (10.3.0a20261124 or newer). With an older runtime, HIP returns `hipErrorNotSupported` and textures fail to load.
 - A function that takes a descriptor examines it first. An address mode or a filter mode that HIP does not name gives `std::invalid_argument`. The call registers nothing and uses no id.
 
