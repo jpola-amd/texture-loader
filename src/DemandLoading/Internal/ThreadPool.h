@@ -25,22 +25,20 @@ public:
         // Cap at reasonable maximum for I/O work
         numThreads = std::min(numThreads, 16u);
         
-        for (unsigned int i = 0; i < numThreads; ++i) {
-            workers_.emplace_back([this] { workerLoop(); });
+        // A thread that does not start throws. The destructor does not run then, so the
+        // constructor ends the threads that started: no thread stays.
+        try {
+            for (unsigned int i = 0; i < numThreads; ++i) {
+                workers_.emplace_back([this] { workerLoop(); });
+            }
+        } catch (...) {
+            stopAndJoin();
+            throw;
         }
     }
     
     ~ThreadPool() {
-        {
-            std::lock_guard<std::mutex> lock(mutex_);
-            stopping_ = true;
-        }
-        cv_.notify_all();
-        for (auto& worker : workers_) {
-            if (worker.joinable()) {
-                worker.join();
-            }
-        }
+        stopAndJoin();
     }
     
     // Non-copyable, non-movable
@@ -70,6 +68,19 @@ public:
     unsigned int size() const { return static_cast<unsigned int>(workers_.size()); }
 
 private:
+    void stopAndJoin() {
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            stopping_ = true;
+        }
+        cv_.notify_all();
+        for (auto& worker : workers_) {
+            if (worker.joinable()) {
+                worker.join();
+            }
+        }
+    }
+
     void workerLoop() {
         while (true) {
             std::function<void()> task;

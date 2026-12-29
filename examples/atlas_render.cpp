@@ -1,6 +1,7 @@
 #include <hip/hip_runtime.h>
 #include "DemandLoading/DemandTextureLoader.h"
 #include "DemandLoading/Logging.h"
+#include "example_utils.h"
 #include "hip_check.h"
 #include <iostream>
 #include <vector>
@@ -34,7 +35,8 @@ struct KernelModule {
     }
 };
 
-static void generateSmallTexture(const char* filename, int size, int id) {
+// Makes the pixels of one texture, saves them as a PNG file and returns them.
+static std::vector<uint8_t> generateSmallTexture(const char* filename, int size, int id) {
     std::vector<uint8_t> data(size * size * 4);
     for (int y = 0; y < size; ++y) {
         for (int x = 0; x < size; ++x) {
@@ -50,9 +52,10 @@ static void generateSmallTexture(const char* filename, int size, int id) {
     }
     stbi_write_png(filename, size, size, 4, data.data(), size * 4);
     std::cout << "  Generated texture: " << filename << " (" << size << "x" << size << ")\n";
+    return data;
 }
 
-int main() {
+int main() try {
     namespace fs = std::filesystem;
 
     // Create output subfolder
@@ -77,10 +80,11 @@ int main() {
         return 1;
     }
     hip_demand::setLogLevel(hip_demand::LogLevel::Debug);
-    hip_demand::LoaderOptions options;
-    options.maxTextureMemory = 96 * 1024 * 1024; // low budget to force eviction
+    hip_demand::Options options;
+    options.backend = hip_demand::Backend::HardwareTextures;
+    options.maxTextureBytes = 96 * 1024 * 1024; // low budget to force eviction
     options.maxTextures = 512;
-    options.maxRequestsPerLaunch = 1920 * 1080;
+    options.maxRequests = 1920 * 1080;
     options.enableEviction = true;
 
     hip_demand::DemandTextureLoader loader(options);
@@ -89,34 +93,30 @@ int main() {
     const int numTextures = 128; // ~128 MB raw; with mipmaps exceeds budget to force churn
 
     std::vector<uint32_t> textureIds;
-    hip_demand::TextureDesc desc;
+    hip_demand::TextureDescriptor desc;
     desc.addressMode[0] = hipAddressModeWrap;
     desc.addressMode[1] = hipAddressModeWrap;
     desc.filterMode = hipFilterModeLinear;
-    desc.generateMipmaps = true;
 
+    // The loader takes its pixels from an image source, and it builds no mip level: the image
+    // source gives the full mip chain.
     std::cout << "Preparing textures...\n";
     for (int i = 0; i < numTextures; ++i) {
         char filename[256];
         sprintf(filename, "%s/atlas_tex_%03d.png", outputDir.c_str(), i);
 
-        hip_demand::TextureHandle handle;
-        if (fs::exists(filename)) {
-            handle = loader.createTexture(filename, desc);
-            if (handle.valid) {
-                std::cout << "  Loaded existing: " << filename << " (" << handle.width << "x" << handle.height << ")\n";
+        try {
+            std::shared_ptr<hip_demand::ImageSource> image = examples::openExistingImage(filename);
+            if (image) {
+                std::cout << "  Loaded existing: " << filename << " (" << image->getInfo().width << "x" << image->getInfo().height << ")\n";
+            } else {
+                image = examples::makeMipMappedImage(generateSmallTexture(filename, texSize, i), texSize, texSize);
             }
-        } else {
-            generateSmallTexture(filename, texSize, i);
-            handle = loader.createTexture(filename, desc);
-        }
-
-        if (!handle.valid) {
-            std::cerr << "Failed to create texture: " << filename << ": "
-                      << hip_demand::getErrorString(handle.error) << "\n";
+            textureIds.push_back(loader.createTexture(image, desc));
+        } catch (const std::exception& e) {
+            std::cerr << "Failed to create texture: " << filename << ": " << e.what() << "\n";
             return 1;
         }
-        textureIds.push_back(handle.id);
     }
 
     const int width = 1920;
@@ -128,21 +128,24 @@ int main() {
     HIP_CHECK(hipMalloc(&d_textureIds, textureIds.size() * sizeof(uint32_t)));
     HIP_CHECK(hipMemcpy(d_textureIds, textureIds.data(), textureIds.size() * sizeof(uint32_t), hipMemcpyHostToDevice));
 
-    hipStream_t stream;
-    HIP_CHECK(hipStreamCreate(&stream));
+    // The stream is declared after the loader: it is synchronized and destroyed before the loader.
+    examples::LaunchStream launchStream;
+    hipStream_t stream = launchStream.stream;
 
     int maxPasses = 16;
 
     for (int pass = 0; pass < maxPasses; ++pass) {
-        loader.launchPrepare(stream);
-        auto ctx = loader.getDeviceContext();
+        // The loader fills the block. The kernel takes the device context out of it.
+        hip_demand::DeviceContextBlock block;
+        loader.launchPrepare(stream, block);
+        examples::requireHardwareBlock(block);
 
         int numTex = static_cast<int>(textureIds.size());
         int k_width = width;
         int k_height = height;
         int k_pass = pass;
 
-        void* args[] = { &ctx, &d_output, &k_width, &k_height, &d_textureIds, &numTex, &k_pass };
+        void* args[] = { &block, &d_output, &k_width, &k_height, &d_textureIds, &numTex, &k_pass };
 
         dim3 blockSize(16, 16);
         dim3 gridSize((width + blockSize.x - 1) / blockSize.x,
@@ -159,14 +162,15 @@ int main() {
 
         HIP_CHECK(hipStreamSynchronize(stream));
 
-        // Async process of texture requests
-        auto ticket = loader.processRequestsAsync(stream, ctx);
+        // The request pass of the launch
+        hip_demand::Ticket ticket = loader.processRequests(stream, block);
         ticket.wait();
-        size_t requests = loader.getRequestCount();
+        const hip_demand::Statistics stats = loader.getStatistics();
+        size_t requests = stats.numRequests;
         std::cout << "Pass " << (pass + 1) << ": " << requests << " requests processed, resident="
-                  << loader.getResidentTextureCount() << " mem="
-                  << (loader.getTotalTextureMemory() / (1024*1024)) << "MB";
-        if (loader.hadRequestOverflow()) std::cout << " (overflow)";
+                  << stats.numResidentTextures << " mem="
+                  << (stats.residentTextureBytes / (1024*1024)) << "MB";
+        if (stats.requestOverflow) std::cout << " (overflow)";
         std::cout << "\n";
     }
 
@@ -185,6 +189,8 @@ int main() {
 
     HIP_WARN(hipFree(d_output));
     HIP_WARN(hipFree(d_textureIds));
-    HIP_WARN(hipStreamDestroy(stream));
     return 0;
+} catch (const std::exception& e) {
+    std::cerr << "Error: " << e.what() << "\n";
+    return 1;
 }

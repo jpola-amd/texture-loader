@@ -22,6 +22,12 @@ cmake_install.cmake
 *.cmake
 !CMakeLists.txt
 !cmake/FindHIP.cmake
+!cmake/VcpkgBootstrap.cmake
+!cmake/Mempulse.cmake
+!cmake/EmbedCodeObject.cmake
+!tests/VcpkgBootstrapTests.cmake
+external/vcpkg/
+vcpkg_installed/
 
 # Local configuration (user-specific paths)
 cmake_configure_vs17.cmd
@@ -37,14 +43,13 @@ cmake_configure_*.cmd
 *.so
 *.a
 *.lib
+!external/mempulse/**
 
 # IDE
 .vscode/
 .idea/
 
 # Generated images
-*.png
-*.jpg
 *.bmp
 
 # OS
@@ -53,3 +58,4 @@ Thumbs.db
 
 install/
 dist/
+graphify-out/

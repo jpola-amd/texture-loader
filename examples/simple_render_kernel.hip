@@ -4,7 +4,7 @@
 using namespace hip_demand;
 
 __global__ void renderKernel(
-    DeviceContext ctx,
+    DeviceContextBlock block,
     float4* output,
     int width, int height,
     const uint32_t* textureIds,
@@ -15,6 +15,9 @@ __global__ void renderKernel(
     int y = blockIdx.y * blockDim.y + threadIdx.y;
     
     if (x >= width || y >= height) return;
+
+    // The device context of the hardware backend, out of the block of the launch.
+    const DeviceContext& ctx = hip_demand::deviceContext(block);
     
     int idx = y * width + x;
     
@@ -52,7 +55,7 @@ __global__ void renderKernel(
 // Export the kernel directly with C linkage to prevent name mangling
 // This allows hipModuleGetFunction to find it by name
 extern "C" __global__ void renderKernelWrapper(
-    DeviceContext ctx,
+    DeviceContextBlock block,
     float4* output,
     int width, int height,
     const uint32_t* textureIds,
@@ -64,6 +67,9 @@ extern "C" __global__ void renderKernelWrapper(
     int y = blockIdx.y * blockDim.y + threadIdx.y;
     
     if (x >= width || y >= height) return;
+
+    // The device context of the hardware backend, out of the block of the launch.
+    const DeviceContext& ctx = hip_demand::deviceContext(block);
     
     int idx = y * width + x;
     

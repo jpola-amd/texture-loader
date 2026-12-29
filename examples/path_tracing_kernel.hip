@@ -233,7 +233,7 @@ __device__ HitInfo traceScene(const Ray& ray) {
 // Sample texture with demand loading
 __device__ Vec3 sampleMaterial(int materialId, float u, float v,
                                 const uint32_t* textureIds, int numTextures,
-                                hip_demand::DeviceContext& ctx, bool& requested) {
+                                const hip_demand::DeviceContext& ctx, bool& requested) {
     // Map material to texture (cycle through available textures)
     int texIdx = materialId % numTextures;
     uint32_t texId = textureIds[texIdx];
@@ -276,7 +276,7 @@ __device__ Vec3 getEmission(int materialId, const Vec3& point) {
 
 // Path trace a single ray
 __device__ Vec3 pathTrace(Ray ray, const uint32_t* textureIds, int numTextures,
-                          hip_demand::DeviceContext& ctx, uint32_t& seed,
+                          const hip_demand::DeviceContext& ctx, uint32_t& seed,
                           int maxBounces, bool& anyRequested) {
     Vec3 throughput(1.0f);
     Vec3 radiance(0.0f);
@@ -345,7 +345,7 @@ extern "C" __device__ void pathTraceKernel(
     int numTextures,
     int maxBounces,
     float cameraAngle,
-    hip_demand::DeviceContext ctx
+    const hip_demand::DeviceContext& ctx
 ) {
     int x = blockIdx.x * blockDim.x + threadIdx.x;
     int y = blockIdx.y * blockDim.y + threadIdx.y;
@@ -432,8 +432,9 @@ extern "C" __global__ void pathTraceKernelWrapper(
     int numTextures,
     int maxBounces,
     float cameraAngle,
-    hip_demand::DeviceContext ctx
+    hip_demand::DeviceContextBlock block
 ) {
+    // The device context of the hardware backend, out of the block of the launch.
     pathTraceKernel(output, accumulator, width, height, sampleIndex, samplesPerPixel,
-                    textureIds, numTextures, maxBounces, cameraAngle, ctx);
+                    textureIds, numTextures, maxBounces, cameraAngle, hip_demand::deviceContext(block));
 }

@@ -10,6 +10,7 @@
 
 #ifdef USE_OIIO
 #include "ImageSource/ImageSource.h"
+#include "ImageSource/MipMapImageSource.h"
 #include "ImageSource/OIIOReader.h"
 #include "ImageSource/TextureInfo.h"
 #endif
@@ -24,7 +25,7 @@ void testImageFormat(const std::string& filename) {
     
 #ifdef USE_OIIO
     try {
-        auto imgSrc = hip_demand::createImageSource(filename);
+        auto imgSrc = std::make_unique<hip_demand::OIIOReader>( filename );
         if (!imgSrc) {
             std::cout << "ERROR: Failed to create ImageSource" << std::endl;
             return;
@@ -122,28 +123,40 @@ void testWithDemandLoader(const std::string& filename) {
     std::cout << "\nTesting with DemandTextureLoader: " << filename << std::endl;
     std::cout << std::string(80, '-') << std::endl;
     
-    hip_demand::LoaderOptions options;
-    options.maxTextureMemory = 512 * 1024 * 1024;  // 512 MB
-    options.maxTextures = 100;
-    options.enableEviction = false;
-    
-    hip_demand::DemandTextureLoader loader(options);
-    
-    hip_demand::TextureDesc desc;
-    desc.generateMipmaps = true;
-    desc.filterMode = hipFilterModeLinear;
-    
-    auto handle = loader.createTexture(filename, desc);
-    
-    if (handle.valid) {
+#ifdef USE_OIIO
+    // The loader has no error code: a function that fails throws.
+    try {
+        hip_demand::Options options;
+        options.backend = hip_demand::Backend::HardwareTextures;
+        options.maxTextureBytes = 512 * 1024 * 1024;  // 512 MB
+        options.maxTextures = 100;
+        options.enableEviction = false;
+
+        hip_demand::DemandTextureLoader loader(options);
+
+        hip_demand::TextureDescriptor desc;
+        desc.filterMode = hipFilterModeLinear;
+
+        // The loader takes an image source, and it builds no mip level. createImageSource()
+        // makes the image source of a file with OpenImageIO. createMipMapImageSource() opens
+        // the image, and gives an image that has one level its full mip chain. It throws when
+        // the file does not open.
+        std::shared_ptr<hip_demand::ImageSource> image =
+            hip_demand::createMipMapImageSource(std::shared_ptr<hip_demand::ImageSource>(hip_demand::createImageSource(filename)));
+
+        const uint32_t id = loader.createTexture(image, desc);
+        const hip_demand::TextureInfo& info = image->getInfo();
+
         std::cout << "[OK] Texture created successfully" << std::endl;
-        std::cout << "  Texture ID:  " << handle.id << std::endl;
-        std::cout << "  Resolution:  " << handle.width << " x " << handle.height << std::endl;
-        std::cout << "  Channels:    " << handle.channels << std::endl;
-    } else {
-        std::cout << "[ERROR] Failed to create texture: " 
-                  << hip_demand::getErrorString(handle.error) << std::endl;
+        std::cout << "  Texture ID:  " << id << std::endl;
+        std::cout << "  Resolution:  " << info.width << " x " << info.height << std::endl;
+        std::cout << "  Channels:    " << info.numChannels << std::endl;
+    } catch (const std::exception& e) {
+        std::cout << "[ERROR] Failed to create texture: " << e.what() << std::endl;
     }
+#else
+    std::cout << "ERROR: Compiled without OpenImageIO support" << std::endl;
+#endif
 }
 
 int main(int argc, char** argv) {
@@ -221,7 +234,6 @@ int main(int argc, char** argv) {
     std::cout << "  [+] BMP       - Windows Bitmap" << std::endl;
     std::cout << "  [+] DPX       - Digital Picture Exchange" << std::endl;
     std::cout << "  [+] And 100+ more via OIIO plugins" << std::endl;
-    std::cout << "\nAll formats are automatically converted to UINT8 RGBA for GPU upload." << std::endl;
     printSeparator();
     
     return 0;

@@ -5,7 +5,7 @@ using namespace hip_demand;
 
 // Simple kernel that requests textures for benchmarking
 __device__ void benchmarkKernel(
-    DeviceContext ctx,
+    const DeviceContext& ctx,
     const uint32_t* textureIds,
     int numTextureIds,
     int numRequesters,
@@ -34,11 +34,12 @@ __device__ void benchmarkKernel(
 }
 
 extern "C" __global__ void benchmarkKernelWrapper(
-    DeviceContext ctx,
+    DeviceContextBlock block,
     const uint32_t* textureIds,
     int numTextureIds,
     int numRequesters,
     int iterations)
 {
-    benchmarkKernel(ctx, textureIds, numTextureIds, numRequesters, iterations);
+    // The device context of the hardware backend, out of the block of the launch.
+    benchmarkKernel(hip_demand::deviceContext(block), textureIds, numTextureIds, numRequesters, iterations);
 }

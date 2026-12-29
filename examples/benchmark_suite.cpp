@@ -1,6 +1,7 @@
 #include <hip/hip_runtime.h>
 #include "DemandLoading/DemandTextureLoader.h"
 #include "DemandLoading/Logging.h"
+#include "example_utils.h"
 #include "hip_check.h"
 #include <iostream>
 #include <chrono>
@@ -28,9 +29,9 @@ static std::string resolveKernelPath(const char* argv0) {
     return "benchmark_kernel.co";
 }
 
-// Simple kernel that just requests textures
+// Simple kernel that just requests textures. It takes the device context out of the block.
 extern "C" __global__ void benchmarkKernelWrapper(
-    DeviceContext ctx,
+    DeviceContextBlock block,
     const uint32_t* textureIds,
     int numTextureIds,
     int numRequesters,
@@ -83,16 +84,19 @@ void benchmark_launch_prepare(DemandTextureLoader& loader, hipStream_t stream, i
     std::vector<double> samples;
     samples.reserve(iterations);
     
+    // The loader fills the block in each launchPrepare().
+    DeviceContextBlock block;
+
     // Warmup
     for (int i = 0; i < 10; ++i) {
-        loader.launchPrepare(stream);
+        loader.launchPrepare(stream, block);
         HIP_CHECK(hipStreamSynchronize(stream));
     }
     
     // Measure
     for (int i = 0; i < iterations; ++i) {
         auto start = high_resolution_clock::now();
-        loader.launchPrepare(stream);
+        loader.launchPrepare(stream, block);
         HIP_CHECK(hipStreamSynchronize(stream));
         auto end = high_resolution_clock::now();
         
@@ -114,26 +118,32 @@ void benchmark_launch_prepare(DemandTextureLoader& loader, hipStream_t stream, i
     std::cout << "  Note: Run with --debug to see actual bytes copied per frame.\n";
 }
 
-// Benchmark 2: Async overlap
-void benchmark_async_overlap(DemandTextureLoader& loader, hipStream_t stream,
+// Benchmark 2: Overlap of the request pass with CPU work.
+// The loader has one request pass: processRequests() returns a ticket, and Ticket::wait() waits
+// for the pass. With hardware textures the pass does its work inside processRequests(), so the
+// ticket is complete when the call returns, and CPU work before wait() cannot overlap with the
+// pass. With the VMM backend the pass runs on the threads of the loader. This benchmark
+// measures which of the two the loader of this program does.
+void benchmark_pass_overlap(DemandTextureLoader& loader, hipStream_t stream,
                               hipModule_t module, hipFunction_t kernel,
                               uint32_t* d_textureIds, int numTextures, int numRequesters) {
-    std::cout << "\n=== Benchmark 2: Async Processing Overlap ===\n";
-    std::cout << "Measuring whether background loading overlaps with CPU work...\n";
+    std::cout << "\n=== Benchmark 2: Request Pass Overlap ===\n";
+    std::cout << "Measuring whether the request pass overlaps with CPU work before Ticket::wait()...\n";
     
     const int cpuWorkMicros = 5000; // 5ms of artificial CPU work
     const int passes = 20;
     
-    // Scenario A: Call processRequestsAsync and wait immediately (no overlap)
+    // Scenario A: Call processRequests and wait immediately (no overlap)
     auto start_no_overlap = high_resolution_clock::now();
     for (int pass = 0; pass < passes; ++pass) {
-        loader.launchPrepare(stream);
-        auto ctx = loader.getDeviceContext();
+        DeviceContextBlock block;
+        loader.launchPrepare(stream, block);
+        examples::requireHardwareBlock(block);
         
         int k_numTextureIds = numTextures;
         int k_numRequesters = numRequesters;
         int k_iterations = 100;
-        void* args[] = { &ctx, &d_textureIds, &k_numTextureIds, &k_numRequesters, &k_iterations };
+        void* args[] = { &block, &d_textureIds, &k_numTextureIds, &k_numRequesters, &k_iterations };
         
         dim3 blockSize(256);
         dim3 gridSize(64);
@@ -142,24 +152,25 @@ void benchmark_async_overlap(DemandTextureLoader& loader, hipStream_t stream,
                               blockSize.x, blockSize.y, blockSize.z,
                               0, stream, args, nullptr));
 
-        // No explicit stream sync needed here: processRequestsAsync records an event on
-        // the render stream and ensures the copy/processing waits on it.
-        auto ticket = loader.processRequestsAsync(stream, ctx);
+        // No explicit stream sync needed here: processRequests() reads the requests on the
+        // render stream, after the kernel.
+        Ticket ticket = loader.processRequests(stream, block);
         ticket.wait(); // Wait immediately - no CPU work
     }
     auto end_no_overlap = high_resolution_clock::now();
     double time_no_overlap_ms = duration_cast<microseconds>(end_no_overlap - start_no_overlap).count() / 1000.0;
     
-    // Scenario B: Do CPU work between async call and wait (potential overlap)
+    // Scenario B: Do CPU work between processRequests and wait (potential overlap)
     auto start_with_overlap = high_resolution_clock::now();
     for (int pass = 0; pass < passes; ++pass) {
-        loader.launchPrepare(stream);
-        auto ctx = loader.getDeviceContext();
+        DeviceContextBlock block;
+        loader.launchPrepare(stream, block);
+        examples::requireHardwareBlock(block);
         
         int k_numTextureIds = numTextures;
         int k_numRequesters = numRequesters;
         int k_iterations = 100;
-        void* args[] = { &ctx, &d_textureIds, &k_numTextureIds, &k_numRequesters, &k_iterations };
+        void* args[] = { &block, &d_textureIds, &k_numTextureIds, &k_numRequesters, &k_iterations };
         
         dim3 blockSize(256);
         dim3 gridSize(64);
@@ -168,8 +179,7 @@ void benchmark_async_overlap(DemandTextureLoader& loader, hipStream_t stream,
                               blockSize.x, blockSize.y, blockSize.z,
                               0, stream, args, nullptr));
 
-        // Let the async request pipeline wait on the stream dependency.
-        auto ticket = loader.processRequestsAsync(stream, ctx);
+        Ticket ticket = loader.processRequests(stream, block);
         
         // Simulate CPU work (e.g., preparing next frame, UI updates, etc.)
         auto cpu_start = high_resolution_clock::now();
@@ -193,11 +203,12 @@ void benchmark_async_overlap(DemandTextureLoader& loader, hipStream_t stream,
     const double overlap_ratio = (max_possible_overlap_ms > 0.0) ? (overlap_benefit / max_possible_overlap_ms) : 0.0;
 
     if (overlap_ratio > 0.85) {
-        std::cout << "  [PASS] Strong overlap (~" << (overlap_ratio * 100.0) << "% of max possible, " << overlap_benefit << " ms).\n";
+        std::cout << "  [INFO] Strong overlap (~" << (overlap_ratio * 100.0) << "% of max possible, " << overlap_benefit << " ms): the pass runs beside the CPU work.\n";
     } else if (overlap_ratio > 0.30) {
-        std::cout << "  [WARN] Partial overlap (~" << (overlap_ratio * 100.0) << "% of max possible, " << overlap_benefit << " ms).\n";
+        std::cout << "  [INFO] Partial overlap (~" << (overlap_ratio * 100.0) << "% of max possible, " << overlap_benefit << " ms).\n";
     } else {
-        std::cout << "  [WARN] Little overlap (~" << (overlap_ratio * 100.0) << "%). Check stream/event wiring.\n";
+        // A ratio below zero is noise of the two timings: it reads as no overlap.
+        std::cout << "  [INFO] Little overlap (~" << (std::max(0.0, overlap_ratio) * 100.0) << "%): the pass does its work inside processRequests(), as the hardware backend does.\n";
     }
 }
 
@@ -206,9 +217,10 @@ void benchmark_load_throughput(const std::string& kernelPath, int textureCount) 
     std::cout << "\n=== Benchmark 3: Texture Load Throughput ===\n";
     std::cout << "Loading " << textureCount << " textures and measuring time...\n";
     
-    LoaderOptions opts;
+    Options opts;
+    opts.backend = Backend::HardwareTextures;
     opts.maxTextures = textureCount + 100;
-    opts.maxTextureMemory = 0; // Unlimited
+    opts.maxTextureBytes = 0; // Unlimited
     opts.enableEviction = false;
     
     DemandTextureLoader loader(opts);
@@ -231,27 +243,27 @@ void benchmark_load_throughput(const std::string& kernelPath, int textureCount) 
             }
         }
         
-        TextureDesc desc;
+        // The loader takes its pixels from an image source, and it builds no mip level: the
+        // image source gives the levels of the texture.
+        TextureDescriptor desc;
 #if defined(__LINUX__)
-        desc.generateMipmaps = false;
+        std::shared_ptr<ImageSource> image = std::make_shared<examples::MemoryImage>(pixels, texSize, texSize);
         std::cout << "Mipmaps are not supported on linux.\n";
 #else
-        desc.generateMipmaps = true;
+        std::shared_ptr<ImageSource> image = examples::makeMipMappedImage(pixels, texSize, texSize);
 #endif
 
-        auto handle = loader.createTextureFromMemory(pixels.data(), texSize, texSize, 4, desc);
-        if (handle.valid) {
-            textureIds.push_back(handle.id);
-        }
+        textureIds.push_back(loader.createTexture(image, desc));
     }
     auto create_end = high_resolution_clock::now();
     double create_time_ms = duration_cast<milliseconds>(create_end - create_start).count();
     
     std::cout << "  Texture creation: " << create_time_ms << " ms\n";
     
-    // Now trigger loading by requesting all textures
-    hipStream_t stream;
-    HIP_CHECK(hipStreamCreate(&stream));
+    // Now trigger loading by requesting all textures.
+    // The stream is declared after the loader: it is synchronized and destroyed before the loader.
+    examples::LaunchStream launchStream;
+    hipStream_t stream = launchStream.stream;
     
     uint32_t* d_textureIds;
     HIP_CHECK(hipMalloc(&d_textureIds, textureIds.size() * sizeof(uint32_t)));
@@ -263,27 +275,26 @@ void benchmark_load_throughput(const std::string& kernelPath, int textureCount) 
     if (hipModuleLoad(&module, kernelPath.c_str()) != hipSuccess) {
         std::cerr << "Failed to load kernel module\n";
         HIP_WARN(hipFree(d_textureIds));
-        HIP_WARN(hipStreamDestroy(stream));
         return;
     }
     if (hipModuleGetFunction(&kernel, module, "benchmarkKernelWrapper") != hipSuccess) {
         std::cerr << "Failed to get kernel function\n";
         HIP_WARN(hipModuleUnload(module));
         HIP_WARN(hipFree(d_textureIds));
-        HIP_WARN(hipStreamDestroy(stream));
         return;
     }
     
     auto load_start = high_resolution_clock::now();
     
     // First pass: trigger all texture loads
-    loader.launchPrepare(stream);
-    auto ctx = loader.getDeviceContext();
+    DeviceContextBlock block;
+    loader.launchPrepare(stream, block);
+    examples::requireHardwareBlock(block);
     
     int k_numTextureIds = static_cast<int>(textureIds.size());
     int k_numRequesters = static_cast<int>(textureIds.size());
     int k_iterations = 1;
-    void* args[] = { &ctx, &d_textureIds, &k_numTextureIds, &k_numRequesters, &k_iterations };
+    void* args[] = { &block, &d_textureIds, &k_numTextureIds, &k_numRequesters, &k_iterations };
     
     dim3 blockSize(256);
     dim3 gridSize((textureCount + blockSize.x - 1) / blockSize.x);
@@ -293,7 +304,10 @@ void benchmark_load_throughput(const std::string& kernelPath, int textureCount) 
                           0, stream, args, nullptr));
 
     // processRequests() performs the required stream synchronization internally.
-    size_t loaded = loader.processRequests(stream, ctx);
+    // A complete ticket does not say that each texture is resident: the statistics say it.
+    loader.processRequests(stream, block).wait();
+    const Statistics stats = loader.getStatistics();
+    size_t loaded = stats.numResidentTextures;
     
     auto load_end = high_resolution_clock::now();
     double load_time_ms = duration_cast<milliseconds>(load_end - load_start).count();
@@ -310,7 +324,7 @@ void benchmark_load_throughput(const std::string& kernelPath, int textureCount) 
     } else {
         std::cout << "  Average per texture: (n/a)\n";
     }
-    std::cout << "  Total GPU memory: " << (loader.getTotalTextureMemory() / (1024.0 * 1024.0)) << " MB\n";
+    std::cout << "  Total GPU memory: " << (stats.residentTextureBytes / (1024.0 * 1024.0)) << " MB\n";
     
     if (loaded / (load_time_ms / 1000.0) > 100) {
         std::cout << "  [PASS] Good throughput!\n";
@@ -322,7 +336,6 @@ void benchmark_load_throughput(const std::string& kernelPath, int textureCount) 
     
     HIP_WARN(hipFree(d_textureIds));
     HIP_WARN(hipModuleUnload(module));
-    HIP_WARN(hipStreamDestroy(stream));
 }
 
 // Benchmark 4: Request processing overhead
@@ -330,20 +343,21 @@ void benchmark_request_processing(DemandTextureLoader& loader, hipStream_t strea
                                    hipModule_t module, hipFunction_t kernel,
                                    uint32_t* d_textureIds, int numTextures, int numRequesters) {
     std::cout << "\n=== Benchmark 4: Request Processing Overhead ===\n";
-    std::cout << "Measuring processRequests() vs processRequestsAsync() performance...\n";
+    std::cout << "Measuring processRequests() and the wait of its ticket...\n";
     
     const int iterations = 100;
     
-    // Sync version
-    std::vector<double> sync_samples;
+    // The loader has one request pass. The sample is the call and the wait of its ticket.
+    std::vector<double> samples;
     for (int i = 0; i < iterations; ++i) {
-        loader.launchPrepare(stream);
-        auto ctx = loader.getDeviceContext();
+        DeviceContextBlock block;
+        loader.launchPrepare(stream, block);
+        examples::requireHardwareBlock(block);
         
         int k_numTextureIds = numTextures;
         int k_numRequesters = numRequesters;
         int k_iterations = 50;
-        void* args[] = { &ctx, &d_textureIds, &k_numTextureIds, &k_numRequesters, &k_iterations };
+        void* args[] = { &block, &d_textureIds, &k_numTextureIds, &k_numRequesters, &k_iterations };
         
         dim3 blockSize(256);
         dim3 gridSize(64);
@@ -354,58 +368,18 @@ void benchmark_request_processing(DemandTextureLoader& loader, hipStream_t strea
 
         // processRequests() performs a stream sync internally.
         auto start = high_resolution_clock::now();
-        loader.processRequests(stream, ctx);
-        auto end = high_resolution_clock::now();
-        
-        sync_samples.push_back(duration_cast<nanoseconds>(end - start).count() / 1000.0);
-    }
-    
-    // Async version
-    std::vector<double> async_samples;
-    for (int i = 0; i < iterations; ++i) {
-        loader.launchPrepare(stream);
-        auto ctx = loader.getDeviceContext();
-        
-        int k_numTextureIds = numTextures;
-        int k_numRequesters = numRequesters;
-        int k_iterations = 50;
-        void* args[] = { &ctx, &d_textureIds, &k_numTextureIds, &k_numRequesters, &k_iterations };
-        
-        dim3 blockSize(256);
-        dim3 gridSize(64);
-        
-        HIP_CHECK(hipModuleLaunchKernel(kernel, gridSize.x, gridSize.y, gridSize.z,
-                              blockSize.x, blockSize.y, blockSize.z,
-                              0, stream, args, nullptr));
-
-        // processRequestsAsync() establishes stream dependencies via events.
-        auto start = high_resolution_clock::now();
-        auto ticket = loader.processRequestsAsync(stream, ctx);
+        Ticket ticket = loader.processRequests(stream, block);
         ticket.wait();
         auto end = high_resolution_clock::now();
         
-        async_samples.push_back(duration_cast<nanoseconds>(end - start).count() / 1000.0);
+        samples.push_back(duration_cast<nanoseconds>(end - start).count() / 1000.0);
     }
     
-    auto sync_result = analyze("processRequests (sync)", sync_samples);
-    auto async_result = analyze("processRequestsAsync (async)", async_samples);
-    
-    sync_result.print();
-    async_result.print();
-    
-    double overhead = async_result.mean_us - sync_result.mean_us;
-    std::cout << "  Async overhead: " << overhead << " us\n";
-    
-    if (overhead < 10.0) {
-        std::cout << "  [PASS] Excellent! Minimal async overhead with worker thread.\n";
-    } else if (overhead < 50.0) {
-        std::cout << "  [WARN] Moderate overhead. Worker thread is helping.\n";
-    } else {
-        std::cout << "  [WARN] High overhead. Check worker thread implementation.\n";
-    }
+    auto result = analyze("processRequests + Ticket::wait", samples);
+    result.print();
 }
 
-int main(int argc, char** argv) {
+int main(int argc, char** argv) try {
     // Parse command line: --debug enables debug logging
     bool enableDebug = false;
     int requesters = 256; // default request pressure for Bench 2/4
@@ -444,17 +418,18 @@ int main(int argc, char** argv) {
     std::cout << "Memory: " << (prop.totalGlobalMem / (1024.0 * 1024.0 * 1024.0)) << " GB\n";
     
     // Setup
-    LoaderOptions opts;
+    Options opts;
+    opts.backend = Backend::HardwareTextures;
     opts.maxTextures = 512;
-    opts.maxTextureMemory = 512 * 1024 * 1024; // 512 MB
+    opts.maxTextureBytes = 512 * 1024 * 1024; // 512 MB
+    opts.maxRequests = 1024;
     opts.enableEviction = true;
     
     DemandTextureLoader loader(opts);
 
     const std::string kernelPath = resolveKernelPath((argc > 0) ? argv[0] : nullptr);
-    // Keep requesters within the default maxRequestsPerLaunch (1024) unless the user has
-    // explicitly built the loader with a higher cap.
-    requesters = std::min(requesters, 1024);
+    // Keep requesters within Options::maxRequests of this loader.
+    requesters = std::min(requesters, static_cast<int>(opts.maxRequests));
 
     std::cout << "\nRun config: kernel=\"" << kernelPath << "\" requesters=" << requesters << "\n";
     
@@ -475,14 +450,14 @@ int main(int argc, char** argv) {
             }
         }
         
-        auto handle = loader.createTextureFromMemory(pixels.data(), texSize, texSize, 4);
-        if (handle.valid) {
-            textureIds.push_back(handle.id);
-        }
+        // The loader takes its pixels from an image source, and it builds no mip level: the
+        // image source gives the full mip chain.
+        textureIds.push_back(loader.createTexture(examples::makeMipMappedImage(pixels, texSize, texSize), TextureDescriptor{}));
     }
     
-    hipStream_t stream;
-    HIP_CHECK(hipStreamCreate(&stream));
+    // The stream is declared after the loader: it is synchronized and destroyed before the loader.
+    examples::LaunchStream launchStream;
+    hipStream_t stream = launchStream.stream;
     
     uint32_t* d_textureIds;
     HIP_CHECK(hipMalloc(&d_textureIds, textureIds.size() * sizeof(uint32_t)));
@@ -494,45 +469,46 @@ int main(int argc, char** argv) {
     if (hipModuleLoad(&module, kernelPath.c_str()) != hipSuccess) {
         std::cerr << "Failed to load " << kernelPath << "\n";
         HIP_WARN(hipFree(d_textureIds));
-        HIP_WARN(hipStreamDestroy(stream));
         return 1;
     }
     if (hipModuleGetFunction(&kernel, module, "benchmarkKernelWrapper") != hipSuccess) {
         std::cerr << "Failed to get kernel function\n";
         HIP_WARN(hipModuleUnload(module));
         HIP_WARN(hipFree(d_textureIds));
-        HIP_WARN(hipStreamDestroy(stream));
         return 1;
     }
     
     // Initial pass to load textures
-    loader.launchPrepare(stream);
-    auto ctx = loader.getDeviceContext();
+    DeviceContextBlock block;
+    loader.launchPrepare(stream, block);
+    examples::requireHardwareBlock(block);
     int k_numTextureIds = numTextures;
     int k_numRequesters = numTextures;
     int k_iterations = 1;
-    void* args[] = { &ctx, &d_textureIds, &k_numTextureIds, &k_numRequesters, &k_iterations };
+    void* args[] = { &block, &d_textureIds, &k_numTextureIds, &k_numRequesters, &k_iterations };
     dim3 blockSize(256);
     dim3 gridSize(64);
     HIP_CHECK(hipModuleLaunchKernel(kernel, gridSize.x, gridSize.y, gridSize.z,
                           blockSize.x, blockSize.y, blockSize.z,
                           0, stream, args, nullptr));
-    loader.processRequests(stream, ctx);
+    loader.processRequests(stream, block).wait();
     
     // Run benchmarks
     benchmark_launch_prepare(loader, stream, 1000);
-    benchmark_async_overlap(loader, stream, module, kernel, d_textureIds, numTextures, requesters);
+    benchmark_pass_overlap(loader, stream, module, kernel, d_textureIds, numTextures, requesters);
     benchmark_request_processing(loader, stream, module, kernel, d_textureIds, numTextures, requesters);
     benchmark_load_throughput(kernelPath, 500);
     
     // Cleanup
     HIP_WARN(hipFree(d_textureIds));
     HIP_WARN(hipModuleUnload(module));
-    HIP_WARN(hipStreamDestroy(stream));
     
     std::cout << "\n=================================================\n";
     std::cout << "  Benchmark Suite Complete\n";
     std::cout << "=================================================\n";
     
     return 0;
+} catch (const std::exception& e) {
+    std::cerr << "Error: " << e.what() << "\n";
+    return 1;
 }

@@ -1,120 +1,96 @@
 // SPDX-License-Identifier: MIT
-// DemandTextureLoader public API implementation
+// The one loader class: it makes the implementation of a backend, and forwards each call to it.
 
 #include <hip/hip_runtime.h>
-#include <DemandLoading/DemandTextureLoader.h>
+
 #include "DemandTextureLoaderImpl.h"
+#include "LoaderImpl.h"
+#include "vmm/DemandTextureLoaderImpl.h"
+#include <DemandLoading/DemandTextureLoader.h>
+#include <stdexcept>
+#include <string>
+
 namespace hip_demand {
 
-// -----------------------------------------------------------------------------
-// Error String Conversion
-// -----------------------------------------------------------------------------
+DemandTextureLoader::DemandTextureLoader( const Options& options, uint32_t interfaceVersion, size_t optionsBytes )
+{
+    // The guard comes first. A client that was compiled with another header can have another layout of Options: the
+    // library must not read a field of such options, also not the tag.
+    if( interfaceVersion != InterfaceVersion || optionsBytes != sizeof( Options ) )
+        throw std::invalid_argument(
+            "hip_demand: the client was compiled with another header of the loader: it has InterfaceVersion "
+            + std::to_string( interfaceVersion ) + " and " + std::to_string( optionsBytes )
+            + " bytes of Options, and the library has InterfaceVersion " + std::to_string( InterfaceVersion ) + " and "
+            + std::to_string( sizeof( Options ) ) + " bytes" );
 
-const char* getErrorString(LoaderError error) {
-    switch (error) {
-        case LoaderError::Success:            return "Success";
-        case LoaderError::InvalidTextureId:   return "Invalid texture ID";
-        case LoaderError::MaxTexturesExceeded: return "Maximum textures exceeded";
-        case LoaderError::FileNotFound:       return "File not found";
-        case LoaderError::ImageLoadFailed:    return "Image load failed";
-        case LoaderError::OutOfMemory:        return "Out of memory";
-        case LoaderError::InvalidParameter:   return "Invalid parameter";
-        case LoaderError::HipError:           return "HIP error";
-        default:                              return "Unknown error";
+    // The one place that selects the backend. Each implementation examines its options before its first HIP call,
+    // and it still refuses a tag that is not its own.
+    switch( options.backend )
+    {
+        case Backend::HardwareTextures:
+            impl_ = std::make_unique<hardware::DemandTextureLoaderImpl>( options );
+            break;
+        case Backend::Vmm: {
+            // The two steps of the VMM implementation. If init() throws, the destructor of the implementation frees
+            // what the constructor made.
+            auto loader = std::make_unique<vmm::DemandTextureLoaderImpl>( options );
+            loader->init();
+            impl_ = std::move( loader );
+            break;
+        }
+        default:
+            throw std::invalid_argument( "hip_demand: Options::backend names no backend, got "
+                                         + std::to_string( static_cast<uint32_t>( options.backend ) ) );
     }
 }
 
-// -----------------------------------------------------------------------------
-// Public API - Forward to Impl
-// -----------------------------------------------------------------------------
-
-DemandTextureLoader::DemandTextureLoader(const LoaderOptions& options)
-    : impl_(std::make_unique<Impl>(options)) {}
-
-DemandTextureLoader::~DemandTextureLoader() = default;
-
-TextureHandle DemandTextureLoader::createTexture(const std::string& filename,
-                                                 const TextureDesc& desc) {
-    return impl_->createTexture(filename, desc);
+DemandTextureLoader::~DemandTextureLoader()
+{
+    // An aborted implementation of each backend stays alive, with all that it holds. Its destructor makes HIP
+    // calls and joins the threads of the loader, and after a GPU fault neither can have an end. A thread of the
+    // loader or the stream callback of a pass can also still come to the implementation after abort().
+    if( impl_ && impl_->isAborted() )
+        (void)impl_.release();
 }
 
-TextureHandle DemandTextureLoader::createTexture(std::shared_ptr<ImageSource> imageSource,
-                                                 const TextureDesc& desc) {
-    return impl_->createTexture(std::move(imageSource), desc);
+uint32_t DemandTextureLoader::createTexture( std::shared_ptr<ImageSource> imageSource, const TextureDescriptor& desc )
+{
+    return impl_->createTexture( std::move( imageSource ), desc );
 }
 
-TextureHandle DemandTextureLoader::createTextureFromMemory(const void* data,
-                                                           int width, int height, int channels,
-                                                           const TextureDesc& desc) {
-    return impl_->createTextureFromMemory(data, width, height, channels, desc);
+void DemandTextureLoader::launchPrepare( hipStream_t stream, DeviceContextBlock& block )
+{
+    impl_->launchPrepare( stream, block );
 }
 
-void DemandTextureLoader::launchPrepare(hipStream_t stream) {
-    impl_->launchPrepare(stream);
+Ticket DemandTextureLoader::processRequests( hipStream_t stream, const DeviceContextBlock& block )
+{
+    return impl_->processRequests( stream, block );
 }
 
-DeviceContext DemandTextureLoader::getDeviceContext() const {
-    return impl_->getDeviceContext();
+Statistics DemandTextureLoader::getStatistics() const
+{
+    return impl_->getStatistics();
 }
 
-size_t DemandTextureLoader::processRequests(hipStream_t stream, const DeviceContext& deviceContext) {
-    return impl_->processRequests(stream, deviceContext);
+void DemandTextureLoader::unloadTexture( uint32_t textureId )
+{
+    impl_->unloadTexture( textureId );
 }
 
-Ticket DemandTextureLoader::processRequestsAsync(hipStream_t stream, const DeviceContext& deviceContext) {
-    return impl_->processRequestsAsync(stream, deviceContext);
-}
-
-size_t DemandTextureLoader::getResidentTextureCount() const {
-    return impl_->getResidentTextureCount();
-}
-
-size_t DemandTextureLoader::getTotalTextureMemory() const {
-    return impl_->getTotalTextureMemory();
-}
-
-size_t DemandTextureLoader::getRequestCount() const {
-    return impl_->getRequestCount();
-}
-
-bool DemandTextureLoader::hadRequestOverflow() const {
-    return impl_->hadRequestOverflow();
-}
-
-LoaderError DemandTextureLoader::getLastError() const {
-    return impl_->getLastError();
-}
-
-void DemandTextureLoader::enableEviction(bool enable) {
-    impl_->enableEviction(enable);
-}
-
-void DemandTextureLoader::setMaxTextureMemory(size_t bytes) {
-    impl_->setMaxTextureMemory(bytes);
-}
-
-size_t DemandTextureLoader::getMaxTextureMemory() const {
-    return impl_->getMaxTextureMemory();
-}
-
-void DemandTextureLoader::updateEvictionPriority(uint32_t textureId, EvictionPriority priority) {
-    impl_->updateEvictionPriority(textureId, priority);
-}
-
-void DemandTextureLoader::unloadTexture(uint32_t textureId) {
-    impl_->unloadTexture(textureId);
-}
-
-void DemandTextureLoader::unloadAll() {
+void DemandTextureLoader::unloadAll()
+{
     impl_->unloadAll();
 }
 
-void DemandTextureLoader::abort() {
+void DemandTextureLoader::abort()
+{
     impl_->abort();
 }
 
-bool DemandTextureLoader::isAborted() const {
+bool DemandTextureLoader::isAborted() const
+{
     return impl_->isAborted();
 }
 
-} // namespace hip_demand
+}  // namespace hip_demand
